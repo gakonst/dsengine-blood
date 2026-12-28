@@ -1,0 +1,560 @@
+/// Unit tests. They need no GPU: Gpu.Mock and Plugins.Stub stand in for the driver and
+/// for plugins. e2e.sh covers what needs separate images and a real dlopen.
+namespace dshost
+
+// ABI.
+
+test "ABI types have the sizes the C headers assert" {
+    assert std.mem.size_of<DsBatchPlan>() == 216
+    assert std.mem.align_of<DsBatchPlan>() == 8
+    assert std.mem.size_of<DsLayerSpec>() == 72
+    assert std.mem.size_of<DsWeightHandle>() == 32
+    assert std.mem.size_of<DsKernelMetrics>() == 32
+    assert std.mem.size_of<DsKernelPluginVTable>() == 64
+}
+
+test "layer specs follow the model's sharing pattern" {
+    let first = layer_spec(0, 0)
+    assert first.kv_source_layer == -1 && first.index_source_layer == -1 && first.yoco_role == 0
+    let writer = layer_spec(20, 0)
+    assert writer.kv_source_layer == 20 && writer.yoco_role == 1 && writer.yoco_compact_rows == 1
+    let reader = layer_spec(39, 48)
+    assert reader.kv_source_layer == 20 && reader.index_source_layer == 36 && reader.yoco_role == 2
+    assert reader.expert_base == 48
+    let draft = layer_spec(40, 0)
+    assert draft.kv_source_layer == -1 && draft.experts == 128 && draft.topk == 3
+    assert layer_spec(14, 0).is_engram == 1
+}
+
+// Shards.
+
+/// Bytes of layers.20.* and layers.21.* in the published shards 23 and 24.
+const LAYER_20_BYTES: u64 = 7_400_451_800
+const LAYER_21_BYTES: u64 = 7_389_500_888
+
+priv fn planned(layer: u32, select: Selection) -> LoadPlan fails { ShardError } {
+    let (json, data) = dshost.fixtures.layer_header(layer)
+    let plan = LoadPlan.new(select)
+    plan.add(0, parse_header(json, 8 + json.len() + data)?)?
+    plan
+}
+
+priv fn planned_handle(p: LoadPlan, kind: u32) -> PlannedHandle {
+    let i = p.handles.find_index({ h => h.kind == kind }) ?? 0
+    p.handles[i]
+}
+
+test "layers 20 and 21 are planned in full, byte for byte" {
+    let both = Selection { first_layer: 20, last_layer: 21 }
+    let sizes: Vec<(u32, u64)> = [(20, LAYER_20_BYTES), (21, LAYER_21_BYTES)]
+    for (layer, bytes) in sizes {
+        let p = planned(layer, both)?
+        p.check_complete()?
+        assert p.unknown.is_empty()
+        assert p.total_bytes() == bytes
+        assert p.engram_bytes == 0
+    }
+    // Only layer 20 has the compressor and indexer: 5 BF16 tensors, 1 FP8 and its scale.
+    assert planned(20, both)?.handles.len() == planned(21, both)?.handles.len() + 7
+}
+
+test "routed experts are stacked with w1 rows before w3 rows" {
+    let p = planned(21, Selection { first_layer: 21, last_layer: 21, first_expert: 48, last_expert: 95 })?
+    p.check_complete()?
+    let w13 = planned_handle(p, 1)
+    assert w13.dtype == .Fp4x2 && w13.row_bytes == 2560 && w13.bytes == 48 * 4608 * 2560
+    let scale = planned_handle(p, 2)
+    assert scale.dtype == .Ue8m0 && scale.row_bytes == 160 && scale.bytes == 48 * 4608 * 160
+    assert planned_handle(p, 3).bytes == 48 * 5120 * 1152
+    assert planned_handle(p, 4).bytes == 48 * 5120 * 72
+    // Expert 50 is the third one here. The fixture writes w1, w2, w3 per expert.
+    let w13_at = p.handles.find_index({ h => h.kind == 1 }) ?? 0
+    let mine = p.copies.filter { c => c.handle == w13_at }
+    assert mine.len() == 96
+    assert mine[4].to == 2 * 4608 * 2560
+    assert mine[5].to == 2 * 4608 * 2560 + 2304 * 2560
+}
+
+test "a tensor name may carry the model. prefix or name a draft layer" {
+    let json = "{\"model.layers.20.attn.q_norm.weight\":{\"dtype\":\"BF16\",\"shape\":[1280],\"data_offsets\":[0,2560]},\"mtp.1.attn.q_norm.weight\":{\"dtype\":\"BF16\",\"shape\":[1280],\"data_offsets\":[2560,5120]},\"embed.weight\":{\"dtype\":\"BF16\",\"shape\":[129280,5120],\"data_offsets\":[5120,1323832320]}}"
+    let p = LoadPlan.new(Selection { first_layer: 0, last_layer: 42 })
+    p.add(0, parse_header(json, 8 + json.len() + 1_323_832_320)?)?
+    assert p.handles.len() == 3
+    assert p.handles[0].layer == 20 && p.handles[1].layer == 41 && p.handles[2].layer == -1
+}
+
+priv fn header_error(tensor: str, data: u64) -> Option<ShardError> {
+    let json = "{\"layers.20.attn.q_norm.weight\":$tensor}"
+    let p = LoadPlan.new(Selection { first_layer: 20, last_layer: 20 })
+    (try add_all(mut p, json, 8 + json.len() + data)).err()
+}
+
+priv fn add_all(mut p: LoadPlan, json: str, len: u64) fails { ShardError } { p.add(0, parse_header(json, len)?)? }
+
+test "bad headers are refused with the reason" {
+    let name = "layers.20.attn.q_norm.weight"
+    assert header_error("{\"dtype\":\"BF16\",\"shape\":[1280],\"data_offsets\":[0,2560]}", 2560) is .None
+    assert header_error("{\"dtype\":\"BF16\",\"shape\":[1280],\"data_offsets\":[0,2560]}", 2559) == .Some(.BadRange { tensor: name.clone() })
+    assert header_error("{\"dtype\":\"BF16\",\"shape\":[1280],\"data_offsets\":[2560,0]}", 2560) == .Some(.BadRange { tensor: name.clone() })
+    assert header_error("{\"dtype\":\"BF16\",\"shape\":[1280],\"data_offsets\":[0,2558]}", 2560)
+        == .Some(.BadSize { tensor: name.clone(), want: 2560, got: 2558 })
+    assert header_error("{\"dtype\":\"F16\",\"shape\":[1280],\"data_offsets\":[0,2560]}", 2560)
+        == .Some(.UnknownDtype { tensor: name.clone(), dtype: "F16" })
+    assert header_error("{\"dtype\":\"BF16\",\"shape\":[640],\"data_offsets\":[0,1280]}", 2560) == .Some(.BadShape {
+        tensor: name.clone(), want: "BF16 [1280]", got: "BF16 [640]",
+    })
+    assert header_error("{\"dtype\":\"BF16\"", 2560) is .Some(.BadHeader { .. })
+    // 2^63 * 2 * 1280 wraps to a small number if it is not checked.
+    assert header_error("{\"dtype\":\"BF16\",\"shape\":[9223372036854775808,1280],\"data_offsets\":[0,0]}", 2560)
+        == .Some(.BadRange { tensor: name.clone() })
+    assert (try header_len(b"\x01\x02")).err() == .Some(.Truncated)
+    assert (try header_len(b"\xff\xff\xff\xff\xff\xff\xff\xff")).err() is .Some(.BadHeader { .. })
+    assert header_len(b"\x10\x00\x00\x00\x00\x00\x00\x00")? == 16
+}
+
+test "a layer with an expert missing is refused" {
+    let (json, data) = dshost.fixtures.layer_header(21)
+    let tensors = parse_header(json, 8 + json.len() + data)?
+    tensors.retain { t => t.name != "layers.21.ffn.experts.383.w2.scale" }
+    let p = LoadPlan.new(Selection { first_layer: 21, last_layer: 21 })
+    p.add(0, tensors)?
+    assert (try p.check_complete()).err()
+        == .Some(.Incomplete { layer: 21, kind: 4, want: 384 * 5120 * 72, got: 383 * 5120 * 72 })
+}
+
+test "weights reach their device address unchanged" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    provide { std.sys.MemFs, Gpu.Mock(state) } {
+        let json = "{\"layers.20.attn.q_norm.weight\":{\"dtype\":\"BF16\",\"shape\":[1280],\"data_offsets\":[2,2562]}}"
+        let file = dshost.fixtures.shard_prefix(json)
+        file.push_bytes(b"xx")
+        for i in 0..2560 { file.push_byte((i % 251).to_u8()) }
+        std.sys.Fs.make_dir_all("/m")?
+        std.sys.Fs.write("/m/a.safetensors", file.into_vec())?
+        let select = Selection { first_layer: 20, last_layer: 20 }
+        let (plan, paths) = plan_model("/m", select)?
+        let handles = load_weights(plan, paths, 0)?
+        let (layers, globals) = group_by_layer(handles, select)
+        assert layers.len() == 1 && globals.is_empty()
+        let h = layers[0].handles[0]
+        assert h.byte_size == 2560 && h.dtype == 1 && h.kind == 16 && h.layer_idx == 20
+        let back = std.bytes.Bytes.zeroed(2560)
+        Gpu.download(h.device_ptr, mut back.slice_mut(0, 2560))?
+        assert back.byte(0) == 0 && back.byte(250) == 250 && back.byte(2559) == 49
+    }
+}
+
+// Engine.
+
+const WEIGHT_AT: u64 = 0xbeef_0000
+
+/// An engine with one fake weight per layer 20 and 21, and mock pools.
+priv fn test_engine(policy: GraphPolicy, decode: DecodeMode) -> EngineState needs { Gpu, Numa } fails { GpuError, NumaError } {
+    let gpu = Gpu.open(bind_numa(0)?, 0, .Primary)?
+    let layers: Vec<LayerWeights> = []
+    let ids: [u32; 2] = [20, 21]
+    for layer in ids {
+        layers.push(LayerWeights {
+            spec: layer_spec(layer, 0),
+            handles: [DsWeightHandle {
+                device_ptr: WEIGHT_AT + layer.to_u64() * 4096, byte_size: 4096, dtype: 4, layer_idx: layer.to_i32(), kind: 1, row_bytes: 2560,
+            }],
+        })
+    }
+    let pools = Pools {
+        max_seqs: 4, max_seq_len: 256, kv_blocks: kv_blocks_for(5, 256), kv_base: 1, swa_base: 2, indexer_base: 3,
+        plan_base: Gpu.alloc(plan_arena_bytes(4, 256))?, plan_bytes: plan_arena_bytes(4, 256), topk_base: 4,
+        expert_ids_base: Gpu.alloc(4096)?, expert_weights_base: Gpu.alloc(4096)?, scratch_base: Gpu.alloc(4096)?, scratch_bytes: 4096,
+    }
+    EngineState.new(CudaTable {}, Resident { gpu, layers, globals: [], pools }, "/k", "/run", policy, decode, false)
+}
+
+priv fn write_plugin(name: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/k")?
+    std.sys.Fs.make_dir_all("/run")?
+    std.sys.Fs.write("/k/libds_$name.so", bytes)?
+}
+
+priv fn request(id: u64, text: str, max_tokens: u32) -> Request { Request { id, prompt: encode_prompt(text), max_tokens } }
+
+/// Runs steps until nothing is left, and returns each request's text and ending.
+priv fn drain(mut st: EngineState) -> Vec<str> needs { Gpu, Plugins, std.sys.Fs } {
+    let steps: u64 = 0
+    while steps < 1000 && engine_step(mut st, 0) == TICK_BUSY { steps += 1 }
+    let out: Vec<str> = []
+    for ev in st.events {
+        out.push(match ev {
+            .Token { id, token } => "$id:${token_text(token)}"
+            .Done { id, reason } => "$id ${reason_name(reason)}"
+            .Failed { id, message } => "$id failed: $message"
+        })
+    }
+    st.events = []
+    out
+}
+
+test "echo serving works before any kernel exists" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    provide { std.sys.MemFs, Gpu.Mock(state), Plugins.Stub(state), Numa.Off } {
+        let st = test_engine(.Disabled, .Echo)?
+        st.waiting.push(request(1, "hé", 10))
+        st.waiting.push(request(2, "abc", 2))
+        st.waiting.push(request(3, "x", 1000))
+        assert drain(mut st) == ["3 failed: the prompt and max_tokens must fit in 256 tokens", "1:h", "2:a", "1:é", "1 stop", "2:b", "2 length"]
+        assert st.prefill_tokens == 5 && st.decode_tokens == 2
+    }
+}
+
+test "without a sampler every request is refused" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    provide { std.sys.MemFs, Gpu.Mock(state), Plugins.Stub(state), Numa.Off } {
+        let st = test_engine(.Disabled, .Unavailable)?
+        st.waiting.push(request(1, "a", 1))
+        assert drain(mut st) == ["1 failed: no sampler is available"]
+    }
+}
+
+test "more requests than cache slots all finish, in turn" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    provide { std.sys.MemFs, Gpu.Mock(state), Plugins.Stub(state), Numa.Off } {
+        let st = test_engine(.Disabled, .Echo)?
+        for id in 0..9 { st.waiting.push(request(id, "ab", 9)) }
+        let done = drain(mut st).filter { line => line.ends_with(" stop") }
+        assert done.len() == 9
+        assert st.running.is_empty() && st.waiting.is_empty()
+    }
+}
+
+test "a kernel swap bumps the generation and leaves the weights alone" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    provide { std.sys.MemFs, Gpu.Mock(state), Plugins.Stub(state), Numa.Off } {
+        write_plugin("mxfp4_moe", stub_plugin(2, 7))?
+        let st = test_engine(.Disabled, .Echo)?
+        load_kernels(mut st)?
+        let weights = st.resident.fingerprint()
+        let allocations = state.with_mutex { m => mock_allocations(m) }
+        assert st.kernels[1].generation == 1
+
+        write_plugin("mxfp4_moe", stub_plugin(2, 80))?
+        // The first look only notices the file. The second one, unchanged, loads it.
+        poll_kernels(mut st, 1_000_000_000)
+        assert st.kernels[1].generation == 1
+        poll_kernels(mut st, 2_000_000_000)
+        assert st.kernels[1].generation == 2
+        assert (st.kernel(.Mxfp4Moe) ?? LoadedKernel { image: 0, init: 0, run: 0, teardown: 0, build_id: 0 }).build_id == 80
+        poll_kernels(mut st, 3_000_000_000)
+        assert st.kernels[1].generation == 2
+
+        assert st.resident.fingerprint() == weights
+        assert st.resident.layers[0].handles[0].device_ptr == WEIGHT_AT + 20 * 4096
+        assert state.with_mutex { m => mock_allocations(m) } == allocations
+        // The new plugin is ready before the old one goes away.
+        assert state.with_mutex { m => m.log.clone() } == ["init 7", "init 80", "teardown 7", "close 7"]
+    }
+}
+
+test "a bad plugin is refused and the old one keeps its place" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    provide { std.sys.MemFs, Gpu.Mock(state), Plugins.Stub(state), Numa.Off } {
+        write_plugin("mxfp4_moe", stub_plugin(2, 7))?
+        let st = test_engine(.Disabled, .Echo)?
+        load_kernels(mut st)?
+        let cases: Vec<(Vec<u8>, str)> = [
+            (stub_plugin(3, 8), "expected 2"),
+            (stub_plugin(2, 8, "bad-abi"), "ABI version 9"),
+            (stub_plugin(2, 8, "bad-init"), "init failed with status 6"),
+            (std.bytes.of_str("junk"), "not a plugin"),
+        ]
+        for (bytes, why) in cases {
+            write_plugin("mxfp4_moe", bytes)?
+            try_swap(mut st, 1, "/k/libds_mxfp4_moe.so")
+            assert st.kernels[1].error.contains(why)
+            assert st.kernels[1].generation == 1
+        }
+        try_swap(mut st, 1, "/k/absent.so")
+        assert st.kernels[1].error.contains("cannot copy")
+        assert (st.kernels[1].loaded ?? LoadedKernel { image: 0, init: 0, run: 0, teardown: 0, build_id: 0 }).build_id == 7
+        assert !(state.with_mutex { m => m.log.contains("teardown 7") })
+    }
+}
+
+// Graphs.
+
+test "graphs are captured at startup, replayed, and rebuilt on a swap" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    provide { std.sys.MemFs, Gpu.Mock(state), Plugins.Stub(state), Numa.Off } {
+        write_plugin("csa_prefill", stub_plugin(1, 5))?
+        write_plugin("mxfp4_moe", stub_plugin(2, 7))?
+        write_plugin("decode_kv_swa", stub_plugin(3, 9))?
+        let st = test_engine(.DecodeFull, .Echo)?
+        load_kernels(mut st)?
+        // Buckets 1, 2 and 4 for four sequences.
+        assert st.graphs.len() == 3
+        assert state.with_mutex { m => mock_live_graphs(m) } == 3
+        st.waiting.push(request(1, "abc", 9))
+        assert drain(mut st) == ["1:a", "1:b", "1:c", "1 stop"]
+
+        let before = st.graphs[0].exec
+        write_plugin("mxfp4_moe", stub_plugin(2, 80))?
+        try_swap(mut st, 1, "/k/libds_mxfp4_moe.so")
+        assert st.kernels[1].error == ""
+        assert st.graphs[0].exec != before
+        assert state.with_mutex { m => mock_live_graphs(m) } == 3
+    }
+}
+
+test "a plugin whose graph does not replay is rolled back with its graphs" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    provide { std.sys.MemFs, Gpu.Mock(state), Plugins.Stub(state), Numa.Off } {
+        write_plugin("mxfp4_moe", stub_plugin(2, 7))?
+        write_plugin("decode_kv_swa", stub_plugin(3, 9))?
+        let st = test_engine(.DecodeFull, .Echo)?
+        load_kernels(mut st)?
+        let before = st.graphs[0].exec
+        write_plugin("mxfp4_moe", stub_plugin(2, 8, "off-stream"))?
+        try_swap(mut st, 1, "/k/libds_mxfp4_moe.so")
+        assert st.kernels[1].error.contains("replays to")
+        assert st.graphs[0].exec == before
+        assert state.with_mutex { m => mock_live_graphs(m) } == 3
+        st.graphs = []
+        let rows: Vec<PlanRow> = [PlanRow { slot: 0, first_position: 0, tokens: [1] }]
+        let totals: Vec<KernelTotals> = []
+        let missing = (try run_plan(st, stage_plan(st.resident, PHASE_DECODE, rows, 0), mut totals)).err()
+        assert (missing ?? EngineError { why: "" }).why == "no graph was captured for key 0x0100000200000001"
+    }
+}
+
+test "graph capture without decode kernels stops startup" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    provide { std.sys.MemFs, Gpu.Mock(state), Plugins.Stub(state), Numa.Off } {
+        let st = test_engine(.DecodeFull, .Echo)?
+        assert (try load_kernels(mut st)) is .Err(_)
+    }
+}
+
+test "decode plans are padded to their bucket with rows that write nothing" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    provide { Gpu.Mock(state), Numa.Off } {
+        let st = test_engine(.Disabled, .Echo)?
+        let rows: Vec<PlanRow> = [for_row(0, 5), for_row(1, 130), for_row(3, 0)]
+        let s = stage_plan(st.resident, PHASE_DECODE, rows, 42)
+        let p = s.plan
+        assert p.num_tokens == 3 && p.num_decode_seqs == 3 && p.num_prefill_seqs == 0 && p.step_id == 42
+        assert p.cuda_graph_key == graph_key(PHASE_DECODE, 4, 0, 2)
+        assert p.max_kv_len == 256 && p.max_seq_len == 131
+        let base = st.resident.pools.plan_base
+        // Slot 1 owns blocks 3 and 4; position 130 is token 2 of its second block.
+        assert word_at(s, base, p.slot_mapping_ptr, 1) == 4 * 128 + 2
+        assert word_at(s, base, p.swa_slot_mapping_ptr, 1) == 256 + 130
+        assert word_at(s, base, p.block_table_ptr, 2) == 3 && word_at(s, base, p.block_table_ptr, 3) == 4
+        assert word_at(s, base, p.slot_mapping_ptr, 3) == -1 && word_at(s, base, p.swa_slot_mapping_ptr, 3) == -1
+        assert word_at(s, base, p.cu_seqlens_q_ptr, 3) == 3 && word_at(s, base, p.cu_seqlens_k_ptr, 3) == 6 + 131 + 1
+    }
+}
+
+/// The i-th 32-bit word of the array at device address ptr.
+priv fn word_at(s: StagedPlan, base: u64, ptr: u64, i: u64) -> i32 {
+    std.bytes.load_u32_le(s.arrays.view_of(), ptr - base + i * 4).to_i32()
+}
+
+priv fn for_row(slot: u32, position: u32) -> PlanRow { PlanRow { slot, first_position: position, tokens: [9] } }
+
+// Driver.
+
+/// Runs every Gpu op through the real dlopen binding. e2e.sh points DS_TEST_LIBCUDA at
+/// the fake driver; without it there is no driver to open and the test only says so.
+test "driver binding: every call reaches the library with its arguments intact" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe } {
+        let .Some(path) = std.sys.Env.var("DS_TEST_LIBCUDA") else {
+            std.sys.Stdio.eprintln("DS_TEST_LIBCUDA is unset: no driver to check")
+            return
+        }
+        provide { Dl, CudaDriver, RawMem } {
+            assert (try open_driver("/nonexistent/libcuda.so")) is .Err(_)
+            let table = open_driver(path)?
+            provide { Gpu.Cuda(table), Numa.Off } {
+                let bound = bind_numa(1)?
+                assert (try Gpu.open(bound, 99, .Primary)) is .Err(_)
+                let gpu = Gpu.open(bound, 5, .Private)?
+                assert gpu.ordinal == 5 && gpu.numa_node == 1 && gpu.context != 0 && gpu.stream != 0
+                let at = Gpu.alloc(64)?
+                Gpu.fill(at, 7, 64)?
+                Gpu.upload(gpu.stream, at + 8, b"\x01\x02\x03\x04")?
+                let back: [u8; 16] = [0; 16]
+                Gpu.download(at, mut back)?
+                assert back == [7, 7, 7, 7, 7, 7, 7, 7, 1, 2, 3, 4, 7, 7, 7, 7]
+
+                assert (try Gpu.load_module(b"nope")) is .Err(_)
+                let module = Gpu.load_module(b"FAKE")?
+                assert (try Gpu.function(module, "absent")) is .Err(_)
+                // The fake module's function stores its second parameter at its first.
+                let store = Gpu.function(module, "store")?
+                assert (try Gpu.launch(store, [0, 1, 1], [1, 1, 1], gpu.stream, [at, 1])) is .Err(_)
+                Gpu.launch(store, [2, 3, 4], [5, 6, 7], gpu.stream, [at, 0x1122334455667788])?
+                assert word_on_device(at)? == 0x1122334455667788
+
+                Gpu.begin_capture(gpu.stream)?
+                Gpu.launch(store, [1, 1, 1], [1, 1, 1], gpu.stream, [at, 99])?
+                let graph = Gpu.end_capture(gpu.stream)?
+                assert word_on_device(at)? == 0x1122334455667788
+                Gpu.launch_graph(graph, gpu.stream)?
+                Gpu.sync(gpu.stream)?
+                assert word_on_device(at)? == 99
+                Gpu.drop_graph(graph)?
+                Gpu.unload_module(module)?
+            }
+        }
+    }
+}
+
+priv fn word_on_device(at: u64) -> u64 needs { Gpu } fails { GpuError } {
+    let b: [u8; 8] = [0; 8]
+    Gpu.download(at, mut b)?
+    std.bytes.load_u64_le(b, 0)
+}
+
+// Reload.
+
+test "engine state survives a change of tick image" {
+    let state = std.sync.Shared.new_mutex(mock_gpu())
+    defer state.release_mutex()
+    let st = provide { Gpu.Mock(state), Numa.Off } { test_engine(.Disabled, .Echo)? }
+    let weights = st.resident.fingerprint()
+    st.waiting.push(request(1, "abc", 9))
+    let box = std.hot.box_new(move st)
+    // ds_tick is the function a tick image exports. Each call reaches the state through
+    // the handle alone, as a freshly loaded image does.
+    assert ds_tick(OP_PROBE, box, 0) == TICK_IDLE
+    assert ds_tick(OP_STEP, box, 0) == TICK_BUSY
+    assert ds_tick(OP_PROBE, box, 0) == TICK_IDLE
+    assert ds_tick(OP_STEP, box, 0) == TICK_BUSY
+    let after = std.hot.box_take<EngineState>(box)
+    assert after.steps == 2 && after.running.len() == 1 && after.events.len() == 2
+    assert after.resident.fingerprint() == weights
+    std.hot.box_put(box, move after)
+    assert ds_tick(OP_STEP, box ^ 1 << 20, 0) == TICK_WRONG_STATE
+    std.hot.box_drop<EngineState>(box)
+}
+
+test "a file is acted on once, after it stops changing" {
+    let w = Watch {}
+    let a = FileSig { modified_ns: 1, inode: 1, len: 10 }
+    let b = FileSig { modified_ns: 2, inode: 1, len: 20 }
+    assert !w.changed(a)
+    assert !w.changed(b)
+    assert w.changed(b)
+    assert !w.changed(b)
+    assert !w.changed(FileSig {})
+    assert !w.changed(FileSig {})
+}
+
+test "CPU lists parse" {
+    assert parse_cpu_list("0-3,8,10-11\n")? == [0, 1, 2, 3, 8, 10, 11]
+    assert parse_cpu_list("\n")?.is_empty()
+    let bad: Option<Vec<u64>> = try parse_cpu_list("a")
+    assert bad is .None
+}
+
+// HTTP.
+
+priv fn test_flight(api: Api, stream: bool) -> Board {
+    let b = Board.new("m")
+    b.flights.insert(7, Flight { api, stream, created: 5, prompt_tokens: 3 })
+    b
+}
+
+priv fn sent(mut b: Board) -> (str, http.PullStep) {
+    let out = std.bytes.Bytes.new()
+    let step = b.take(7, mut out)
+    (std.text.from_utf8_lossy(out), step)
+}
+
+test "chat requests decode, with unknown fields ignored" {
+    let r = std.json.decode<ChatRequest>("{\"messages\":[{\"role\":\"user\",\"content\":\"h\\u00e9\"}],\"stream\":true,\"temperature\":0.5}")?
+    assert r.messages[0].content == "hé" && r.stream == .Some(true) && r.max_tokens is .None
+    assert (try std.json.decode<ChatRequest>("{\"model\":\"m\"}")) is .Err(_)
+}
+
+test "a chat reply encodes as OpenAI clients expect" {
+    let b = test_flight(.Chat, false)
+    b.apply(.Token { id: 7, token: 'h' })
+    assert sent(mut b) == ("", .Wait)
+    b.apply(.Token { id: 7, token: 105 })
+    b.apply(.Done { id: 7, reason: .Stop })
+    assert sent(mut b) == (
+        "{\"id\":\"chatcmpl-7\",\"object\":\"chat.completion\",\"created\":5,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}",
+        .Done,
+    )
+}
+
+test "a chat stream sends each token as it arrives, then DONE" {
+    let b = test_flight(.Chat, true)
+    b.apply(.Token { id: 7, token: 'h' })
+    let head = "data: {\"id\":\"chatcmpl-7\",\"object\":\"chat.completion.chunk\",\"created\":5,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":"
+    assert sent(mut b) == ("$head{\"role\":\"assistant\",\"content\":\"h\"},\"finish_reason\":null}]}\n\n", .More)
+    b.apply(.Token { id: 7, token: 'i' })
+    b.apply(.Done { id: 7, reason: .Length })
+    assert sent(mut b) == (
+        "$head{\"content\":\"i\"},\"finish_reason\":null}]}\n\n$head{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", .Done,
+    )
+}
+
+test "a failed request ends its stream with an error, or cuts a plain reply" {
+    let b = test_flight(.Text, true)
+    b.apply(.Failed { id: 7, message: "boom" })
+    assert sent(mut b) == ("data: {\"error\":{\"message\":\"boom\",\"type\":\"engine_error\"}}\n\n", .Done)
+    let plain = test_flight(.Text, false)
+    plain.apply(.Failed { id: 7, message: "boom" })
+    assert sent(mut plain).1 == .Abort
+    // The client of request 8 already left.
+    plain.apply(.Token { id: 8, token: 'x' })
+}
+
+test "routes answer, and admin needs its token and a file in the kernel directory" {
+    let board = std.sync.Shared.new_mutex(Board.new("m"))
+    defer board.release_mutex()
+    let inbox = std.sync.Channel.unbounded<Command>()
+    defer inbox.release()
+    let config = ApiConfig { kernel_dir: "/k", admin_token: .Some("s3cret"), decode: .Unavailable, max_seq_len: 256 }
+    provide { std.sys.Clock.Fixed, Exchange.Engine(config, board, inbox) } {
+        let srv = http.TestServer.new()?
+        assert srv.get("/v1/models").json<ModelList>()?.data[0].id == "m"
+        assert srv.get("/health").status == 503
+        assert srv.get("/nope").status == 404
+        let metrics = srv.get("/metrics").body_text()?
+        assert metrics.contains("# TYPE dshost_steps_total counter\ndshost_steps_total 0\n")
+        let chat = http.TestReq.post("/v1/chat/completions").body_json("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}")
+        let refused = srv.call(chat)
+        assert refused.status == 503 && refused.json<ApiError>()?.error.r#type == "engine_not_ready"
+        assert srv.call(http.TestReq.post("/v1/completions").body_json("{}")).status == 400
+
+        let body = "{\"kernel\":\"mxfp4_moe\"}"
+        assert srv.call(http.TestReq.post("/admin/reload-kernel").body_json(body)).status == 401
+        assert srv.call(http.TestReq.post("/admin/reload-kernel").body_json(body).bearer("wrong")).status == 401
+        for bad in ["{\"kernel\":\"nope\"}", "{\"kernel\":\"mxfp4_moe\",\"file\":\"../a.so\"}", "{\"kernel\":\"mxfp4_moe\",\"file\":\"a.txt\"}"] {
+            assert srv.call(http.TestReq.post("/admin/reload-kernel").body_json(bad).bearer("s3cret")).status == 400
+        }
+        assert inbox.len() == 0
+        assert srv.call(http.TestReq.post("/admin/reload-kernel").body_json(body).bearer("s3cret")).status == 202
+        assert inbox.recv()? is .Reload { kernel, path } && kernel == 1 && path == "/k/libds_mxfp4_moe.so"
+    }
+}
+
+test "the HBM ratio is measured against the B300 ceiling" {
+    let k = KernelStatus {
+        name: "k", loaded: true, generation: 1, build_id: 1, error: "", runs: 1, busy_us: 1.0e6, hbm_bytes: 3_287_000_000_000, flops: 0,
+    }
+    assert hbm_ratio(k) == 0.5
+    k.busy_us = 0.0
+    assert hbm_ratio(k) == 0.0
+}

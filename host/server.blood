@@ -1,0 +1,572 @@
+/// Persistent host. Built once, then left running:
+///
+///     blood build dshost.main --export-rt --state-type dshost.EngineState -o dshost
+///
+/// It binds the NUMA node, opens the GPU, loads the weights and then only calls
+/// whichever tick image is current. The engine runs on the main thread, which owns the
+/// CUDA context; HTTP runs on a second thread and talks to it through an inbox and the
+/// board.
+namespace dshost
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(default: "/data/models/DeepSeek-V4.1-Flash-1214", value_name: "DIR", help: "safetensors directory") model_dir: str,
+    @cli.Command(default: "20-21", value_name: "A-B", help: "layers to load; 0-42 is the whole model with its draft layers") layers: str,
+    @cli.Command(default: "0-383", value_name: "A-B", help: "routed experts this GPU holds") experts: str,
+    @cli.Command(default: "kernels", value_name: "DIR", help: "kernel plugins, watched for new builds") kernel_dir: str,
+    @cli.Command(default: "tick.so", value_name: "FILE", help: "tick image, watched for new builds") tick: str,
+    @cli.Command(default: "0", value_name: "N", help: "CUDA device; devices 0-3 sit on NUMA node 0, 4-7 on node 1") gpu: u32,
+    @cli.Command(help: "skip NUMA binding, for machines that forbid it") no_numa: bool,
+    @cli.Command(default: "libcuda.so.1", value_name: "FILE", help: "CUDA driver library") libcuda: str,
+    @cli.Command(help: "capture CUDA graphs for every decode bucket and refuse uncaptured ones") graphs: bool,
+    @cli.Command(help: "ask kernels for timings, which can slow every step; see /metrics") profile: bool,
+    @cli.Command(help: "answer requests with their own prompt instead of model output") echo: bool,
+    @cli.Command(default: "64", value_name: "N", help: "sequences that run at once") max_seqs: u32,
+    @cli.Command(default: "8192", value_name: "N", help: "longest sequence, a multiple of 128") max_seq_len: u32,
+    @cli.Command(default: "4096", value_name: "MIB", help: "device scratch shared by all kernels") scratch_mib: u64,
+    @cli.Command(default: "8000", value_name: "PORT", help: "HTTP port on 127.0.0.1") port: u16,
+    @cli.Command(value_name: "TOKEN", help: "bearer token /admin requires", env: "DS_ADMIN_TOKEN") admin_token: Option<str>,
+    @cli.Command(help: "check the shards, print what would be loaded and exit") plan_only: bool,
+}
+
+const MODEL_NAME: str = "deepseek-v4.1-flash-1214"
+
+/// Why the host could not start.
+priv struct Stop { message: str }
+
+priv fn parse_range(flag: str, text: str, max: u32) -> (u32, u32) fails { Stop } {
+    let ends = text.split("-")
+    let from = std.num.parse_u64(ends[0]) ?? std.u64.MAX
+    let to = if ends.len() == 2 { std.num.parse_u64(ends[1]) ?? std.u64.MAX } else { from }
+    if ends.len() > 2 || from > to || to > max { fail Stop { message: "$flag must be A-B within 0-$max, got $text" } }
+    (from.to_u32(), to.to_u32())
+}
+
+priv fn selection(a: Args) -> Selection fails { Stop } {
+    let (first_layer, last_layer) = parse_range("--layers", a.layers, NUM_LAYERS + NUM_DRAFT_LAYERS - 1)?
+    let (first_expert, last_expert) = parse_range("--experts", a.experts, NUM_EXPERTS - 1)?
+    Selection { first_layer, last_layer, first_expert, last_expert }
+}
+
+// Tick images.
+
+pub shareable extern service TickCalls {
+    priv fn guarded(fp: u64, op: u32, state: u64, now_ns: u64) -> i32 = "ds_guarded_tick"
+}
+
+/// The loaded tick images. Old ones are never unloaded: strings the image put into
+/// EngineState may still point at its constants, and an image is under 2 MB. Keeping
+/// them also gives a trapped image something to fall back to.
+pub struct TickHost {
+    pub path: str
+    pub run_dir: str
+    pub watch: Watch
+    pub generation: u64
+    /// 0 while no usable image is loaded.
+    pub entry: u64
+    pub previous: u64
+    pub traps: u64
+    /// How long the last successful load took, from copying the file to switching over.
+    pub load_us: u64
+    pub error: str
+}
+
+pub fn TickHost.new(path: str, run_dir: str) -> TickHost {
+    TickHost { path: path.clone(), run_dir: run_dir.clone(), watch: Watch {}, generation: 0, entry: 0, previous: 0, traps: 0, load_us: 0, error: "" }
+}
+
+/// Loads the image at path and switches to it if it accepts the current state.
+pub fn TickHost.load(mut t: TickHost, state: u64) needs { Dl, TickCalls, std.sys.Fs, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let next = t.generation + 1
+    match (try open_tick(t.path, std.path.join(t.run_dir, "tick.$next.so"), state)) {
+        .Ok(entry) => {
+            t.previous = t.entry
+            t.entry = entry
+            t.generation = next
+            t.load_us = (std.sys.Clock.now() - started) / 1000
+            t.error = ""
+        }
+        .Err(e) => t.error = "${e.path}: ${e.why}"
+    }
+}
+
+priv fn open_tick(path: str, private: str, state: u64) -> u64 needs { Dl, TickCalls, std.sys.Fs } fails { LoadError } {
+    let copied = try std.sys.Fs.copy_file(path, private)
+    if copied is .Err(e) { fail LoadError { path: path.clone(), why: "cannot copy: $e" } }
+    let opened = try open_library(private)
+    std.sys.Fs.remove(private) ?? ()
+    let entry = find_symbol(opened?, path, "ds_tick")?
+    if TickCalls.guarded(entry, OP_PROBE, state, 0) != TICK_IDLE {
+        fail LoadError { path: path.clone(), why: "built against a different EngineState; restart the host to load it" }
+    }
+    entry
+}
+
+/// After a trap: back to the image before, or to none until a new one is built.
+pub fn TickHost.fall_back(mut t: TickHost) {
+    t.traps += 1
+    t.error = "generation ${t.generation} trapped; see stderr"
+    t.entry = t.previous
+    t.previous = 0
+}
+
+// HTTP.
+
+pub enum Command {
+    Submit(Request)
+    /// The client left before its request finished.
+    Cancel { id: u64 }
+    Reload { kernel: u64, path: str }
+}
+
+const ROUTE_CHAT: u32 = 1
+const ROUTE_TEXT: u32 = 2
+const ROUTE_MODELS: u32 = 3
+const ROUTE_HEALTH: u32 = 4
+const ROUTE_RELOAD: u32 = 5
+const ROUTE_METRICS: u32 = 6
+
+const DEFAULT_MAX_TOKENS: u32 = 256
+
+pub struct ApiConfig {
+    pub kernel_dir: str
+    pub admin_token: Option<str>
+    pub decode: DecodeMode
+    pub max_seq_len: u32
+}
+
+priv fn refuse(status: u16, kind: str, message: str) -> http.Outcome {
+    .Reply(http.Response.json(status, ApiError.new(kind, message)))
+}
+
+pub layer Exchange.Engine(
+    config: ApiConfig, board: std.sync.Shared<std.sync.Mutex<Board>>, inbox: std.sync.Channel<Command>,
+): http.Exchange needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/v1/chat/completions", ROUTE_CHAT)?
+        b.add(.Post, "/v1/completions", ROUTE_TEXT)?
+        b.add(.Get, "/v1/models", ROUTE_MODELS)?
+        b.add(.Get, "/health", ROUTE_HEALTH)?
+        b.add(.Get, "/metrics", ROUTE_METRICS)?
+        b.add(.Post, "/admin/reload-kernel", ROUTE_RELOAD)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
+        match req.route_id {
+            ROUTE_CHAT => {
+                let r = req.json<ChatRequest>() catch { http.Answered { .. } => return refuse(400, "invalid_request_error", "the body is not a chat completion request") }
+                if r.messages.is_empty() { return refuse(400, "invalid_request_error", "messages is empty") }
+                // No chat template yet: the prompt is the last message alone.
+                let prompt = encode_prompt(r.messages[r.messages.len() - 1].content)
+                let limit = if r.max_completion_tokens is .Some(_) { r.max_completion_tokens } else { r.max_tokens }
+                submit(config, board, inbox, meta, .Chat, r.stream ?? false, prompt, limit)
+            }
+            ROUTE_TEXT => {
+                let r = req.json<CompletionRequest>() catch { http.Answered { .. } => return refuse(400, "invalid_request_error", "the body is not a completion request") }
+                submit(config, board, inbox, meta, .Text, r.stream ?? false, encode_prompt(r.prompt), r.max_tokens)
+            }
+            ROUTE_MODELS => {
+                let id = board.with_mutex { b => b.model.clone() }
+                .Reply(http.Response.json(200, ModelList {
+                    r#object: "list", data: [ModelCard { id, r#object: "model", owned_by: "deepseek-ai" }],
+                }))
+            }
+            ROUTE_HEALTH => {
+                let status = board.with_mutex { b => b.status.clone() }
+                .Reply(http.Response.json(if status.ready { 200 } else { 503 }, status))
+            }
+            ROUTE_METRICS => {
+                let text = board.with_mutex { b => render_metrics(b.status, b.flights.len()) }
+                .Reply(http.Response.text(200, move text).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
+            }
+            _ => reload(config, board, inbox, req)
+        }
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        board.with_mutex { b => b.take(flight.raw(), mut out) }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let open = board.with_mutex { b => b.flights.remove(meta.request_id) }
+        if open is .Some(f) && !f.finished { let _ = inbox.try_send(.Cancel { id: meta.request_id }) }
+    }
+}
+
+priv fn submit(
+    config: ApiConfig, board: std.sync.Shared<std.sync.Mutex<Board>>, inbox: std.sync.Channel<Command>, meta: http.RequestMeta,
+    api: Api, stream: bool, prompt: Vec<i32>, limit: Option<u32>,
+) -> http.Outcome needs { std.sys.Clock } {
+    if config.decode is .Unavailable {
+        return refuse(503, "engine_not_ready", "this engine has no sampler yet; start the host with --echo to test serving")
+    }
+    let room = config.max_seq_len.to_u64()
+    if prompt.is_empty() || prompt.len() >= room {
+        return refuse(400, "invalid_request_error", "the prompt has ${prompt.len()} tokens; this engine takes 1 to ${room - 1}")
+    }
+    let max_tokens = limit ?? std.num.min(DEFAULT_MAX_TOKENS, (room - prompt.len()).to_u32())
+    if max_tokens == 0 || max_tokens.to_u64() > room - prompt.len() {
+        return refuse(400, "invalid_request_error", "max_tokens must be 1 to ${room - prompt.len()} for this prompt")
+    }
+    let id = meta.request_id
+    let flight = Flight {
+        api, stream, created: std.sys.Clock.wall().ns / 1_000_000_000, prompt_tokens: prompt.len().to_u32(),
+    }
+    let refused: Option<str> = board.with_mutex { b =>
+        if !b.status.ready {
+            .Some("no usable tick image is loaded")
+        } else if b.flights.len() >= MAX_FLIGHTS {
+            .Some("too many open requests")
+        } else {
+            b.flights.insert(id, move flight)
+            .None
+        }
+    }
+    if refused is .Some(why) { return refuse(503, "engine_not_ready", why) }
+    let _ = inbox.try_send(.Submit(Request { id, prompt: prompt.clone(), max_tokens }))
+    let head = if stream {
+        http.ResponseHead.sse()
+    } else {
+        http.ResponseHead.ok().with_content_type("application/json") ?? http.ResponseHead.ok()
+    }
+    .Pull { head, flight: http.FlightId.new(id) }
+}
+
+/// Loading a plugin runs its code, so only files already in the kernel directory
+/// qualify. The swap happens between steps; /health reports how it went.
+priv fn reload(
+    config: ApiConfig, board: std.sync.Shared<std.sync.Mutex<Board>>, inbox: std.sync.Channel<Command>, req: http.Request,
+) -> http.Outcome {
+    if config.admin_token is .Some(want) {
+        let got = req.bearer() ?? ""
+        if !std.crypto.ct_eq(got, want) { return refuse(401, "unauthorized", "a valid bearer token is required") }
+    }
+    let r = req.json<ReloadRequest>() catch { http.Answered { .. } => return refuse(400, "invalid_request_error", "the body is not a reload request") }
+    let kind = kernel_named(r.kernel) ?? return refuse(400, "invalid_request_error", "unknown kernel ${r.kernel}")
+    let file = r.file ?? plugin_file(kind)
+    if file.contains("/") || !file.ends_with(".so") {
+        return refuse(400, "invalid_request_error", "file must name a .so inside the kernel directory")
+    }
+    let slot: u64 = 0
+    for i in 0..KERNELS.len() {
+        if KERNELS[i].kind == kind { slot = i }
+    }
+    let generation_before = board.with_mutex { b =>
+        if slot < b.status.kernels.len() { b.status.kernels[slot].generation } else { 0 }
+    }
+    let _ = inbox.try_send(.Reload { kernel: slot, path: std.path.join(config.kernel_dir, file) })
+    .Reply(http.Response.json(202, ReloadAccepted { kernel: r.kernel.clone(), generation_before }))
+}
+
+// Engine thread.
+
+/// The engine's own state besides the EngineState box.
+priv struct Engine {
+    /// Handle of the std.hot box every tick image receives.
+    state: u64
+    /// Rebuilds EngineState after a trap. Refreshed whenever a kernel is swapped, so it
+    /// always names plugins that are still loaded.
+    backup: EngineState
+    tick: TickHost
+}
+
+/// A copy of the state without its requests and pending events.
+priv fn checkpoint(st: EngineState) -> EngineState {
+    let copy = st.clone()
+    copy.waiting = []
+    copy.running = []
+    copy.events = []
+    copy
+}
+
+priv fn kernel_generations(st: EngineState) -> u64 {
+    let n: u64 = 0
+    for k in st.kernels { n += k.generation }
+    n
+}
+
+priv fn accept(mut st: EngineState, move cmd: Command) needs { Gpu, Plugins, std.sys.Fs } {
+    match move cmd {
+        .Submit(r) => st.waiting.push(move r)
+        .Cancel { id } => {
+            st.waiting.retain { r => r.id != id }
+            st.running.retain { r => r.id != id }
+        }
+        .Reload { kernel, path } => try_swap(mut st, kernel, path)
+    }
+}
+
+/// Replaces a state that a trapped tick lost. Weights, pools and plugins carry over;
+/// every open request fails.
+priv fn recover(mut e: Engine, board: std.sync.Shared<std.sync.Mutex<Board>>) {
+    let _ = std.hot.try_box_put<EngineState>(e.state, e.backup.clone())
+    e.tick.fall_back()
+    board.with_mutex { b =>
+        let open = b.flights.keys()
+        for id in open { b.apply(.Failed { id, message: "the engine step crashed" }) }
+    }
+}
+
+priv fn kernel_status(st: EngineState, i: u64) -> KernelStatus {
+    let k = st.kernels[i]
+    let t = st.totals[i]
+    KernelStatus {
+        name: k.kind.name(), loaded: k.loaded is .Some(_), generation: k.generation,
+        build_id: match k.loaded { .Some(l) => l.build_id, .None => 0 }, error: k.error.clone(),
+        runs: t.runs, busy_us: t.busy_us, hbm_bytes: t.hbm_bytes, flops: t.flops,
+    }
+}
+
+priv fn status_of(e: Engine, st: EngineState) -> HostStatus {
+    let r = st.resident
+    HostStatus {
+        ready: e.tick.entry != 0,
+        gpu: r.gpu.ordinal,
+        numa_node: r.gpu.numa_node,
+        weights: r.weight_count(),
+        weight_bytes: r.weight_bytes(),
+        weight_fingerprint: hex(r.fingerprint()),
+        tick_generation: e.tick.generation,
+        tick_traps: e.tick.traps,
+        tick_load_us: e.tick.load_us,
+        tick_error: e.tick.error.clone(),
+        steps: st.steps,
+        prefill_tokens: st.prefill_tokens,
+        decode_tokens: st.decode_tokens,
+        waiting: st.waiting.len(),
+        running: st.running.len(),
+        graphs: st.graphs.len(),
+        kernels: [kernel_status(st, i) for i in 0..st.kernels.len()],
+    }
+}
+
+const TICK_POLL_NS: u64 = 50_000_000
+/// How long an idle engine sleeps before it looks for new files again.
+const IDLE_WAIT_NS: u64 = 20_000_000
+
+/// Runs until stop is set. Between steps it accepts requests, reloads the tick image,
+/// and hands output to the board.
+priv fn engine_loop(
+    mut e: Engine, board: std.sync.Shared<std.sync.Mutex<Board>>, inbox: std.sync.Channel<Command>,
+    server: http.ServerHandle, stop: std.sync.Atomic<bool>,
+) needs { Gpu, Plugins, Dl, TickCalls, std.sys.Fs, std.sys.Clock } {
+    let next_poll: u64 = 0
+    let generations = kernel_generations(e.backup)
+    while !stop.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        if now >= next_poll {
+            next_poll = now + TICK_POLL_NS
+            if e.tick.watch.changed(file_sig(e.tick.path)) { e.tick.load(e.state) }
+        }
+
+        let commands: Vec<Command> = []
+        let _ = inbox.drain(mut commands)
+        let rc = if e.tick.entry == 0 { TICK_IDLE } else { TickCalls.guarded(e.tick.entry, OP_STEP, e.state, now) }
+        if rc == TICK_TRAPPED { recover(mut e, board) }
+
+        let st = std.hot.box_take<EngineState>(e.state)
+        for cmd in move commands { accept(mut st, move cmd) }
+        let events = std.mem.replace(mut st.events, [])
+        if kernel_generations(st) != generations {
+            generations = kernel_generations(st)
+            e.backup = checkpoint(st)
+        }
+        let status = status_of(e, st)
+        let idle = st.waiting.is_empty() && st.running.is_empty()
+        std.hot.box_put(e.state, move st)
+
+        let had_events = !events.is_empty()
+        board.with_mutex { b =>
+            for ev in events { b.apply(ev) }
+            b.status = status
+        }
+        if had_events || rc == TICK_TRAPPED { server.wake() }
+        if idle {
+            if inbox.recv_timeout(IDLE_WAIT_NS) is .Ok(cmd) {
+                let woken = std.hot.box_take<EngineState>(e.state)
+                accept(mut woken, move cmd)
+                std.hot.box_put(e.state, move woken)
+            }
+        }
+    }
+}
+
+// Startup.
+
+/// Allocates every fixed device buffer. One cache slot past max_seqs is spare: graph
+/// capture warms up in it.
+priv fn allocate_pools(a: Args) -> Pools needs { Gpu } fails { GpuError } {
+    let slots = a.max_seqs + 1
+    let blocks = kv_blocks_for(slots, a.max_seq_len)
+    // Compressed rows one block holds, summed over the four layers that write KV: three
+    // pool two tokens per row, layer 20 does not.
+    let rows = blocks.to_u64() * (3 * (PAGE_TOKENS / 2) + PAGE_TOKENS).to_u64()
+    let ring_rows = (slots * SWA_RING).to_u64() * (NUM_LAYERS + NUM_DRAFT_LAYERS).to_u64()
+    let step_rows = std.num.max(MAX_PREFILL_TOKENS, max_bucket(a.max_seqs)).to_u64()
+    let plan_bytes = plan_arena_bytes(a.max_seqs, a.max_seq_len)
+    let scratch_bytes = a.scratch_mib * 1024 * 1024
+    Pools {
+        max_seqs: a.max_seqs,
+        max_seq_len: a.max_seq_len,
+        kv_blocks: blocks,
+        kv_base: Gpu.alloc(rows * FP4_KV_BYTES_PER_TOK)?,
+        swa_base: Gpu.alloc(ring_rows * FP8_SWA_BYTES_PER_TOK)?,
+        indexer_base: Gpu.alloc(rows * FP4_INDEXER_BYTES_PER_TOK)?,
+        plan_base: Gpu.alloc(plan_bytes)?,
+        plan_bytes,
+        topk_base: Gpu.alloc(step_rows * INDEXER_TOPK * 4)?,
+        expert_ids_base: Gpu.alloc(step_rows * EXPERTS_PER_TOKEN * 4)?,
+        expert_weights_base: Gpu.alloc(step_rows * EXPERTS_PER_TOKEN * 4)?,
+        scratch_base: Gpu.alloc(scratch_bytes)?,
+        scratch_bytes,
+    }
+}
+
+/// Opens the GPU, loads the weights and builds the state every tick will share.
+priv fn bring_up(a: Args, bound: NumaBound, cuda: CudaTable, run_dir: str) -> EngineState
+    needs { Gpu, Plugins, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { GpuError, ShardError, EngineError, Stop, std.sys.IoError } {
+    let gpu = Gpu.open(bound, a.gpu.to_i32(), .Primary)?
+    let select = selection(a)?
+    let started = std.sys.Clock.now()
+    let (plan, paths) = plan_model(a.model_dir, select)?
+    let handles = load_weights(plan, paths, gpu.stream)?
+    let ms = (std.sys.Clock.now() - started) / 1_000_000
+    std.sys.Stdio.eprintln("dshost: loaded ${handles.len()} weights, ${plan.total_bytes()} bytes, in $ms ms")
+    let (layers, globals) = group_by_layer(handles, select)
+    let resident = Resident { gpu, layers, globals, pools: allocate_pools(a)? }
+    let policy: GraphPolicy = if a.graphs { .DecodeFull } else { .Disabled }
+    let decode: DecodeMode = if a.echo { .Echo } else { .Unavailable }
+    let st = EngineState.new(cuda, move resident, a.kernel_dir, run_dir, policy, decode, a.profile)
+    load_kernels(mut st)?
+    st
+}
+
+priv fn print_plan(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { ShardError, Stop, std.sys.IoError } {
+    let (plan, paths) = plan_model(a.model_dir, selection(a)?)?
+    let text = "${paths.len()} shards, ${plan.handles.len()} handles, ${plan.copies.len()} copies, ${plan.total_bytes()} bytes\n"
+    text.push("engram tables left out: ${plan.engram_bytes} bytes\n")
+    for name in plan.unknown { text.push("no rule for $name\n") }
+    std.sys.Stdio.write_out(text)?
+}
+
+priv fn check_args(a: Args) fails { Stop } {
+    if a.max_seqs == 0 || a.max_seqs > 1024 { fail Stop { message: "--max-seqs must be 1 to 1024" } }
+    if a.max_seq_len == 0 || a.max_seq_len % PAGE_TOKENS != 0 { fail Stop { message: "--max-seq-len must be a multiple of $PAGE_TOKENS" } }
+    if a.gpu > 7 { fail Stop { message: "--gpu must be 0 to 7" } }
+}
+
+/// What the HTTP thread takes over: a listening server and the signals that stop it.
+priv linear struct Front { server: http.BoundServer, signals: std.sys.SignalWatcher }
+
+/// Signals are claimed first, before a second thread exists that could take them.
+priv fn open_front(port: u16) -> (Front, http.ServerHandle) needs { std.sys.Net, std.sys.Signals } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    errdefer { signals.close() ?? () }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port })?
+    (Front { server, signals }, handle)
+}
+
+priv fn close_front(move f: Front) needs { std.sys.Net, std.sys.Signals } {
+    let Front { server, signals } = move f
+    server.close()
+    signals.close() ?? ()
+}
+
+priv fn run_front(move f: Front)
+    needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let Front { server, signals } = move f
+    defer { signals.close() ?? () }
+    server.run_on_signals(signals)?
+}
+
+priv fn serve(a: Args, move st: EngineState, run_dir: str)
+    needs { Gpu, Plugins, Dl, TickCalls, std.sys.Host, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+    let backup = checkpoint(st)
+    let config = ApiConfig { kernel_dir: a.kernel_dir.clone(), admin_token: a.admin_token.clone(), decode: st.decode, max_seq_len: a.max_seq_len }
+    let e = Engine { state: std.hot.box_new(move st), backup, tick: TickHost.new(a.tick, run_dir) }
+    e.tick.watch = Watch { acted_on: file_sig(a.tick), seen: file_sig(a.tick) }
+    e.tick.load(e.state)
+    if e.tick.entry == 0 { fail Stop { message: e.tick.error.clone() } }
+
+    let board = std.sync.Shared.new_mutex(Board.new(MODEL_NAME))
+    defer board.release_mutex()
+    let inbox = std.sync.Channel.unbounded<Command>()
+    defer inbox.release()
+    let stop = std.sync.Atomic.new(false)
+    let (front, handle) = open_front(a.port)?
+    defer handle.release()
+    let hand_off = std.sync.Channel.new<Front>(1)
+    defer hand_off.close_drain() { move f => close_front(move f) }
+    match move hand_off.try_send(move front) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => close_front(move item)
+    }
+    std.sys.Stdio.eprintln("dshost: serving http://127.0.0.1:${handle.port()}")
+    let fault: str = scope {
+        let web = fork {
+            provide {
+                Exchange.Engine(config, board, inbox), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+            } {
+                let ended: str = try { run_front(hand_off.recv()?)?; "" } catch {
+                    std.sys.IoError { path, kind } => "http: $path: $kind"
+                    std.sync.ChannelClosed {} => "http: no server was handed over"
+                    e => "http: $e"
+                }
+                stop.store(true, .Release)
+                ended
+            }
+        }
+        engine_loop(mut e, board, inbox, handle, stop)
+        web.join_ok()
+    }
+    if !fault.is_empty() { fail Stop { message: fault } }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a: Args = try { cli.try_parse_env_as<Args>("dshost", "0.1.0")? } catch { u => return cli.report(u) }
+    let run_dir = "/tmp/dshost.${std.sys.Process.pid()}"
+    let why: str = provide { std.Unsafe } {
+        provide { std.tasks.PoolTasks, Dl, NumaSys, CudaDriver, PluginCalls, RawMem, TickCalls } {
+            try {
+                check_args(a)?
+                if a.plan_only {
+                    print_plan(a)?
+                } else {
+                    // First of all: threads and allocations made from here on inherit
+                    // the node.
+                    let node = a.gpu / 4
+                    let bound = if a.no_numa {
+                        provide { Numa.Off } { bind_numa(node)? }
+                    } else {
+                        provide { Numa.Linux } { bind_numa(node)? }
+                    }
+                    let cuda = open_driver(a.libcuda)?
+                    std.sys.Fs.make_dir_all(run_dir)?
+                    provide { Gpu.Cuda(cuda), Plugins.Dl } {
+                        let st = bring_up(a, bound, cuda, run_dir)?
+                        serve(a, move st, run_dir)?
+                    }
+                }
+                ""
+            } catch {
+                Stop { message } => message
+                NumaError { node, op, errno } => "cannot bind NUMA node $node: $op failed with errno $errno (--no-numa skips this)"
+                LoadError { path, why } => "$path: $why"
+                GpuError { call, code } => "$call returned $code"
+                EngineError { why } => why
+                std.sys.IoError { path, kind } => "$path: $kind"
+                e => shard_error_text(e)
+            }
+        }
+    }
+    std.sys.Fs.remove_tree(run_dir) ?? ()
+    if why.is_empty() { return 0 }
+    std.sys.Stdio.eprintln("dshost: $why")
+    1
+}
+
+priv fn shard_error_text(e: ShardError) -> str { "bad shard: $e" }

@@ -1,0 +1,402 @@
+namespace dsdisagg.roofline_sim
+
+// Closed-form throughput and latency of each topology from measured GPU ceilings.
+// Results are upper bounds: every kernel is assumed to reach the measured peak, and
+// experts are assumed evenly loaded. Compare topologies with it; do not quote it as
+// a benchmark.
+
+@derive(Copy)
+pub struct Ceilings {
+    /// Sustained HBM copy, bytes/s.
+    pub hbm: f64 = 6.574e12
+    /// One-way GPU-to-GPU copy, bytes/s. The same within and across NUMA nodes.
+    pub link: f64 = 776.6e9
+    /// FP8 GEMM at the 8K shape, FLOP/s.
+    pub fp8: f64 = 4.244e15
+    /// Block-scaled FP8 GEMM. FP4 experts are widened to FP8 and run at this rate.
+    pub mxfp8: f64 = 4.055e15
+    pub bf16: f64 = 2.173e15
+    /// Launch and fence latency of one transfer. Assumed, not measured.
+    pub hop_us: f64 = 2.0
+}
+
+const HIDDEN: f64 = 5120.0
+/// One expert: three HIDDEN x 2304 matrices.
+const EXPERT_PARAMS: f64 = 35_389_440.0
+/// MXFP4: two values per byte and one scale byte per 32.
+const EXPERT_BYTES: f64 = 18_800_640.0
+/// Low-rank Q (1280), K/V (512) and grouped O (1024, 8 groups) projections.
+const ATTENTION_PARAMS: f64 = 126_615_552.0
+/// 64 heads score and mix 641 rows of 512 values.
+const ATTENTION_CORE_FLOPS: f64 = 64.0 * 641.0 * 512.0 * 4.0
+const HEAD_PARAMS: f64 = 129_280.0 * 5120.0
+/// Top-512 compressed FP4 rows, read for every query.
+const TOPK_BYTES: f64 = 512.0 * 288.0
+/// 129 FP8 window rows. Prefill rows share them, decode rows cannot.
+const WINDOW_BYTES: f64 = 129.0 * 528.0
+const INDEX_ROW_BYTES: f64 = 68.0
+/// 32 index heads of 128 values.
+const INDEX_ROW_FLOPS: f64 = 32.0 * 128.0 * 2.0
+/// Activations travel to experts as block-scaled FP8 and return as BF16.
+pub const SEND_ROW_BYTES: f64 = 5280.0
+pub const RETURN_ROW_BYTES: f64 = 10240.0
+
+/// Layers that see every prompt row, and the ones after them.
+const FRONT_LAYERS: u32 = 21
+const BACK_LAYERS: u32 = 19
+/// Index rows scored per context token: layers 2, 8, 14 at 2:1 and 20 at 1:1,
+/// then 24, 28, 32 and 36 at 1:1.
+const FRONT_SCAN: f64 = 2.5
+const BACK_SCAN: f64 = 4.0
+
+/// Micro-batches one GPU keeps in flight at most.
+pub const MAX_MICRO_BATCHES: u32 = 4
+/// Prompts a mixed step takes chunks from at most.
+const MAX_OPEN_PROMPTS: u32 = 16
+
+@derive(Copy)
+pub struct Workload {
+    pub concurrency: u32
+    pub prompt: u32 = 8192
+    pub output: u32 = 1024
+    /// Prompt tokens served from the prefix cache.
+    pub cached: u32 = 0
+    /// Rows a decoding sequence adds to a step: 1 plus the drafts to verify.
+    pub rows_per_seq: f64 = 1.0
+    /// Tokens a sequence gains per step.
+    pub tokens_per_step: f64 = 1.0
+}
+
+/// How one engine shares its GPUs between prompts and decoding.
+@derive(Copy, Eq, Show)
+pub enum Batching {
+    /// A step is either prefill or decode.
+    Separate
+    /// Decode steps carry prompt chunks.
+    Mixed
+}
+
+@derive(Copy, Show)
+pub struct Estimate {
+    pub requests_per_s: f64
+    pub output_tokens_per_s: f64
+    pub ttft_ms: f64
+    /// Mean time between output tokens of one sequence.
+    pub itl_ms: f64
+    pub decoding: f64
+}
+
+priv fn max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+priv fn powi(x: f64, n: u32) -> f64 {
+    loop (acc: f64 = 1.0, base: f64 = x, left: u32 = n) {
+        if left == 0 { break acc }
+        continue(if left % 2 == 1 { acc * base } else { acc }, base * base, left / 2)
+    }
+}
+
+/// Expected number of expert GPUs one row visits, out of `gpus`.
+pub fn fan_out(gpus: u32) -> f64 {
+    let g = gpus.to_f64()
+    g * (1.0 - powi(1.0 - 1.0 / g, dsdisagg.topology.EXPERTS_PER_TOKEN))
+}
+
+/// Rows in one micro-batch from which experts are limited by arithmetic, not by
+/// reading their weights. It does not depend on how many GPUs share the experts.
+pub fn compute_bound_rows(c: Ceilings) -> f64 {
+    let read_s = EXPERT_BYTES / c.hbm
+    let row_s = 2.0 * EXPERT_PARAMS / c.mxfp8
+    read_s / row_s * dsdisagg.topology.NUM_EXPERTS.to_f64() / dsdisagg.topology.EXPERTS_PER_TOKEN.to_f64()
+}
+
+/// One-way transfer time.
+pub fn transfer_us(c: Ceilings, bytes: f64) -> f64 { c.hop_us + bytes / c.link * 1.0e6 }
+
+/// GPUs that run one batch together.
+@derive(Copy)
+priv struct Pool {
+    prefill: u32
+    decode: u32
+    experts: u32
+    /// Attention and experts are the same GPUs.
+    colocated: bool = false
+    /// The same attention GPUs serve prompts and decoding.
+    joint: bool = true
+}
+
+priv fn colocated(n: u32) -> Pool { .{ prefill: n, decode: n, experts: n, colocated: true } }
+
+/// Rows of one step. `prompts` is how many prompts the prefill rows come from: one
+/// prompt's rows stay on one attention GPU.
+@derive(Copy)
+priv struct Rows { decode: f64, prefill: f64, prompts: f64, context: f64 }
+
+priv fn attention_us(c: Ceilings, decode: f64, prefill: f64, scan: f64) -> f64 {
+    if decode + prefill <= 0.0 { return 0.0 }
+    let rows = decode + prefill
+    let weights = ATTENTION_PARAMS + EXPERT_PARAMS
+    let bytes = weights + rows * TOPK_BYTES + decode * (WINDOW_BYTES + scan * INDEX_ROW_BYTES)
+    let core = rows * ATTENTION_CORE_FLOPS + (decode + prefill / 2.0) * scan * INDEX_ROW_FLOPS
+    let compute = rows * 2.0 * (ATTENTION_PARAMS + EXPERT_PARAMS) / c.fp8 + core / c.bf16
+    max(bytes / c.hbm, compute) * 1.0e6
+}
+
+/// Experts of one layer spread over `gpus`, for `rows` rows in total.
+priv fn expert_us(c: Ceilings, rows: f64, gpus: u32) -> f64 {
+    if rows <= 0.0 { return 0.0 }
+    let experts = dsdisagg.topology.NUM_EXPERTS.to_f64()
+    let picks = dsdisagg.topology.EXPERTS_PER_TOKEN.to_f64()
+    let idle = powi(1.0 - picks / experts, max(rows, 1.0).to_u32())
+    let bytes = experts * (1.0 - idle) * EXPERT_BYTES
+    let compute = rows * picks * 2.0 * EXPERT_PARAMS / c.mxfp8
+    max(bytes / c.hbm, compute) / gpus.to_f64() * 1.0e6
+}
+
+/// Time of each stage of one layer for one micro-batch, on its busiest GPU.
+priv fn stages(c: Ceilings, p: Pool, r: Rows, scan: f64) -> dsdisagg.afd_pipeline.StageNs {
+    let shards = min(p.prefill.to_f64(), max(r.prompts, 1.0))
+    let prefill = r.prefill / shards
+    let decode = if r.decode > 0.0 { max(r.decode / p.decode.to_f64(), 1.0) } else { 0.0 }
+    let busiest = if p.joint { decode + prefill } else { max(decode, prefill) }
+    let attention = if p.joint {
+        attention_us(c, decode, prefill, scan)
+    } else {
+        max(attention_us(c, decode, 0.0, scan), attention_us(c, 0.0, prefill, scan))
+    }
+    let experts = p.experts.to_f64()
+    let copies = fan_out(p.experts) * (if p.colocated { (experts - 1.0) / experts } else { 1.0 })
+    let per_expert_gpu = (r.decode + r.prefill) / experts
+    // Links are full duplex: the busier end of each direction sets the time.
+    let crossing = max(busiest, per_expert_gpu) * copies / c.link * 1.0e6
+    dsdisagg.afd_pipeline.StageNs {
+        attention: (attention * 1.0e3).to_u64(),
+        send: ((c.hop_us + crossing * SEND_ROW_BYTES) * 1.0e3).to_u64(),
+        expert: (expert_us(c, r.decode + r.prefill, p.experts) * 1.0e3).to_u64(),
+        back: ((c.hop_us + crossing * RETURN_ROW_BYTES) * 1.0e3).to_u64(),
+    }
+}
+
+/// Best time for `layers` layers over the allowed numbers of micro-batches. Splitting
+/// overlaps work, but every part reads the expert weights again.
+priv fn layers_us(c: Ceilings, p: Pool, r: Rows, scan: f64, layers: u32) -> f64 {
+    let best = std.u64.MAX
+    for m in 1..=MAX_MICRO_BATCHES {
+        let n = m.to_f64()
+        let s = stages(c, p, Rows { decode: r.decode / n, prefill: r.prefill / n, ..r }, scan)
+        best = std.num.min(best, dsdisagg.afd_pipeline.makespan_ns(s, m, layers, p.colocated))
+    }
+    best.to_f64() / 1.0e3
+}
+
+/// Prompt tokens that prefill must compute.
+priv fn fresh(w: Workload) -> f64 { (w.prompt - w.cached).to_f64() }
+
+priv fn step_us(c: Ceilings, p: Pool, w: Workload, r: Rows) -> f64 {
+    let kept = min(1.0, dsdisagg.topology.YOCO_REPLAY_TOKENS.to_f64() / fresh(w))
+    let back = Rows { prefill: r.prefill * kept, ..r }
+    let front_us = layers_us(c, p, r, FRONT_SCAN / FRONT_LAYERS.to_f64() * r.context, FRONT_LAYERS)
+    let back_us = layers_us(c, p, back, BACK_SCAN / BACK_LAYERS.to_f64() * r.context, BACK_LAYERS)
+    let sampled = r.decode / p.decode.to_f64() + r.prefill / fresh(w)
+    let head_s = max(2.0 * HEAD_PARAMS / c.hbm, sampled * 2.0 * HEAD_PARAMS / c.bf16)
+    front_us + back_us + head_s * 1.0e6
+}
+
+/// One step of `prompts` whole prompts.
+priv fn prefill_us(c: Ceilings, p: Pool, w: Workload, prompts: u32) -> f64 {
+    let n = prompts.to_f64()
+    let rows = Rows { decode: 0.0, prefill: n * fresh(w), prompts: n, context: w.prompt.to_f64() }
+    step_us(c, p, w, rows)
+}
+
+/// One step of `seqs` decoding sequences, halfway through their output on average.
+priv fn decode_us(c: Ceilings, p: Pool, w: Workload, seqs: f64) -> f64 {
+    let context = w.prompt.to_f64() + w.output.to_f64() / 2.0
+    step_us(c, p, w, Rows { decode: seqs * w.rows_per_seq, prefill: 0.0, prompts: 1.0, context })
+}
+
+priv fn finish(w: Workload, requests_per_s: f64, ttft_us: f64, itl_us: f64, decoding: f64) -> Estimate {
+    Estimate {
+        requests_per_s,
+        output_tokens_per_s: requests_per_s * w.output.to_f64(),
+        ttft_ms: ttft_us / 1.0e3,
+        itl_ms: itl_us / 1.0e3,
+        decoding,
+    }
+}
+
+priv fn steps_per_request(w: Workload) -> f64 { w.output.to_f64() / w.tokens_per_step }
+
+/// Prefill steps pause decoding: a request pays for its share of both.
+priv fn separate(c: Ceilings, p: Pool, w: Workload) -> Estimate {
+    let seqs = w.concurrency.to_f64()
+    let best = finish(w, 0.0, 0.0, 0.0, 0.0)
+    for k in 1..=std.num.min(w.concurrency, 2 * p.prefill) {
+        let prefill = prefill_us(c, p, w, k)
+        let decode = decode_us(c, p, w, seqs)
+        let cost = prefill / k.to_f64() + steps_per_request(w) * decode / seqs
+        let ttft = prefill + (if w.concurrency > 1 { decode } else { 0.0 })
+        let itl = (cost * seqs - ttft) / w.output.to_f64()
+        if 1.0e6 / cost > best.requests_per_s { best = finish(w, 1.0e6 / cost, ttft, itl, seqs) }
+    }
+    best
+}
+
+/// Every step advances all decoders and just enough prompt rows to replace the
+/// sequences that finish.
+priv fn mixed(c: Ceilings, p: Pool, w: Workload) -> Estimate {
+    if w.concurrency < 2 { return separate(c, p, w) }
+    let best = finish(w, 0.0, 0.0, 0.0, 0.0)
+    for k in 1..=std.num.min(w.concurrency - 1, MAX_OPEN_PROMPTS) {
+        let prompts = k.to_f64()
+        let seqs = w.concurrency.to_f64() - prompts
+        let chunk = seqs * fresh(w) / steps_per_request(w)
+        // A step cannot take more rows than the open prompts have.
+        if chunk > prompts * fresh(w) { continue }
+        let context = w.prompt.to_f64() + w.output.to_f64() / 2.0
+        let step = step_us(c, p, w, Rows { decode: seqs * w.rows_per_seq, prefill: chunk, prompts, context })
+        let rate = seqs / (steps_per_request(w) * step) * 1.0e6
+        if rate > best.requests_per_s {
+            let steps = prompts * fresh(w) / chunk
+            best = finish(w, rate, steps * step, step / w.tokens_per_step, seqs)
+        }
+    }
+    best
+}
+
+/// Two engines and one handoff. The slower side sets the rate; the closed loop
+/// decides how many requests wait on each.
+priv fn split(c: Ceilings, prefill: Pool, decode: Pool, w: Workload) -> Estimate {
+    let handoff = transfer_us(c, dsdisagg.topology.handoff_bytes(w.prompt).to_f64())
+    // Prefill batch with the best rate.
+    let batch: u32 = 1
+    let prefill_rate: f64 = 0.0
+    for k in 1..=std.num.min(w.concurrency, 2 * prefill.prefill) {
+        let rate = k.to_f64() / prefill_us(c, prefill, w, k)
+        if rate > prefill_rate {
+            prefill_rate = rate
+            batch = k
+        }
+    }
+    let seqs = w.concurrency.to_f64()
+    let steps = steps_per_request(w)
+    if w.concurrency == 1 {
+        let ttft = prefill_us(c, prefill, w, 1) + handoff
+        let itl = decode_us(c, decode, w, 1.0) / w.tokens_per_step
+        return finish(w, 1.0e6 / (ttft + itl * w.output.to_f64()), ttft, itl, 1.0)
+    }
+    // Largest number of decoders that prefill can keep supplied, by bisection.
+    let service = prefill_us(c, prefill, w, batch) + handoff
+    let lo: f64 = 0.0
+    let hi = seqs
+    for _ in 0..40 {
+        let mid = (lo + hi) / 2.0
+        let rate = mid / (steps * decode_us(c, decode, w, mid))
+        if rate <= prefill_rate && mid + rate * service <= seqs { lo = mid } else { hi = mid }
+    }
+    let step = decode_us(c, decode, w, lo)
+    let rate = lo / (steps * step)
+    // Whoever is not decoding waits for prefill or is in it.
+    finish(w, rate * 1.0e6, (seqs - lo) / rate, step / w.tokens_per_step, lo)
+}
+
+pub fn estimate(c: Ceilings, t: dsdisagg.topology.Topology, w: Workload, batching: Batching) -> Estimate {
+    match t {
+        .Colocated(n) => run(c, colocated(n), w, batching),
+        .PrefillDecode { prefill, decode } => split(c, colocated(prefill), colocated(decode), w),
+        .AttentionExpert { attention, experts } =>
+            run(c, .{ prefill: attention, decode: attention, experts }, w, batching),
+        .SharedExpert { prefill, decode, experts } => run(c, .{ prefill, decode, experts, joint: false }, w, batching),
+    }
+}
+
+priv fn run(c: Ceilings, p: Pool, w: Workload, batching: Batching) -> Estimate {
+    match batching {
+        .Separate => separate(c, p, w),
+        .Mixed => mixed(c, p, w),
+    }
+}
+
+@derive(Copy)
+pub struct Choice { pub topology: dsdisagg.topology.Topology, pub batching: Batching }
+
+pub const COMPARED: [Choice; 10] = [
+    .{ topology: .Colocated(8), batching: .Separate },
+    .{ topology: .Colocated(8), batching: .Mixed },
+    .{ topology: .PrefillDecode { prefill: 4, decode: 4 }, batching: .Separate },
+    .{ topology: .PrefillDecode { prefill: 5, decode: 3 }, batching: .Separate },
+    .{ topology: .PrefillDecode { prefill: 6, decode: 2 }, batching: .Separate },
+    .{ topology: .AttentionExpert { attention: 2, experts: 6 }, batching: .Mixed },
+    .{ topology: .AttentionExpert { attention: 3, experts: 5 }, batching: .Mixed },
+    .{ topology: .AttentionExpert { attention: 4, experts: 4 }, batching: .Mixed },
+    .{ topology: .SharedExpert { prefill: 4, decode: 2, experts: 2 }, batching: .Mixed },
+    .{ topology: .SharedExpert { prefill: 3, decode: 1, experts: 4 }, batching: .Mixed },
+]
+
+priv fn push_padded(mut out: str, cell: str, width: u64) {
+    for _ in cell.len()..std.num.max(width, cell.len()) { out.push(" ") }
+    out.push(cell)
+}
+
+/// One table per concurrency. The last columns are the traffic of the n-gram tables
+/// and the fastest place for them that leaves enough memory.
+pub fn report(c: Ceilings, base: Workload) -> str {
+    let out: str = ""
+    for n in [1u32, 64, 512, 2048] {
+        let w = Workload { concurrency: n, ..base }
+        out.push("c=$n, ${w.prompt} in / ${w.output} out\n")
+        for cell in ["topology", "out tok/s", "TTFT ms", "ITL ms", "decoding", "engram GB/s", "engram home"] { push_padded(mut out, cell, 20) }
+        out.push("\n")
+        for x in COMPARED {
+            let e = estimate(c, x.topology, w, x.batching)
+            let name = x.topology.label()
+            if x.batching == .Mixed { name.push(" mixed") }
+            push_padded(mut out, name, 20)
+            push_padded(mut out, std.text.fmt_f64_fixed(e.output_tokens_per_s, 0), 20)
+            push_padded(mut out, std.text.fmt_f64_fixed(e.ttft_ms, 1), 20)
+            push_padded(mut out, std.text.fmt_f64_fixed(e.itl_ms, 2), 20)
+            push_padded(mut out, std.text.fmt_f64_fixed(e.decoding, 0), 20)
+            push_padded(mut out, std.text.fmt_f64_fixed(engram_bytes_per_s(w, e) / 1.0e9, 1), 20)
+            push_padded(mut out, engram_home(x.topology, n, w.prompt + w.output), 20)
+            out.push("\n")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Table rows the whole node fetches per second. Rows depend only on token ids, so
+/// they can be fetched before a step starts and only have to keep up on average.
+pub fn engram_bytes_per_s(w: Workload, e: Estimate) -> f64 {
+    let rows = fresh(w) + w.output.to_f64() * w.rows_per_seq / w.tokens_per_step
+    e.requests_per_s * rows * dsdisagg.topology.ENGRAM_ROW_BYTES.to_f64()
+}
+
+/// Fastest n-gram placement that fits.
+priv fn engram_home(t: dsdisagg.topology.Topology, seqs: u32, context: u32) -> str {
+    if t.fits(seqs, context, .PerEngine) {
+        "per engine"
+    } else if t.fits(seqs, context, .Node) {
+        "node"
+    } else if t.fits(seqs, context, .Host) {
+        "host"
+    } else {
+        "does not fit"
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let c = Ceilings {}
+        std.sys.Stdio.write_out("One token per step\n\n")?
+        std.sys.Stdio.write_out(report(c, .{ concurrency: 1 }))?
+        // Five drafts, 3.2 tokens gained: the low end of published averages.
+        std.sys.Stdio.write_out("Speculative: 6 rows and 3.2 tokens per step\n\n")?
+        std.sys.Stdio.write_out(report(c, .{ concurrency: 1, rows_per_seq: 6.0, tokens_per_step: 3.2 }))?
+        std.sys.Stdio.write_out("Speculative, 90% of the prompt cached\n\n")?
+        std.sys.Stdio.write_out(report(c, .{ concurrency: 1, cached: 7372, rows_per_seq: 6.0, tokens_per_step: 3.2 }))?
+        let rows = std.text.fmt_f64_fixed(compute_bound_rows(c), 0)
+        std.sys.Stdio.write_out("Experts turn compute-bound at $rows rows per micro-batch\n")?
+    }
+}

@@ -1,0 +1,6 @@
+namespace dsdisagg.gen_header
+
+/// Prints the C header of the ring structs: `blood run dsdisagg.gen_header.main`.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } { std.sys.Stdio.write_out(dsdisagg.nvlink_ring.c_header())? }
+}

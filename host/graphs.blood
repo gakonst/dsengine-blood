@@ -1,0 +1,181 @@
+/// Running a plan: eagerly through the loaded plugins, or by replaying a captured
+/// CUDA graph.
+///
+/// A captured graph holds pointers into the plugins that recorded it. Swapping a
+/// plugin therefore recaptures every graph before the old plugin is unloaded.
+namespace dshost
+
+/// A step, capture or swap that failed. The engine keeps running.
+@derive(Eq, Show)
+pub struct EngineError { pub why: str }
+
+priv fn gpu_failed(call: str, code: i32) -> EngineError { EngineError { why: "$call returned $code" } }
+
+pub fn hex(x: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(x, 16, .Lower)
+    "0x${std.text.from_utf8_lossy(b)}"
+}
+
+/// Kernels a phase runs on every layer, in order.
+priv fn kernels_for(phase: u32) -> [KernelKind; 2] {
+    if phase == PHASE_PREFILL { [.CsaPrefill, .Mxfp4Moe] } else { [.DecodeKvSwa, .Mxfp4Moe] }
+}
+
+/// True once every kernel that phase cannot run without is loaded.
+pub fn EngineState.can_run(st: EngineState, phase: u32) -> bool {
+    for kind in kernels_for(phase) {
+        if st.kernel(kind) is .None { return false }
+    }
+    true
+}
+
+/// Runs every resident layer eagerly. A standalone indexer plugin, when one is loaded,
+/// first picks the top-k on the layers that own one.
+pub fn run_layers(st: EngineState, plan: DsBatchPlan, mut totals: Vec<KernelTotals>) needs { Plugins } fails { EngineError } {
+    let r = st.resident
+    for layer in r.layers {
+        if layer.spec.index_source_layer == layer.spec.layer_idx.to_i32() {
+            if st.kernel(.LightningIndexer) is .Some(k) { run_kernel(st, .LightningIndexer, k, plan, layer, mut totals)? }
+        }
+        for kind in kernels_for(plan.phase) {
+            let k = st.kernel(kind) ?? fail EngineError { why: "no ${kind.name()} kernel is loaded" }
+            run_kernel(st, kind, k, plan, layer, mut totals)?
+        }
+    }
+}
+
+priv fn run_kernel(
+    st: EngineState, kind: KernelKind, k: LoadedKernel, plan: DsBatchPlan, layer: LayerWeights, mut totals: Vec<KernelTotals>,
+) needs { Plugins } fails { EngineError } {
+    let p = st.resident.pools
+    let code = if st.profile {
+        let m = DsKernelMetrics {}
+        let code = Plugins.run_profiled(k, plan, layer.spec, layer.handles, p.scratch_base, p.scratch_bytes, mut m)
+        for i in 0..totals.len() {
+            if KERNELS[i].kind == kind {
+                totals[i].runs += 1
+                totals[i].busy_us += m.elapsed_us
+                totals[i].hbm_bytes += m.hbm_bytes
+                totals[i].flops += m.flops
+            }
+        }
+        code
+    } else {
+        Plugins.run(k, plan, layer.spec, layer.handles, p.scratch_base, p.scratch_bytes)
+    }
+    if code != 0 { fail EngineError { why: "${kind.name()} failed on layer ${layer.spec.layer_idx} with status $code" } }
+}
+
+/// Runs one staged plan to completion.
+///
+/// Under DecodeFull a decode step without a captured graph is an error, not a reason
+/// to run eagerly: a silent fallback would only show up as lost throughput.
+pub fn run_plan(st: EngineState, s: StagedPlan, mut totals: Vec<KernelTotals>) needs { Gpu, Plugins } fails { EngineError } {
+    let gpu = st.resident.gpu
+    try {
+        Gpu.upload(gpu.stream, st.resident.pools.plan_base, s.arrays)?
+        if st.graph_policy is .DecodeFull && s.plan.phase == PHASE_DECODE {
+            let key = s.plan.cuda_graph_key
+            let i = st.graphs.find_index({ g => g.key == key })
+                ?? fail EngineError { why: "no graph was captured for key ${hex(key)}" }
+            Gpu.launch_graph(st.graphs[i].exec, gpu.stream)?
+        } else {
+            run_layers(st, s.plan, mut totals)?
+        }
+        Gpu.sync(gpu.stream)?
+    } catch {
+        GpuError { call, code } => fail gpu_failed(call, code)
+        e => fail e
+    }
+}
+
+// Capture.
+
+/// Scratch bytes compared between an eager run and its replay.
+const COMPARED_SCRATCH: u64 = 4 * 1024 * 1024
+
+/// Digest of what a step writes besides the cache: hidden states and routing.
+priv fn output_digest(r: Resident, rows: u64) -> u64 needs { Gpu } fails { GpuError } {
+    let p = r.pools
+    Gpu.sync(r.gpu.stream)?
+    let scratch = std.bytes.Bytes.zeroed(std.num.min(COMPARED_SCRATCH, p.scratch_bytes))
+    let routing = std.bytes.Bytes.zeroed(rows * EXPERTS_PER_TOKEN * 4)
+    let digest: u64 = 0
+    Gpu.download(p.scratch_base, mut scratch.slice_mut(0, scratch.len()))?
+    digest = std.hash.xxh64(scratch, digest)
+    for base in [p.expert_ids_base, p.expert_weights_base] {
+        Gpu.download(base, mut routing.slice_mut(0, routing.len()))?
+        digest = std.hash.xxh64(routing, digest)
+    }
+    digest
+}
+
+priv fn clear_outputs(r: Resident, rows: u64) needs { Gpu } fails { GpuError } {
+    let p = r.pools
+    Gpu.fill(p.scratch_base, 0, std.num.min(COMPARED_SCRATCH, p.scratch_bytes))?
+    Gpu.fill(p.expert_ids_base, 0, rows * EXPERTS_PER_TOKEN * 4)?
+    Gpu.fill(p.expert_weights_base, 0, rows * EXPERTS_PER_TOKEN * 4)?
+}
+
+/// Captures one graph per decode bucket and proves each one: the same plan runs
+/// eagerly and as a replay from cleared outputs, and both must write the same bytes.
+/// Work a plugin does outside the stream is missing from a graph, and this is what
+/// catches it. Returns the graphs; on failure none are left behind.
+///
+/// Warm-up rows use the spare cache slot past max_seqs, so a capture during a hot
+/// swap cannot disturb running sequences.
+pub fn capture_cuda_graphs(st: EngineState) -> Vec<GraphEntry> needs { Gpu, Plugins } fails { EngineError } {
+    let made: Vec<GraphEntry> = []
+    let bucket: u32 = 1
+    while bucket <= max_bucket(st.resident.pools.max_seqs) {
+        match (try capture_one(st, bucket)) {
+            .Ok(g) => made.push(g)
+            .Err(e) => { drop_graphs(made); fail e }
+        }
+        bucket *= 2
+    }
+    made
+}
+
+priv fn capture_one(st: EngineState, bucket: u32) -> GraphEntry needs { Gpu, Plugins } fails { EngineError } {
+    let r = st.resident
+    let stream = r.gpu.stream
+    let rows: Vec<PlanRow> = []
+    for i in 0..bucket {
+        rows.push(PlanRow { slot: r.pools.max_seqs, first_position: i % r.pools.max_seq_len, tokens: [i.to_i32() + 3] })
+    }
+    let s = stage_plan(r, PHASE_DECODE, rows, 0)
+    s.plan.flags |= FLAG_CAPTURE_GRAPH
+    // Capture runs are not served work, so they stay out of the metrics.
+    let unused: Vec<KernelTotals> = []
+    try {
+        Gpu.upload(stream, r.pools.plan_base, s.arrays)?
+        clear_outputs(r, bucket.to_u64())?
+        run_layers(st, s.plan, mut unused)?
+        let eager = output_digest(r, bucket.to_u64())?
+
+        Gpu.begin_capture(stream)?
+        let recorded = try run_layers(st, s.plan, mut unused)
+        // The stream stays in capture mode until this runs, even after a failure.
+        let exec = Gpu.end_capture(stream)?
+        if recorded is .Err(e) { Gpu.drop_graph(exec)?; fail e }
+        // Cleared only now, so writes made while capturing cannot pass for the replay's.
+        clear_outputs(r, bucket.to_u64())?
+        Gpu.launch_graph(exec, stream)?
+        let replayed = output_digest(r, bucket.to_u64())?
+        if eager != replayed {
+            Gpu.drop_graph(exec)?
+            fail EngineError { why: "graph for $bucket rows replays to §{hex(replayed)}, eager gave §{hex(eager)}" }
+        }
+        GraphEntry { key: s.plan.cuda_graph_key, exec }
+    } catch {
+        GpuError { call, code } => fail gpu_failed(call, code)
+        e => fail e
+    }
+}
+
+pub fn drop_graphs(graphs: Vec<GraphEntry>) needs { Gpu } {
+    // A graph that cannot be destroyed is only a leak; nothing refers to it any more.
+    for g in graphs { Gpu.drop_graph(g.exec) ?? () }
+}

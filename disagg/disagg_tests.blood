@@ -1,0 +1,493 @@
+namespace dsdisagg.disagg_tests
+
+fn near(got: f64, want: f64, tolerance: f64) -> bool {
+    let off = got - want
+    (if off < 0.0 { -off } else { off }) <= want * tolerance
+}
+
+// Topology.
+
+test "roles cover the node and only talk where the data flows" {
+    let t = dsdisagg.topology.Topology.SharedExpert { prefill: 4, decode: 2, experts: 2 }
+    assert t.is_valid() && t.num_gpus() == 8
+    assert t.role(3) == .PrefillAttention && t.role(4) == .DecodeAttention && t.role(6) == .Expert
+    // Attention to experts and back, and finished prompts to decode attention.
+    assert t.sends(0, 6) && t.sends(6, 0) && t.sends(5, 7)
+    assert t.sends(0, 4) && !t.sends(4, 0)
+    assert !t.sends(6, 7) && !t.sends(0, 1) && !t.sends(0, 0)
+    let split = dsdisagg.topology.Topology.PrefillDecode { prefill: 4, decode: 4 }
+    assert split.sends(0, 3) && split.sends(3, 4) && !split.sends(4, 3)
+    assert !dsdisagg.topology.Topology.AttentionExpert { attention: 4, experts: 5 }.is_valid()
+    assert !dsdisagg.topology.Topology.PrefillDecode { prefill: 8, decode: 0 }.is_valid()
+}
+
+test "two decode GPUs cannot hold their own n-gram tables and 2048 sequences" {
+    let t = dsdisagg.topology.Topology.PrefillDecode { prefill: 6, decode: 2 }
+    assert !t.fits(2048, 9216, .PerEngine)
+    assert t.fits(2048, 9216, .Node)
+    // Experts alone take half of the weights on each decode GPU.
+    assert t.gpu_bytes(7, 0, 9216, .Host) == 289_000_000_000 / 2 + 24_000_000_000
+    assert dsdisagg.topology.Topology.Colocated(8).fits(2048, 9216, .PerEngine)
+    // Experts do not need the dense weights or any cache.
+    let split = dsdisagg.topology.Topology.AttentionExpert { attention: 2, experts: 6 }
+    assert split.gpu_bytes(7, 2048, 9216, .Host) == 289_000_000_000 / 6
+}
+
+test "an 8K prompt hands over 10.4 MB in about 15 us" {
+    assert dsdisagg.topology.handoff_bytes(8192) == 64 * 115_200 + 128 * 528 * 43 + 98_304
+    let us = dsdisagg.roofline_sim.transfer_us(.{}, dsdisagg.topology.handoff_bytes(8192).to_f64())
+    assert near(us, 15.4, 0.01)
+}
+
+test "a decode pair takes 186 ms to load its experts, or nothing if it kept them" {
+    let bytes = dsdisagg.topology.reshard_bytes(2, 0)
+    assert near(dsdisagg.roofline_sim.transfer_us(.{}, bytes.to_f64()), 186_068.0, 0.001)
+    assert dsdisagg.topology.reshard_bytes(2, bytes) == 0
+}
+
+test "the split moves only after steady pressure on one side" {
+    let s = dsdisagg.topology.ElasticSplit.new(4, 4)
+    let busy_prefill = dsdisagg.topology.Pressure {
+        prefill_wait_us: 900, prefill_target_us: 500, decode_step_us: 4, decode_target_us: 10,
+    }
+    let calm = dsdisagg.topology.Pressure { prefill_wait_us: 100, ..busy_prefill }
+    for _ in 0..7 { assert !s.observe(busy_prefill) }
+    assert !s.observe(calm)
+    for _ in 0..7 { assert !s.observe(busy_prefill) }
+    assert s.observe(busy_prefill)
+    assert s.prefill == 5 && s.decode == 3
+    let busy_decode = dsdisagg.topology.Pressure {
+        prefill_wait_us: 10, prefill_target_us: 500, decode_step_us: 20, decode_target_us: 10,
+    }
+    for _ in 0..100 { let _ = s.observe(busy_decode) }
+    assert s.prefill == 2 && s.decode == 6
+}
+
+// Rooflines.
+
+fn rate(t: dsdisagg.topology.Topology, w: dsdisagg.roofline_sim.Workload, b: dsdisagg.roofline_sim.Batching) -> dsdisagg.roofline_sim.Estimate {
+    dsdisagg.roofline_sim.estimate(.{}, t, w, b)
+}
+
+test "experts are limited by HBM below about 10.5K rows" {
+    assert near(dsdisagg.roofline_sim.compute_bound_rows(.{}), 10486.0, 0.001)
+    // One row meets 6 of 384 experts: on 8 GPUs that is 4.4 different GPUs.
+    assert near(dsdisagg.roofline_sim.fan_out(8), 4.41, 0.01)
+    assert dsdisagg.roofline_sim.fan_out(1) == 1.0
+}
+
+test "one engine on all GPUs has the best throughput at every load" {
+    for (draft, cached) in [(false, 0u32), (true, 0), (true, 7372)] {
+        for n in [1u32, 64, 512, 2048] {
+            let w = dsdisagg.roofline_sim.Workload {
+                concurrency: n,
+                cached,
+                rows_per_seq: if draft { 6.0 } else { 1.0 },
+                tokens_per_step: if draft { 3.2 } else { 1.0 },
+            }
+            let whole = std.num.max(
+                rate(.Colocated(8), w, .Mixed).output_tokens_per_s, rate(.Colocated(8), w, .Separate).output_tokens_per_s,
+            )
+            for x in dsdisagg.roofline_sim.COMPARED {
+                let e = rate(x.topology, w, x.batching)
+                assert e.output_tokens_per_s > 0.0 && e.ttft_ms > 0.0 && e.itl_ms > 0.0
+                assert e.output_tokens_per_s <= whole
+            }
+        }
+    }
+}
+
+test "n-gram tables need little enough bandwidth to live in host memory" {
+    let w = dsdisagg.roofline_sim.Workload { concurrency: 2048 }
+    let traffic = dsdisagg.roofline_sim.engram_bytes_per_s(w, rate(.Colocated(8), w, .Mixed))
+    // About 15 GB/s for the whole node, against 776.6 GB/s for a single GPU's link.
+    assert near(traffic, 15.0e9, 0.05)
+}
+
+test "estimates obey the closed loop" {
+    for n in [64u32, 512, 2048] {
+        let w = dsdisagg.roofline_sim.Workload { concurrency: n }
+        for x in dsdisagg.roofline_sim.COMPARED {
+            let e = rate(x.topology, w, x.batching)
+            // Little's law: requests in flight = rate x time each one takes.
+            let in_flight = e.requests_per_s * (e.ttft_ms + e.itl_ms * 1024.0) / 1000.0
+            assert near(in_flight, n.to_f64(), 0.02)
+        }
+    }
+}
+
+test "more bandwidth does not make a topology slower" {
+    let w = dsdisagg.roofline_sim.Workload { concurrency: 512 }
+    for x in dsdisagg.roofline_sim.COMPARED {
+        let base = dsdisagg.roofline_sim.estimate(.{}, x.topology, w, x.batching)
+        let faster = dsdisagg.roofline_sim.estimate(.{ hbm: 13.0e12, link: 1.5e12 }, x.topology, w, x.batching)
+        assert faster.output_tokens_per_s >= base.output_tokens_per_s * 0.99
+    }
+}
+
+// Pipeline timing.
+
+test "three micro-batches keep both sides busy where one leaves them idle" {
+    let s = dsdisagg.afd_pipeline.StageNs { attention: 100, send: 20, expert: 100, back: 30 }
+    // One micro-batch leaves each side idle more than half of the time.
+    assert dsdisagg.afd_pipeline.makespan_ns(s, 1, 40, false) == 250 * 40
+    // Three keep both sides busy: 40 layers cost 3 x 100 each, plus one tail.
+    let packed = dsdisagg.afd_pipeline.makespan_ns(s, 3, 40, false)
+    assert packed >= 300 * 40 && packed <= 300 * 40 + 250
+}
+
+/// Steady state without scheduling losses: the busiest resource sets the pace, unless
+/// one micro-batch alone takes longer.
+fn cycle_bound(s: dsdisagg.afd_pipeline.StageNs, m: u32, shares_gpu: bool) -> u64 {
+    let pace = if shares_gpu {
+        std.num.max(s.attention + s.expert, s.send + s.back)
+    } else {
+        std.num.max(std.num.max(s.attention, s.expert), std.num.max(s.send, s.back))
+    }
+    std.num.max(s.attention + s.send + s.expert + s.back, m.to_u64() * pace)
+}
+
+test "replaying the stages agrees with the closed form" (seed: u64) {
+    let dice = Dice { x: seed + 1 }
+    for _ in 0..50 {
+        let s = dsdisagg.afd_pipeline.StageNs {
+            attention: 1 + dice.roll(1000), send: 1 + dice.roll(1000), expert: 1 + dice.roll(1000), back: 1 + dice.roll(1000),
+        }
+        for m in 1u32..=4 {
+            let split = dsdisagg.afd_pipeline.makespan_ns(s, m, 400, false)
+            assert split >= 400 * cycle_bound(s, m, false)
+            assert split <= 404 * cycle_bound(s, m, false)
+            // Work on a shared GPU cannot be cut to fit, so the bound is only a bound.
+            assert dsdisagg.afd_pipeline.makespan_ns(s, m, 400, true) >= 400 * cycle_bound(s, m, true)
+        }
+    }
+}
+
+// Rings and actors. Fabric and kernel calls are recorded per stream, then replayed in
+// random order with only the fences to hold them back, as GPUs would run them.
+
+@derive(Copy)
+enum Op {
+    Wait { address: u64, value: u64 }
+    Write { address: u64, value: u64 }
+    /// Leaves `mark` in a slot. Its last content must have been used.
+    Fill { address: u64, mark: u64 }
+    Use { address: u64, mark: u64 }
+}
+
+@derive(Copy)
+struct Queued { gpu: u32, op: Op }
+
+/// Pushes without growing: the callers run under a no-allocation budget.
+fn record(log: std.sync.Shared<std.sync.Mutex<Vec<Queued>>>, gpu: u32, op: Op) { log.with_mutex { ops => ops.push(Queued { gpu, op }) } }
+
+layer dsdisagg.nvlink_ring.Fabric.Recorded(log: std.sync.Shared<std.sync.Mutex<Vec<Queued>>>): dsdisagg.nvlink_ring.Fabric {
+    fn wait_geq(gpu: u32, address: u64, value: u64) { record(log, gpu, .Wait { address, value }) }
+    fn write(gpu: u32, address: u64, value: u64) { record(log, gpu, .Write { address, value }) }
+    fn copy(gpu: u32, to: u64, from: u64, _bytes: u64) { record(log, gpu, .Fill { address: to, mark: from }) }
+}
+
+layer dsdisagg.nvlink_ring.Fabric.Null: dsdisagg.nvlink_ring.Fabric {
+    fn wait_geq(_gpu: u32, _address: u64, _value: u64) {}
+    fn write(_gpu: u32, _address: u64, _value: u64) {}
+    fn copy(_gpu: u32, _to: u64, _from: u64, _bytes: u64) {}
+}
+
+fn mark(from: u32, to: u32, layer: u32, micro_batch: u32) -> u64 {
+    1 + (((layer * 16 + micro_batch) * 8 + from) * 8 + to).to_u64()
+}
+
+/// Checks that each kernel sees exactly the rows its peers made for it.
+layer dsdisagg.afd_pipeline.StageKernels.Recorded(log: std.sync.Shared<std.sync.Mutex<Vec<Queued>>>, attention_gpus: u32): dsdisagg.afd_pipeline.StageKernels {
+    fn attention(gpu: u32, layer: u32, micro_batch: u32, inputs: [u64], outputs: [u64]) {
+        for i in 0..inputs.len() {
+            let from = attention_gpus + i.to_u32()
+            record(log, gpu, .Use { address: inputs[i], mark: mark(from, gpu, layer - 1, micro_batch) })
+        }
+        for i in 0..outputs.len() {
+            record(log, gpu, .Fill { address: outputs[i], mark: mark(gpu, attention_gpus + i.to_u32(), layer, micro_batch) })
+        }
+    }
+    fn experts(gpu: u32, layer: u32, micro_batch: u32, inputs: [u64], outputs: [u64]) {
+        for i in 0..inputs.len() { record(log, gpu, .Use { address: inputs[i], mark: mark(i.to_u32(), gpu, layer, micro_batch) }) }
+        for i in 0..outputs.len() { record(log, gpu, .Fill { address: outputs[i], mark: mark(gpu, i.to_u32(), layer, micro_batch) }) }
+    }
+}
+
+layer dsdisagg.afd_pipeline.StageKernels.Null: dsdisagg.afd_pipeline.StageKernels {
+    fn attention(_gpu: u32, _layer: u32, _micro_batch: u32, _inputs: [u64], _outputs: [u64]) {}
+    fn experts(_gpu: u32, _layer: u32, _micro_batch: u32, _inputs: [u64], _outputs: [u64]) {}
+}
+
+@derive(Copy, Eq, Show)
+enum Verdict { Clean, Stuck, Corrupt }
+
+@derive(Copy)
+struct Dice { x: u64 }
+
+fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.x = d.x * 48271 % 2147483647
+    d.x / 7 % n
+}
+
+/// Runs eight streams in random order. `skip_waits` breaks the protocol on purpose.
+fn replay(ops: Vec<Queued>, seed: u64, skip_waits: bool) -> Verdict {
+    let streams: Vec<Vec<Op>> = [[] for _ in 0..8]
+    for q in ops { streams[q.gpu].push(q.op) }
+    let next: Vec<u64> = Vec.filled(8, 0)
+    let fences: Map<u64, u64> = Map.new()
+    let memory: Map<u64, u64> = Map.new()
+    let dice = Dice { x: seed + 1 }
+    let left = ops.len()
+    while left > 0 {
+        let from = dice.roll(8)
+        let moved = false
+        for i in 0u64..8 {
+            let gpu = (from + i) % 8
+            if next[gpu] == streams[gpu].len() { continue }
+            match streams[gpu][next[gpu]] {
+                .Wait { address, value } => {
+                    if !skip_waits && (fences.get(address) ?? 0) < value { continue }
+                }
+                .Write { address, value } => {
+                    if (fences.get(address) ?? 0) >= value { return .Corrupt }
+                    fences.insert(address, value)
+                }
+                .Fill { address, mark } => {
+                    if (memory.get(address) ?? 0) != 0 { return .Corrupt }
+                    memory.insert(address, mark)
+                }
+                .Use { address, mark } => {
+                    if (memory.get(address) ?? 0) != mark { return .Corrupt }
+                    memory.insert(address, 0)
+                }
+            }
+            next[gpu] += 1
+            left -= 1
+            moved = true
+            break
+        }
+        if !moved { return .Stuck }
+    }
+    .Clean
+}
+
+/// True when every wait is for a value that was queued before it.
+fn waits_only_for_queued(ops: Vec<Queued>) -> bool {
+    let written: Map<u64, u64> = Map.new()
+    for q in ops {
+        match q.op {
+            .Wait { address, value } => if (written.get(address) ?? 0) < value { return false }
+            .Write { address, value } => written.insert(address, value)
+            .Fill { .. } | .Use { .. } => {}
+        }
+    }
+    true
+}
+
+/// Every GPU's memory in a range of its own.
+fn mesh(num_slots: u32) -> dsdisagg.nvlink_ring.Mesh {
+    let regions = [dsdisagg.nvlink_ring.GpuRegion {}; 8]
+    for i in 0u64..8 { regions[i] = .{ payload: (i + 1) << 40, fences: (i + 1) << 40 | 1 << 36 } }
+    dsdisagg.nvlink_ring.Mesh.new(regions, num_slots, 4096)
+}
+
+/// Runs all actors on one thread in random order. Returns false when none can move.
+fn run_all(mut actors: Vec<dsdisagg.afd_pipeline.GpuActor>, m: dsdisagg.nvlink_ring.Mesh, seed: u64) -> bool
+    needs { dsdisagg.nvlink_ring.Fabric, dsdisagg.afd_pipeline.StageKernels } fails { dsdisagg.nvlink_ring.FabricError }
+{
+    let dice = Dice { x: seed + 11 }
+    while true {
+        let from = dice.roll(actors.len())
+        let finished: u64 = 0
+        let moved = false
+        for i in 0..actors.len() {
+            let at = (from + i) % actors.len()
+            match actors[at].step(m)? {
+                .Advanced => { moved = true; break }
+                .Finished => { finished += 1 }
+                .Blocked => {}
+            }
+        }
+        if finished == actors.len() { return true }
+        if !moved { return false }
+    }
+    false
+}
+
+fn actors_for(s: dsdisagg.afd_pipeline.AfdShape) -> Vec<dsdisagg.afd_pipeline.GpuActor> {
+    [dsdisagg.afd_pipeline.GpuActor.new(gpu, s, 4096) for gpu in 0..s.attention + s.experts]
+}
+
+test "every split delivers every row once, whatever order GPUs and threads run in" (seed: u64) {
+    for attention in [1u32, 2, 4, 6] {
+        for micro_batches in [1u32, 2, 3] {
+            let s = dsdisagg.afd_pipeline.AfdShape { attention, experts: 8 - attention, layers: 5, micro_batches }
+            let m = mesh(4)
+            assert s.fault(4) == .None
+            let log = std.sync.Shared.new_mutex(Vec.with_capacity<Queued>(16384))
+            defer log.release_mutex()
+            let actors = actors_for(s)
+            provide {
+                dsdisagg.nvlink_ring.Fabric.Recorded(log), dsdisagg.afd_pipeline.StageKernels.Recorded(log, attention)
+            } {
+                assert run_all(mut actors, m, seed)?
+            }
+            let ops = log.with_mutex { ops => ops.clone() }
+            assert waits_only_for_queued(ops)
+            for r in 0u64..4 { assert replay(ops, seed * 101 + r, false) == .Clean }
+        }
+    }
+}
+
+test "without the fences the same work corrupts slots" {
+    let s = dsdisagg.afd_pipeline.AfdShape { attention: 2, experts: 6, layers: 5, micro_batches: 2 }
+    let m = mesh(2)
+    let log = std.sync.Shared.new_mutex(Vec.with_capacity<Queued>(16384))
+    defer log.release_mutex()
+    let actors = actors_for(s)
+    provide { dsdisagg.nvlink_ring.Fabric.Recorded(log), dsdisagg.afd_pipeline.StageKernels.Recorded(log, 2) } {
+        assert run_all(mut actors, m, 3)?
+    }
+    let ops = log.with_mutex { ops => ops.clone() }
+    assert replay(ops, 5, false) == .Clean
+    assert replay(ops, 5, true) == .Corrupt
+}
+
+test "rings with too few slots stall, and the shape check says so" {
+    let s = dsdisagg.afd_pipeline.AfdShape { attention: 2, experts: 6, layers: 3, micro_batches: 4 }
+    assert s.fault(1) == .Some(.Slots) && s.fault(4) == .None
+    assert dsdisagg.afd_pipeline.AfdShape { experts: 7, ..s }.fault(4) == .Some(.Gpus)
+    let m = mesh(1)
+    let actors = actors_for(s)
+    provide { dsdisagg.nvlink_ring.Fabric.Null, dsdisagg.afd_pipeline.StageKernels.Null } {
+        assert !run_all(mut actors, m, 1)?
+    }
+}
+
+test "a pass over 40 layers allocates nothing" {
+    let s = dsdisagg.afd_pipeline.AfdShape { attention: 2, experts: 6, layers: 40, micro_batches: 2 }
+    let m = mesh(2)
+    let actors = actors_for(s)
+    provide { dsdisagg.nvlink_ring.Fabric.Null, dsdisagg.afd_pipeline.StageKernels.Null } {
+        let before = std.perf.heap_allocs()
+        assert run_all(mut actors, m, 7)?
+        assert std.perf.heap_allocs() == before
+    }
+}
+
+fn one_ring(slots: u32) -> dsdisagg.nvlink_ring.NvlinkRing {
+    dsdisagg.nvlink_ring.NvlinkRing.new(.{
+        src_gpu: 0, dst_gpu: 4, num_slots: slots, slot_bytes: 4096, payload: 1 << 40, ready: 2 << 40, free: 3 << 40,
+    })
+}
+
+fn tag_of(i: u64) -> dsdisagg.nvlink_ring.DsRingTag {
+    .{ rows: i.to_u32(), layer: (i % 40).to_u16(), micro_batch: (i % 3).to_u16(), cargo: dsdisagg.nvlink_ring.CARGO_KV, epoch: 0xffff_fffe }
+}
+
+test "a full ring refuses and a slot comes back only after release" {
+    provide { dsdisagg.nvlink_ring.Fabric.Null } {
+        let r = one_ring(2)
+        assert r.try_receive()? is .None
+        assert r.try_send(1, 64, tag_of(0))? && r.try_send(2, 64, tag_of(1))?
+        assert !r.try_send(3, 64, tag_of(2))? && r.queued() == 2
+        let .Some(s) = r.try_receive()? else { return }
+        assert s.ticket == 0 && s.payload == 1 << 40 && s.ready_value == 1 && s.tag == tag_of(0)
+        // Still held: receiving again gives the same slot.
+        assert r.try_receive()? == .Some(s)
+        assert !r.try_send(3, 64, tag_of(2))?
+        r.release(s)?
+        assert r.try_send(3, 64, tag_of(2))? && r.queued() == 2
+    }
+}
+
+fn send_all(r: dsdisagg.nvlink_ring.NvlinkRing, n: u64) -> u64
+    needs { dsdisagg.nvlink_ring.Fabric } fails { dsdisagg.nvlink_ring.FabricError }
+{
+    let i: u64 = 0
+    while i < n {
+        if r.try_send(i, 1 + i % 4096, tag_of(i))? { i += 1 }
+    }
+    i
+}
+
+/// Counts the slots that arrive in order and intact.
+fn receive_all(r: dsdisagg.nvlink_ring.NvlinkRing, n: u64) -> u64
+    needs { dsdisagg.nvlink_ring.Fabric } fails { dsdisagg.nvlink_ring.FabricError }
+{
+    let good: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let .Some(s) = r.try_receive()? else { continue }
+        let in_place = s.payload == (1 << 40) + i % 8 * 4096
+        if in_place && s.ticket == i && s.bytes == 1 + i % 4096 && s.tag == tag_of(i) { good += 1 }
+        r.release(s)?
+        i += 1
+    }
+    good
+}
+
+test "two threads pass every slot in order" {
+    provide { std.tasks.PoolTasks, dsdisagg.nvlink_ring.Fabric.Null } {
+        let r = one_ring(8)
+        let (sent, good) = all { send_all(r, 100_000)?, receive_all(r, 100_000)? }
+        assert sent == 100_000 && good == 100_000 && r.queued() == 0
+    }
+}
+
+test "rings of a mesh share no slot and no fence" {
+    let m = mesh(4)
+    let seen: Set<u64> = Set.new()
+    for src in 0u32..8 {
+        for dst in 0u32..8 {
+            let w = m.ring(src, dst).wire
+            assert w.src_gpu == src && w.dst_gpu == dst
+            // Each side waits on its own memory.
+            assert w.ready >> 40 == (dst + 1).to_u64() && w.payload >> 40 == (dst + 1).to_u64()
+            assert w.free >> 40 == (src + 1).to_u64()
+            assert seen.insert(w.ready) && seen.insert(w.free)
+            assert (w.ready & 0xffff) < dsdisagg.nvlink_ring.FENCE_REGION_BYTES
+            assert (w.free & 0xffff) < dsdisagg.nvlink_ring.FENCE_REGION_BYTES
+            for t in 0u64..4 { assert seen.insert(w.slot_address(t)) }
+        }
+    }
+}
+
+// Descriptors.
+
+fn desc() -> dsdisagg.nvlink_ring.DsIpcRingDesc {
+    let w = dsdisagg.nvlink_ring.RingWire {
+        src_gpu: 1, dst_gpu: 6, num_slots: 4, slot_bytes: 4096, payload: 0x1000, ready: 0x9000, free: 0x20_0400,
+    }
+    let dst = dsdisagg.nvlink_ring.Exported { base: 0x1000, bytes: 0x8008, handle: .{ bytes: [7u8; 64] } }
+    let src = dsdisagg.nvlink_ring.Exported { base: 0x20_0000, bytes: 0x1000, handle: .{ bytes: [9u8; 64] } }
+    dsdisagg.nvlink_ring.DsIpcRingDesc.of(w, dst, src, 3)
+}
+
+test "a descriptor rebuilds the ring at the addresses a peer mapped" {
+    let d = desc()
+    assert d.fault(3) == .None
+    let w = d.wire(0x70_0000, 0x90_0000)
+    assert w.payload == 0x70_0000 && w.ready == 0x70_8000 && w.free == 0x90_0400
+    assert w.num_slots == 4 && w.slot_bytes == 4096 && w.src_gpu == 1 && w.dst_gpu == 6
+}
+
+test "bad descriptors are refused" {
+    let d = desc()
+    assert dsdisagg.nvlink_ring.DsIpcRingDesc { magic: 0, ..d }.fault(3) == .Some(.Magic)
+    assert d.fault(4) == .Some(.Epoch)
+    assert dsdisagg.nvlink_ring.DsIpcRingDesc { dst_gpu: 1, ..d }.fault(3) == .Some(.Gpus)
+    assert dsdisagg.nvlink_ring.DsIpcRingDesc { num_slots: 3, ..d }.fault(3) == .Some(.Slots)
+    assert dsdisagg.nvlink_ring.DsIpcRingDesc { slot_bytes: std.u64.MAX, ..d }.fault(3) == .Some(.Bounds)
+    assert dsdisagg.nvlink_ring.DsIpcRingDesc { ready_offset: 0x8008, ..d }.fault(3) == .Some(.Bounds)
+    assert dsdisagg.nvlink_ring.DsIpcRingDesc { free_offset: 0x401, ..d }.fault(3) == .Some(.Alignment)
+}
+
+test "C sees the same layout" {
+    assert std.mem.size_of<dsdisagg.nvlink_ring.DsRingSlot>() == 64
+    assert std.mem.size_of<dsdisagg.nvlink_ring.DsIpcHandle>() == 64
+    assert std.mem.size_of<dsdisagg.nvlink_ring.DsIpcRingDesc>() == 200
+    let h = dsdisagg.nvlink_ring.c_header()
+    for name in ["DsRingTag", "DsRingSlot", "DsIpcHandle", "DsIpcRingDesc"] { assert h.contains(name) }
+}

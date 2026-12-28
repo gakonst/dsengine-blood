@@ -1,0 +1,125 @@
+/// Hot-swapping kernel plugins between steps.
+///
+/// The new plugin is loaded, checked, initialised and, where graphs are in use, proven
+/// against its own replay before the old one is torn down. Any failure leaves the old
+/// plugin serving. Weights are borrowed by plugins and never touched here.
+namespace dshost
+
+const POLL_EVERY_NS: u64 = 50_000_000
+
+/// Signature of a file, or the empty signature when it does not exist.
+pub fn file_sig(path: str) -> FileSig needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return FileSig {}
+    FileSig { modified_ns: st.modified.ns, inode: st.inode, len: st.len }
+}
+
+pub fn KernelKind.name(kind: KernelKind) -> str {
+    for k in KERNELS {
+        if k.kind == kind { return k.name.clone() }
+    }
+    ""
+}
+
+/// File name of a kernel's plugin inside the kernel directory.
+pub fn plugin_file(kind: KernelKind) -> str { "libds_${kind.name()}.so" }
+
+/// Checks a plugin's vtable and takes the addresses the engine calls.
+pub fn validate(img: PluginImage, kind: KernelKind) -> LoadedKernel fails { EngineError } {
+    let v = img.vtable
+    let code: u32 = 0
+    for k in KERNELS {
+        if k.kind == kind { code = k.code }
+    }
+    if v.magic != PLUGIN_MAGIC { fail EngineError { why: "not a kernel plugin: magic ${hex(v.magic.to_u64())}" } }
+    if v.abi_version != ABI_VERSION {
+        fail EngineError { why: "plugin has ABI version ${v.abi_version}, the host has $ABI_VERSION" }
+    }
+    if v.struct_size != std.mem.size_of<DsKernelPluginVTable>() { fail EngineError { why: "vtable is ${v.struct_size} bytes" } }
+    if v.kind != code { fail EngineError { why: "plugin ${img.name} is kernel kind ${v.kind}, expected $code" } }
+    if v.init == 0 || v.run == 0 || v.teardown == 0 { fail EngineError { why: "plugin ${img.name} has a NULL function" } }
+    LoadedKernel { image: img.image, init: v.init, run: v.run, teardown: v.teardown, build_id: v.build_id }
+}
+
+/// Loads path into slot i, replacing whatever ran there. Must run between steps.
+pub fn swap_kernel(mut st: EngineState, i: u64, path: str)
+    needs { Gpu, Plugins, std.sys.Fs } fails { EngineError } {
+    let kind = st.kernels[i].kind
+    let generation = st.kernels[i].generation + 1
+    // dlopen returns the image it already has for a path it already opened, so every
+    // build gets a path of its own. The mapping outlives the file.
+    let private = std.path.join(st.run_dir, "${kind.name()}.$generation.so")
+    let copied = try std.sys.Fs.copy_file(path, private)
+    if copied is .Err(e) { fail EngineError { why: "cannot copy $path: $e" } }
+    let opened = try Plugins.open(private)
+    std.sys.Fs.remove(private) ?? ()
+    let img = match opened {
+        .Ok(img) => img
+        .Err(e) => fail EngineError { why: "cannot load $path: ${e.why}" }
+    }
+    let next = match (try validate(img, kind)) {
+        .Ok(k) => k
+        .Err(e) => { Plugins.close(img.image); fail e }
+    }
+    let code = Plugins.init(next, st.resident.gpu)
+    if code != 0 {
+        Plugins.close(next.image)
+        fail EngineError { why: "$path: init failed with status $code" }
+    }
+
+    let old = st.kernels[i].loaded
+    st.kernels[i].loaded = .Some(next)
+    match (try recapture(st)) {
+        .Ok(graphs) => {
+            drop_graphs(st.graphs)
+            st.graphs = graphs
+        }
+        .Err(e) => {
+            st.kernels[i].loaded = old
+            Plugins.teardown(next)
+            Plugins.close(next.image)
+            fail e
+        }
+    }
+    st.kernels[i].generation = generation
+    if old is .Some(k) {
+        Plugins.teardown(k)
+        Plugins.close(k.image)
+    }
+}
+
+/// Waits for the old plugin's work to leave the device, then rebuilds the graphs that
+/// point into it. No graphs are made until every decode kernel is present.
+priv fn recapture(st: EngineState) -> Vec<GraphEntry> needs { Gpu, Plugins } fails { EngineError } {
+    try { Gpu.sync(st.resident.gpu.stream)? } catch { GpuError { call, code } => fail gpu_failed(call, code) }
+    if st.graph_policy is .DecodeFull && st.can_run(PHASE_DECODE) { capture_cuda_graphs(st)? } else { [] }
+}
+
+/// Swaps and keeps the outcome where /health can show it.
+pub fn try_swap(mut st: EngineState, i: u64, path: str) needs { Gpu, Plugins, std.sys.Fs } {
+    st.kernels[i].error = match (try swap_kernel(mut st, i, path)) { .Ok(_) => "", .Err(e) => e.why.clone() }
+}
+
+/// Swaps in every plugin whose file changed since the last look.
+pub fn poll_kernels(mut st: EngineState, now_ns: u64) needs { Gpu, Plugins, std.sys.Fs } {
+    if now_ns < st.next_poll_ns { return }
+    st.next_poll_ns = now_ns + POLL_EVERY_NS
+    for i in 0..st.kernels.len() {
+        let path = std.path.join(st.kernel_dir, plugin_file(st.kernels[i].kind))
+        if st.kernels[i].watch.changed(file_sig(path)) { try_swap(mut st, i, path) }
+    }
+}
+
+/// Startup: loads every plugin present and captures the graphs before the first
+/// request. Unlike a later swap, any failure here stops the host.
+pub fn load_kernels(mut st: EngineState) needs { Gpu, Plugins, std.sys.Fs } fails { EngineError } {
+    for i in 0..st.kernels.len() {
+        let path = std.path.join(st.kernel_dir, plugin_file(st.kernels[i].kind))
+        let sig = file_sig(path)
+        if sig.len == 0 { continue }
+        st.kernels[i].watch = Watch { acted_on: sig, seen: sig }
+        swap_kernel(mut st, i, path)?
+    }
+    if st.graph_policy is .DecodeFull && st.graphs.is_empty() {
+        fail EngineError { why: "graph capture needs the decode_kv_swa and mxfp4_moe plugins in ${st.kernel_dir}" }
+    }
+}

@@ -1,0 +1,126 @@
+/// The hot-reloadable engine step. Built as its own image:
+///
+///     blood build dshost.ds_tick --dev --emit dylib --state-type dshost.EngineState -o tick.so
+///
+/// The host calls it once per step and swaps images between calls. Everything it
+/// reaches (scheduling, batching, kernel dispatch and swapping) is compiled into the
+/// image, so all of it can change without a restart. Only the EngineState layout
+/// cannot.
+namespace dshost
+
+pub const OP_PROBE: u32 = 0
+pub const OP_STEP: u32 = 1
+
+pub const TICK_IDLE: i32 = 1
+pub const TICK_BUSY: i32 = 2
+/// This image was compiled against a different EngineState.
+pub const TICK_WRONG_STATE: i32 = -1
+/// Set by guard.c when the image trapped. The state is lost; the weights are not.
+pub const TICK_TRAPPED: i32 = -100
+
+@export("ds_tick")
+pub fn ds_tick(op: u32, state: u64, now_ns: u64) -> i32 {
+    let st = match std.hot.try_box_claim<EngineState>(state) {
+        .Claimed(value) => value
+        _ => return TICK_WRONG_STATE
+    }
+    let rc = if op == OP_PROBE {
+        TICK_IDLE
+    } else {
+        let cuda = st.cuda
+        provide { std.Unsafe } {
+            provide { Dl, CudaDriver, PluginCalls, RawMem, std.sys.SystemFs } {
+                provide { Gpu.Cuda(cuda), Plugins.Dl } { engine_step(mut st, now_ns) }
+            }
+        }
+    }
+    let _ = std.hot.try_box_put<EngineState>(state, move st)
+    rc
+}
+
+/// One turn: pick up new kernels, admit what fits, then run one prefill chunk or one
+/// decode batch.
+pub fn engine_step(mut st: EngineState, now_ns: u64) -> i32 needs { Gpu, Plugins, std.sys.Fs } {
+    poll_kernels(mut st, now_ns)
+    admit(mut st)
+    if st.running.is_empty() { return TICK_IDLE }
+    let prefill = st.running.find_index { r => r.cached < r.prompt.len() }
+    let batch: Vec<u64> = match prefill {
+        .Some(i) => [i]
+        .None => { let all: Vec<u64> = []; for i in 0..st.running.len() { all.push(i) }; all }
+    }
+    let phase = if prefill is .Some(_) { PHASE_PREFILL } else { PHASE_DECODE }
+    match (try run_batch(mut st, phase, batch)) {
+        .Ok(_) => st.steps += 1
+        .Err(e) => for i in batch {
+            st.events.push(.Failed { id: st.running[i].id, message: e.why.clone() })
+            st.running[i].finished = true
+        }
+    }
+    st.running.retain { r => !r.finished }
+    TICK_BUSY
+}
+
+/// Moves requests into free cache slots, oldest first.
+priv fn admit(mut st: EngineState) {
+    let p = st.resident.pools
+    while !st.waiting.is_empty() && st.running.len() < p.max_seqs {
+        let r = st.waiting.remove(0) ?? return
+        if st.decode is .Unavailable {
+            st.events.push(.Failed { id: r.id, message: "no sampler is available" })
+            continue
+        }
+        if r.prompt.is_empty() || r.prompt.len() + r.max_tokens.to_u64() > p.max_seq_len {
+            st.events.push(.Failed { id: r.id, message: "the prompt and max_tokens must fit in ${p.max_seq_len} tokens" })
+            continue
+        }
+        let slot: u32 = 0
+        while st.running.any({ x => x.slot == slot }) { slot += 1 }
+        r.slot = slot
+        st.running.push(move r)
+    }
+}
+
+/// Computes one step for the given running requests and records what it produced.
+priv fn run_batch(mut st: EngineState, phase: u32, batch: Vec<u64>) needs { Gpu, Plugins } fails { EngineError } {
+    let rows: Vec<PlanRow> = []
+    for i in batch {
+        let r = st.running[i]
+        rows.push(if phase == PHASE_PREFILL {
+            let to = std.num.min(r.cached + MAX_PREFILL_TOKENS, r.prompt.len().to_u32())
+            PlanRow { slot: r.slot, first_position: r.cached, tokens: r.prompt.slice(r.cached.to_u64(), to.to_u64()) }
+        } else {
+            PlanRow { slot: r.slot, first_position: r.prompt.len().to_u32() + r.produced - 1, tokens: [r.last_token] }
+        })
+    }
+    // Echo needs no model output, so it also works before any kernel exists.
+    if st.can_run(phase) || !(st.decode is .Echo) {
+        let totals = std.mem.replace(mut st.totals, [])
+        let ran = try run_plan(st, stage_plan(st.resident, phase, rows, st.steps), mut totals)
+        st.totals = totals
+        ran?
+    }
+    for row in rows {
+        if phase == PHASE_PREFILL { st.prefill_tokens += row.tokens.len() } else { st.decode_tokens += row.tokens.len() }
+    }
+    for k in 0..batch.len() {
+        let i = batch[k]
+        if phase == PHASE_PREFILL {
+            st.running[i].cached += rows[k].tokens.len().to_u32()
+            if st.running[i].cached < st.running[i].prompt.len() { continue }
+        }
+        emit_token(mut st.running[i], mut st.events)
+    }
+}
+
+/// Produces the request's next token, or finishes it.
+priv fn emit_token(mut r: Request, mut events: Vec<Event>) {
+    if r.produced < r.prompt.len() && r.produced < r.max_tokens {
+        r.last_token = r.prompt[r.produced.to_u64()]
+        r.produced += 1
+        events.push(.Token { id: r.id, token: r.last_token })
+        if r.produced < r.prompt.len() && r.produced < r.max_tokens { return }
+    }
+    r.finished = true
+    events.push(.Done { id: r.id, reason: if r.produced == r.prompt.len() { .Stop } else { .Length } })
+}

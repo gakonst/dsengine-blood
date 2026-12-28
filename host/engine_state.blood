@@ -1,0 +1,236 @@
+/// Everything that outlives a reload. The host keeps one EngineState in a std.hot
+/// box and passes its handle to whichever tick image is loaded.
+///
+/// Changing any type reachable from EngineState changes its state ABI. The next
+/// tick image is then refused, and the host has to be restarted.
+namespace dshost
+
+/// Addresses of the CUDA driver entry points, resolved once by the host.
+@derive(Copy)
+pub struct CudaTable {
+    pub init: u64 = 0
+    pub device_get: u64 = 0
+    pub primary_ctx_retain: u64 = 0
+    pub ctx_create: u64 = 0
+    pub ctx_set_current: u64 = 0
+    pub mem_alloc: u64 = 0
+    pub memcpy_htod_async: u64 = 0
+    pub memcpy_dtoh: u64 = 0
+    pub memset_d8: u64 = 0
+    pub module_load_data: u64 = 0
+    pub module_get_function: u64 = 0
+    pub module_unload: u64 = 0
+    pub launch_kernel: u64 = 0
+    pub stream_create: u64 = 0
+    pub stream_synchronize: u64 = 0
+    pub stream_begin_capture: u64 = 0
+    pub stream_end_capture: u64 = 0
+    pub graph_instantiate: u64 = 0
+    pub graph_launch: u64 = 0
+    pub graph_destroy: u64 = 0
+    pub graph_exec_destroy: u64 = 0
+}
+
+/// The one GPU this process drives. An 8-GPU node runs eight host processes, each
+/// bound to the NUMA node of its own GPU.
+@derive(Copy)
+pub struct GpuRank {
+    pub ordinal: i32
+    pub numa_node: u32
+    pub context: u64
+    pub stream: u64
+}
+
+pub struct LayerWeights {
+    pub spec: DsLayerSpec
+    pub handles: Vec<DsWeightHandle>
+}
+
+/// Device allocations that live as long as the weights. Pool sizes follow from
+/// max_seqs and max_seq_len, so no step ever allocates.
+@derive(Copy)
+pub struct Pools {
+    pub max_seqs: u32
+    /// Longest sequence, a multiple of PAGE_TOKENS.
+    pub max_seq_len: u32
+    pub kv_blocks: u32
+    pub kv_base: u64
+    pub swa_base: u64
+    pub indexer_base: u64
+    /// Per-step input arrays are uploaded here.
+    pub plan_base: u64
+    pub plan_bytes: u64
+    pub topk_base: u64
+    pub expert_ids_base: u64
+    pub expert_weights_base: u64
+    pub scratch_base: u64
+    pub scratch_bytes: u64
+}
+
+/// Everything on the device that a reload or a trapped tick must not lose. It never
+/// changes after startup, so the host keeps its own copy.
+pub struct Resident {
+    pub gpu: GpuRank
+    pub layers: Vec<LayerWeights>
+    /// embed, norm and head.
+    pub globals: Vec<DsWeightHandle>
+    pub pools: Pools
+}
+
+pub fn Resident.weight_bytes(r: Resident) -> u64 {
+    let total: u64 = 0
+    for l in r.layers {
+        for h in l.handles { total += h.byte_size }
+    }
+    for h in r.globals { total += h.byte_size }
+    total
+}
+
+pub fn Resident.weight_count(r: Resident) -> u64 {
+    let n = r.globals.len()
+    for l in r.layers { n += l.handles.len() }
+    n
+}
+
+/// Digest of every weight's address and size. It stays the same for as long as no
+/// weight has been freed, moved or reloaded.
+pub fn Resident.fingerprint(r: Resident) -> u64 {
+    let b = std.bytes.Bytes.new()
+    for l in r.layers {
+        for h in l.handles { b.push_u64_le(h.device_ptr); b.push_u64_le(h.byte_size) }
+    }
+    for h in r.globals { b.push_u64_le(h.device_ptr); b.push_u64_le(h.byte_size) }
+    std.hash.xxh64(b, 0)
+}
+
+/// Identity of a file on disk, enough to notice that a build replaced it.
+@derive(Copy, Eq)
+pub struct FileSig { pub modified_ns: i64 = 0, pub inode: u64 = 0, pub len: u64 = 0 }
+
+/// A file the host reacts to. A new version counts only once two polls in a row
+/// see the same signature, so a half-written file is never loaded.
+@derive(Copy)
+pub struct Watch { pub acted_on: FileSig = FileSig {}, pub seen: FileSig = FileSig {} }
+
+/// Notes what is on disk now. True when it is new, settled and not yet acted on;
+/// the caller gets one chance at each version, whether loading it works or not.
+pub fn Watch.changed(mut w: Watch, now: FileSig) -> bool {
+    let settled = now == w.seen
+    w.seen = now
+    if !settled || now == w.acted_on || now.len == 0 { return false }
+    w.acted_on = now
+    true
+}
+
+/// A loaded plugin: its dlopen handle and the addresses taken from its vtable.
+@derive(Copy)
+pub struct LoadedKernel {
+    pub image: u64
+    pub init: u64
+    pub run: u64
+    pub teardown: u64
+    pub build_id: u64
+}
+
+/// What a kernel family reported while profiling, summed over all its runs.
+@derive(Copy)
+pub struct KernelTotals { pub runs: u64 = 0, pub busy_us: f64 = 0.0, pub hbm_bytes: u64 = 0, pub flops: u64 = 0 }
+
+pub struct KernelSlot {
+    pub kind: KernelKind
+    pub loaded: Option<LoadedKernel>
+    /// Successful loads so far.
+    pub generation: u64
+    pub watch: Watch
+    /// Why the last load failed, empty after a success.
+    pub error: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum GraphPolicy {
+    /// Every step runs eagerly.
+    Disabled
+    /// Every decode step replays a graph captured at startup or after a swap.
+    DecodeFull
+}
+
+@derive(Copy)
+pub struct GraphEntry { pub key: u64, pub exec: u64 }
+
+/// Where output tokens come from.
+@derive(Copy, Eq, Show)
+pub enum DecodeMode {
+    /// No sampler exists yet, so requests are refused.
+    Unavailable
+    /// Each request gets its own prompt back. Exercises serving without a model.
+    Echo
+}
+
+pub struct Request {
+    pub id: u64
+    pub prompt: Vec<i32>
+    pub max_tokens: u32
+    /// Cache slot while running.
+    pub slot: u32 = 0
+    /// Prompt tokens already in the cache.
+    pub cached: u32 = 0
+    pub produced: u32 = 0
+    pub last_token: i32 = 0
+    pub finished: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum FinishReason { Stop, Length }
+
+/// What a tick tells the host about a request.
+pub enum Event {
+    Token { id: u64, token: i32 }
+    Done { id: u64, reason: FinishReason }
+    Failed { id: u64, message: str }
+}
+
+pub struct EngineState {
+    pub cuda: CudaTable
+    pub resident: Resident
+    pub kernel_dir: str
+    /// Each plugin build is copied here under a fresh name before it is loaded.
+    pub run_dir: str
+    pub kernels: Vec<KernelSlot>
+    pub graph_policy: GraphPolicy
+    pub graphs: Vec<GraphEntry>
+    pub decode: DecodeMode
+    /// Ask plugins for metrics. They may sync the stream after every layer to answer.
+    pub profile: bool
+    /// One entry per kernel slot.
+    pub totals: Vec<KernelTotals>
+    pub waiting: Vec<Request>
+    pub running: Vec<Request>
+    /// Drained by the host after every tick.
+    pub events: Vec<Event>
+    pub steps: u64
+    pub prefill_tokens: u64
+    pub decode_tokens: u64
+    pub next_poll_ns: u64
+}
+
+pub fn EngineState.new(
+    cuda: CudaTable, move resident: Resident, kernel_dir: str, run_dir: str, graph_policy: GraphPolicy, decode: DecodeMode,
+    profile: bool,
+) -> EngineState {
+    let kernels: Vec<KernelSlot> = []
+    for k in KERNELS {
+        kernels.push(KernelSlot { kind: k.kind, loaded: .None, generation: 0, watch: Watch {}, error: "" })
+    }
+    EngineState {
+        cuda, resident, kernel_dir: kernel_dir.clone(), run_dir: run_dir.clone(), kernels, graph_policy, graphs: [], decode,
+        profile, totals: Vec.filled(KERNELS.len(), KernelTotals {}), waiting: [], running: [], events: [], steps: 0,
+        prefill_tokens: 0, decode_tokens: 0, next_poll_ns: 0,
+    }
+}
+
+pub fn EngineState.kernel(st: EngineState, kind: KernelKind) -> Option<LoadedKernel> {
+    for k in st.kernels {
+        if k.kind == kind { return k.loaded }
+    }
+    .None
+}

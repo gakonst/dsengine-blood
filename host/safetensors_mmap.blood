@@ -1,0 +1,433 @@
+/// Reads DeepSeek-V4.1-Flash-1214 safetensors shards and places them in HBM.
+///
+/// Shapes and names are those of the published checkpoint. It stores each routed
+/// expert as six tensors; kernels want one block per layer. Planning therefore maps
+/// every tensor to an offset inside a stacked handle, and loading copies each file
+/// range straight from the page cache to its final device address.
+///
+/// Routed expert weights are MXFP4: two float4_e2m1 values per byte (dtype I8 in the
+/// file) with one UE8M0 power-of-two scale per 32 values along a row.
+namespace dshost
+
+pub const DEFAULT_MODEL_DIR: str = "/data/models/DeepSeek-V4.1-Flash-1214"
+
+@derive(Eq, Show)
+pub enum ShardError {
+    Truncated
+    BadHeader { why: str }
+    UnknownDtype { tensor: str, dtype: str }
+    BadRange { tensor: str }
+    /// Byte range and shape disagree.
+    BadSize { tensor: str, want: u64, got: u64 }
+    BadShape { tensor: str, want: str, got: str }
+    /// DeepGEMM reads BF16 matrices through a TMA descriptor, which needs 16-byte rows.
+    UnalignedRow { tensor: str, row_bytes: u64 }
+    Duplicate { tensor: str }
+    /// A stacked handle that some expert never filled.
+    Incomplete { layer: i32, kind: u32, want: u64, got: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dtype { Bf16, F32, Fp8, Fp4x2, Ue8m0 }
+
+/// Value of DsDtype.
+pub fn Dtype.code(d: Dtype) -> u32 {
+    match d { .Bf16 => 1, .F32 => 2, .Fp8 => 3, .Fp4x2 => 4, .Ue8m0 => 5 }
+}
+
+priv fn Dtype.name(d: Dtype) -> str {
+    match d { .Bf16 => "BF16", .F32 => "F32", .Fp8 => "FP8", .Fp4x2 => "FP4x2", .Ue8m0 => "UE8M0" }
+}
+
+priv fn Dtype.bytes(d: Dtype) -> u64 {
+    match d { .F32 => 4, .Bf16 => 2, .Fp8 | .Fp4x2 | .Ue8m0 => 1 }
+}
+
+/// The checkpoint uses I8 only for packed FP4 pairs.
+priv fn dtype_named(name: str) -> Option<Dtype> {
+    match name {
+        "BF16" => .Some(.Bf16)
+        "F32" => .Some(.F32)
+        "F8_E4M3" => .Some(.Fp8)
+        "I8" => .Some(.Fp4x2)
+        "F8_E8M0" => .Some(.Ue8m0)
+        _ => .None
+    }
+}
+
+pub struct Tensor {
+    pub name: str
+    pub dtype: Dtype
+    pub shape: Vec<u64>
+    /// Byte range in the file.
+    pub at: u64
+    pub bytes: u64
+}
+
+@derive(std.Json)
+priv struct RawTensor { dtype: str, shape: Vec<u64>, data_offsets: Vec<u64> }
+
+const MAX_HEADER_BYTES: u64 = 100_000_000
+
+/// Length of the JSON header, from the file's first 8 bytes.
+pub fn header_len(prefix: [u8]) -> u64 fails { ShardError } {
+    let r = std.bytes.Reader.new(prefix)
+    let n = r.u64_le() ?? fail .Truncated
+    if n < 2 || n > MAX_HEADER_BYTES { fail .BadHeader { why: "header length $n" } }
+    n
+}
+
+/// Parses the JSON header and checks every byte range against the file size.
+pub fn parse_header(json: [u8], file_len: u64) -> Vec<Tensor> fails { ShardError } {
+    try { read_tensors(json, file_len)? } catch {
+        std.json.Bad { at, .. } => fail .BadHeader { why: "invalid JSON at byte $at" }
+        e => fail e
+    }
+}
+
+priv fn read_tensors(json: [u8], file_len: u64) -> Vec<Tensor> fails { ShardError, std.json.Bad } {
+    let data_at = 8 + json.len()
+    let tensors: Vec<Tensor> = []
+    let p = std.json.Pull.new(json)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw_key) {
+        let name = std.json.key_str(raw_key)?
+        if name == "__metadata__" { p.skip_value()?; continue }
+        let raw = p.decode<RawTensor>()?
+        let dtype = dtype_named(raw.dtype) ?? fail .UnknownDtype { tensor: name, dtype: raw.dtype }
+        if raw.data_offsets.len() != 2 { fail .BadRange { tensor: name } }
+        let from = raw.data_offsets[0]
+        let to = raw.data_offsets[1]
+        if to < from || data_at > file_len || to > file_len - data_at { fail .BadRange { tensor: name } }
+        let want = dtype.bytes()
+        for d in raw.shape { want = std.u64.checked_mul(want, d) catch { _ => fail .BadRange { tensor: name } } }
+        if want != to - from { fail .BadSize { tensor: name, want, got: to - from } }
+        tensors.push(Tensor { name, dtype, shape: raw.shape, at: data_at + from, bytes: to - from })
+    }
+    tensors
+}
+
+// Naming.
+
+/// Stands for the layer's expert count, which draft layers have fewer of.
+const PER_EXPERT: u64 = 0
+
+/// A tensor that becomes a handle of its own. cols is 0 for a vector.
+priv struct Known { name: str, kind: u32, dtype: Dtype, rows: u64, cols: u64 }
+
+/// Everything a layer holds besides its routed experts, by name after "layers.N.".
+/// kind is the DsTensorKind value.
+const LAYER_TENSORS: [Known; 45] = [
+    Known { name: "ffn.gate.weight", kind: 5, dtype: .Bf16, rows: PER_EXPERT, cols: 5120 },
+    Known { name: "attn.wq_a.weight", kind: 6, dtype: .Fp8, rows: 1280, cols: 5120 },
+    Known { name: "attn.wq_b.weight", kind: 7, dtype: .Fp8, rows: 32768, cols: 1280 },
+    Known { name: "attn.wkv.weight", kind: 8, dtype: .Fp8, rows: 512, cols: 5120 },
+    Known { name: "attn.wo_a.weight", kind: 9, dtype: .Fp8, rows: 8192, cols: 4096 },
+    Known { name: "attn.wo_b.weight", kind: 10, dtype: .Fp8, rows: 5120, cols: 8192 },
+    Known { name: "attn.indexer.wq_b.weight", kind: 11, dtype: .Fp8, rows: 4096, cols: 1280 },
+    Known { name: "attn.indexer.wk.weight", kind: 12, dtype: .Bf16, rows: 128, cols: 512 },
+    Known { name: "attn_norm.weight", kind: 14, dtype: .Bf16, rows: 5120, cols: 0 },
+    Known { name: "ffn_norm.weight", kind: 15, dtype: .Bf16, rows: 5120, cols: 0 },
+    Known { name: "attn.q_norm.weight", kind: 16, dtype: .Bf16, rows: 1280, cols: 0 },
+    Known { name: "attn.kv_norm.weight", kind: 17, dtype: .Bf16, rows: 512, cols: 0 },
+    Known { name: "attn.wq_a.scale", kind: 18, dtype: .Ue8m0, rows: 40, cols: 160 },
+    Known { name: "attn.wq_b.scale", kind: 19, dtype: .Ue8m0, rows: 1024, cols: 40 },
+    Known { name: "attn.wkv.scale", kind: 20, dtype: .Ue8m0, rows: 16, cols: 160 },
+    Known { name: "attn.wo_a.scale", kind: 21, dtype: .Ue8m0, rows: 256, cols: 128 },
+    Known { name: "attn.wo_b.scale", kind: 22, dtype: .Ue8m0, rows: 160, cols: 256 },
+    Known { name: "attn.attn_sink", kind: 23, dtype: .F32, rows: 64, cols: 0 },
+    Known { name: "attn.indexer.wq_b.scale", kind: 24, dtype: .Ue8m0, rows: 128, cols: 40 },
+    Known { name: "attn.indexer.k_norm.weight", kind: 25, dtype: .Bf16, rows: 128, cols: 0 },
+    Known { name: "attn.indexer.weights_proj.weight", kind: 26, dtype: .Bf16, rows: 32, cols: 5120 },
+    Known { name: "attn.compressor.wkv.weight", kind: 27, dtype: .Bf16, rows: 512, cols: 5120 },
+    Known { name: "attn.compressor.norm.weight", kind: 28, dtype: .Bf16, rows: 512, cols: 0 },
+    Known { name: "ffn.gate.bias", kind: 29, dtype: .F32, rows: PER_EXPERT, cols: 0 },
+    Known { name: "ffn.gate.bias_vl", kind: 30, dtype: .F32, rows: PER_EXPERT, cols: 0 },
+    Known { name: "ffn.shared_experts.w1.weight", kind: 31, dtype: .Fp8, rows: 2304, cols: 5120 },
+    Known { name: "ffn.shared_experts.w2.weight", kind: 32, dtype: .Fp8, rows: 5120, cols: 2304 },
+    Known { name: "ffn.shared_experts.w3.weight", kind: 33, dtype: .Fp8, rows: 2304, cols: 5120 },
+    Known { name: "ffn.shared_experts.w1.scale", kind: 34, dtype: .Ue8m0, rows: 72, cols: 160 },
+    Known { name: "ffn.shared_experts.w2.scale", kind: 35, dtype: .Ue8m0, rows: 160, cols: 72 },
+    Known { name: "ffn.shared_experts.w3.scale", kind: 36, dtype: .Ue8m0, rows: 72, cols: 160 },
+    Known { name: "hc_attn_base", kind: 37, dtype: .F32, rows: 24, cols: 0 },
+    Known { name: "hc_attn_fn", kind: 38, dtype: .F32, rows: 24, cols: 20480 },
+    Known { name: "hc_attn_scale", kind: 39, dtype: .F32, rows: 3, cols: 0 },
+    Known { name: "hc_ffn_base", kind: 40, dtype: .F32, rows: 24, cols: 0 },
+    Known { name: "hc_ffn_fn", kind: 41, dtype: .F32, rows: 24, cols: 20480 },
+    Known { name: "hc_ffn_scale", kind: 42, dtype: .F32, rows: 3, cols: 0 },
+    Known { name: "attn.compressor.wgate.weight", kind: 46, dtype: .Bf16, rows: 512, cols: 5120 },
+    Known { name: "main_proj.weight", kind: 47, dtype: .Fp8, rows: 5120, cols: 15360 },
+    Known { name: "main_proj.scale", kind: 48, dtype: .Ue8m0, rows: 160, cols: 480 },
+    Known { name: "main_norm.weight", kind: 49, dtype: .Bf16, rows: 5120, cols: 0 },
+    Known { name: "norm.weight", kind: 50, dtype: .Bf16, rows: 5120, cols: 0 },
+    Known { name: "confidence_head.proj.weight", kind: 51, dtype: .Bf16, rows: 1, cols: 5376 },
+    Known { name: "markov_head.embed.weight", kind: 52, dtype: .Bf16, rows: 129280, cols: 256 },
+    Known { name: "markov_head.head.weight", kind: 53, dtype: .Bf16, rows: 129280, cols: 256 },
+]
+
+const GLOBAL_TENSORS: [Known; 3] = [
+    Known { name: "embed.weight", kind: 43, dtype: .Bf16, rows: 129280, cols: 5120 },
+    Known { name: "norm.weight", kind: 44, dtype: .Bf16, rows: 5120, cols: 0 },
+    Known { name: "head.weight", kind: 45, dtype: .Bf16, rows: 129280, cols: 5120 },
+]
+
+/// One of an expert's six tensors and where it sits in the stacked handle: w1 and w3
+/// share a W13 block, w1's rows first.
+priv struct ExpertPart { name: str, kind: u32, dtype: Dtype, rows: u64, cols: u64, first_row: u64, block_rows: u64 }
+
+const EXPERT_PARTS: [ExpertPart; 6] = [
+    ExpertPart { name: "w1.weight", kind: 1, dtype: .Fp4x2, rows: 2304, cols: 2560, first_row: 0, block_rows: 4608 },
+    ExpertPart { name: "w3.weight", kind: 1, dtype: .Fp4x2, rows: 2304, cols: 2560, first_row: 2304, block_rows: 4608 },
+    ExpertPart { name: "w1.scale", kind: 2, dtype: .Ue8m0, rows: 2304, cols: 160, first_row: 0, block_rows: 4608 },
+    ExpertPart { name: "w3.scale", kind: 2, dtype: .Ue8m0, rows: 2304, cols: 160, first_row: 2304, block_rows: 4608 },
+    ExpertPart { name: "w2.weight", kind: 3, dtype: .Fp4x2, rows: 5120, cols: 1152, first_row: 0, block_rows: 5120 },
+    ExpertPart { name: "w2.scale", kind: 4, dtype: .Ue8m0, rows: 5120, cols: 72, first_row: 0, block_rows: 5120 },
+]
+
+/// Which part of the model this rank holds. Bounds are inclusive.
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub first_layer: u32
+    pub last_layer: u32
+    pub first_expert: u32 = 0
+    pub last_expert: u32 = 383
+}
+
+/// How many of a layer's experts are selected.
+priv fn Selection.experts_in(s: Selection, layer: u32) -> u64 {
+    let total = if layer >= NUM_LAYERS { NUM_DRAFT_EXPERTS } else { NUM_EXPERTS }
+    if s.first_expert >= total { return 0 }
+    (std.num.min(s.last_expert, total - 1) - s.first_expert + 1).to_u64()
+}
+
+/// Splits "layers.20.rest" into (20, "rest"). "mtp.N" is layer 40 + N. A leading
+/// "model." is accepted for checkpoints converted to that naming.
+priv fn split_layer(name: str) -> Option<(u32, str)> {
+    let bare = if name.starts_with("model.") { name[6..].clone() } else { name.clone() }
+    let (from, base): (u64, u32) = if bare.starts_with("layers.") {
+        (7, 0)
+    } else if bare.starts_with("mtp.") {
+        (4, NUM_LAYERS)
+    } else {
+        return .None
+    }
+    let dot = bare.find_from(".", from) ?? return .None
+    let n = std.num.parse_u64(bare[from..dot]) ?? return .None
+    if n >= (NUM_LAYERS + NUM_DRAFT_LAYERS).to_u64() { return .None }
+    .Some((base + n.to_u32(), bare[dot + 1..].clone()))
+}
+
+/// Splits "ffn.experts.7.w1.weight" into (7, "w1.weight").
+priv fn split_expert(rest: str) -> Option<(u32, str)> {
+    if !rest.starts_with("ffn.experts.") { return .None }
+    let dot = rest.find_from(".", 12) ?? return .None
+    let n = std.num.parse_u64(rest[12..dot]) ?? return .None
+    if n >= NUM_EXPERTS.to_u64() { return .None }
+    .Some((n.to_u32(), rest[dot + 1..].clone()))
+}
+
+// Planning.
+
+@derive(Copy)
+pub struct PlannedHandle {
+    /// -1 for embed, norm and head.
+    pub layer: i32
+    pub kind: u32
+    pub dtype: Dtype
+    pub bytes: u64
+    pub row_bytes: u64
+    pub filled: u64 = 0
+}
+
+/// One file range and where it lands inside a handle.
+@derive(Copy)
+pub struct WeightCopy { pub shard: u32, pub from: u64, pub bytes: u64, pub handle: u32, pub to: u64 }
+
+pub struct LoadPlan {
+    pub select: Selection
+    pub handles: Vec<PlannedHandle>
+    pub copies: Vec<WeightCopy>
+    /// Bytes of the engram tables of selected layers. At 95 GiB each they belong in
+    /// host memory, which this loader does not manage.
+    pub engram_bytes: u64
+    /// Names under a selected layer that no rule covers.
+    pub unknown: Vec<str>
+    priv index: Map<u64, u32>
+    priv seen: Set<str>
+}
+
+pub fn LoadPlan.new(select: Selection) -> LoadPlan {
+    LoadPlan { select, handles: [], copies: [], engram_bytes: 0, unknown: [], index: Map.new(), seen: Set.new() }
+}
+
+priv fn show_shape(shape: [u64]) -> str {
+    let parts: Vec<str> = []
+    for d in shape { parts.push("$d") }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn expect(t: Tensor, dtype: Dtype, rows: u64, cols: u64) fails { ShardError } {
+    let want: Vec<u64> = if cols == 0 { [rows] } else { [rows, cols] }
+    if t.dtype != dtype || t.shape != want {
+        fail .BadShape {
+            tensor: t.name.clone(), want: "${dtype.name()} ${show_shape(want)}", got: "${t.dtype.name()} ${show_shape(t.shape)}",
+        }
+    }
+}
+
+priv fn LoadPlan.handle(mut p: LoadPlan, layer: i32, kind: u32, dtype: Dtype, bytes: u64, row_bytes: u64) -> u32 {
+    let key = (layer + 1).to_u64() << 32 | kind.to_u64()
+    if p.index.get_cloned(key) is .Some(found) { return found }
+    let made = p.handles.len().to_u32()
+    p.handles.push(PlannedHandle { layer, kind, dtype, bytes, row_bytes })
+    p.index.insert(key, made)
+    made
+}
+
+priv fn LoadPlan.put(mut p: LoadPlan, shard: u32, t: Tensor, handle: u32, to: u64) {
+    p.copies.push(WeightCopy { shard, from: t.at, bytes: t.bytes, handle, to })
+    p.handles[handle.to_u64()].filled += t.bytes
+}
+
+priv fn LoadPlan.place(mut p: LoadPlan, shard: u32, t: Tensor, layer: i32, known: Known, experts: u64) fails { ShardError } {
+    expect(t, known.dtype, if known.rows == PER_EXPERT { experts } else { known.rows }, known.cols)?
+    let row_bytes = t.shape[t.shape.len() - 1] * t.dtype.bytes()
+    if known.cols > 0 && t.dtype is .Bf16 && row_bytes % 16 != 0 { fail .UnalignedRow { tensor: t.name.clone(), row_bytes } }
+    let handle = p.handle(layer, known.kind, t.dtype, t.bytes, row_bytes)
+    p.put(shard, t, handle, 0)
+}
+
+/// Adds one shard's tensors. Tensors outside the selection are ignored.
+pub fn LoadPlan.add(mut p: LoadPlan, shard: u32, tensors: Vec<Tensor>) fails { ShardError } {
+    for t in tensors {
+        if !p.seen.insert(t.name.clone()) { fail .Duplicate { tensor: t.name.clone() } }
+        let .Some((layer, rest)) = split_layer(t.name) else {
+            for g in GLOBAL_TENSORS {
+                if t.name == g.name { p.place(shard, t, -1, g, 0)? }
+            }
+            continue
+        }
+        if layer < p.select.first_layer || layer > p.select.last_layer { continue }
+        if rest.starts_with("engram.") { p.engram_bytes += t.bytes; continue }
+        if split_expert(rest) is .Some((expert, part)) {
+            p.place_expert(shard, t, layer, expert, part)?
+            continue
+        }
+        let experts = (if layer >= NUM_LAYERS { NUM_DRAFT_EXPERTS } else { NUM_EXPERTS }).to_u64()
+        for k in LAYER_TENSORS {
+            if rest == k.name {
+                p.place(shard, t, layer.to_i32(), k, experts)?
+                break
+            }
+        } else {
+            p.unknown.push(t.name.clone())
+        }
+    }
+}
+
+priv fn LoadPlan.place_expert(mut p: LoadPlan, shard: u32, t: Tensor, layer: u32, expert: u32, part: str) fails { ShardError } {
+    if expert < p.select.first_expert || expert > p.select.last_expert { return }
+    for e in EXPERT_PARTS {
+        if part != e.name { continue }
+        expect(t, e.dtype, e.rows, e.cols)?
+        let block = e.block_rows * e.cols
+        let handle = p.handle(layer.to_i32(), e.kind, e.dtype, p.select.experts_in(layer) * block, e.cols)
+        let nth = (expert - p.select.first_expert).to_u64()
+        p.put(shard, t, handle, nth * block + e.first_row * e.cols)
+        return
+    }
+    p.unknown.push(t.name.clone())
+}
+
+/// Fails if any stacked handle has a hole, which would leave garbage weights in HBM.
+pub fn LoadPlan.check_complete(p: LoadPlan) fails { ShardError } {
+    for h in p.handles {
+        if h.filled != h.bytes { fail .Incomplete { layer: h.layer, kind: h.kind, want: h.bytes, got: h.filled } }
+    }
+}
+
+pub fn LoadPlan.total_bytes(p: LoadPlan) -> u64 {
+    let n: u64 = 0
+    for h in p.handles { n += h.bytes }
+    n
+}
+
+// Loading.
+
+/// Reads every shard header in dir and plans the selected tensors. Returns the plan
+/// and the shard paths its copies refer to.
+pub fn plan_model(dir: str, select: Selection) -> (LoadPlan, Vec<str>)
+    needs { std.sys.Fs } fails { ShardError, std.sys.IoError } {
+    let paths: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".safetensors") { paths.push(std.path.join(dir, e.name)) }
+    }
+    paths.sort()
+    let plan = LoadPlan.new(select)
+    for i in 0..paths.len() {
+        let fd = std.sys.Fs.open(paths[i], .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let json_len = header_len(std.sys.Fs.read_exact_at(fd, 0, 8)?)?
+        plan.add(i.to_u32(), parse_header(std.sys.Fs.read_exact_at(fd, 8, json_len)?, size)?)?
+    }
+    plan.check_complete()?
+    (plan, paths)
+}
+
+/// Copies are cut to this size so progress never waits on one 10 GB transfer.
+const UPLOAD_CHUNK: u64 = 256 * 1024 * 1024
+
+/// Allocates every handle and fills it from the mapped shards. Returns the handles in
+/// plan order.
+pub fn load_weights(plan: LoadPlan, paths: Vec<str>, stream: u64) -> Vec<DsWeightHandle>
+    needs { Gpu, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let handles: Vec<DsWeightHandle> = []
+    for h in plan.handles {
+        handles.push(DsWeightHandle {
+            device_ptr: Gpu.alloc(h.bytes)?, byte_size: h.bytes, dtype: h.dtype.code(), layer_idx: h.layer, kind: h.kind,
+            row_bytes: h.row_bytes.to_u32(),
+        })
+    }
+    for shard in 0..paths.len() {
+        upload_shard(plan, handles, shard.to_u32(), paths[shard], stream)?
+    }
+    handles
+}
+
+priv fn upload_shard(plan: LoadPlan, handles: Vec<DsWeightHandle>, shard: u32, path: str, stream: u64)
+    needs { Gpu, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let mine = plan.copies.filter { c => c.shard == shard }
+    if mine.is_empty() { return }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { map.close() ?? () }
+    for c in mine {
+        let dst = handles[c.handle.to_u64()].device_ptr + c.to
+        let done: u64 = 0
+        while done < c.bytes {
+            let n = std.num.min(UPLOAD_CHUNK, c.bytes - done)
+            Gpu.upload(stream, dst + done, map.view_of()[c.from + done..c.from + done + n])?
+            done += n
+        }
+    }
+    // The mapping goes away with this frame, so the copies must have finished.
+    Gpu.sync(stream)?
+}
+
+/// Groups loaded handles by layer, in layer order, each layer sorted by kind.
+pub fn group_by_layer(handles: Vec<DsWeightHandle>, select: Selection) -> (Vec<LayerWeights>, Vec<DsWeightHandle>) {
+    let sorted = handles.clone()
+    sorted.sort_by { a, b => if a.layer_idx != b.layer_idx { a.layer_idx.cmp(b.layer_idx) } else { a.kind.cmp(b.kind) } }
+    let layers: Vec<LayerWeights> = []
+    let globals: Vec<DsWeightHandle> = []
+    for h in sorted {
+        if h.layer_idx < 0 { globals.push(h); continue }
+        let layer = h.layer_idx.to_u32()
+        if layers.is_empty() || layers[layers.len() - 1].spec.layer_idx != layer {
+            layers.push(LayerWeights { spec: layer_spec(layer, select.first_expert), handles: [] })
+        }
+        let last = layers.len() - 1
+        layers[last].handles.push(h)
+    }
+    (layers, globals)
+}

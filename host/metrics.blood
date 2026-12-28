@@ -1,0 +1,51 @@
+/// GET /metrics in the Prometheus text format.
+namespace dshost
+
+/// Highest copy rate measured on one B300 (148 SMs), in bytes per second. The
+/// datasheet peak is 8.0e12.
+pub const HBM_CEILING: f64 = 6.574e12
+
+priv fn family(mut out: str, name: str, kind: str, help: str) {
+    out.push("# HELP dshost_$name $help\n# TYPE dshost_$name $kind\n")
+}
+
+priv fn single(mut out: str, name: str, kind: str, help: str, value: str) {
+    family(mut out, name, kind, help)
+    out.push("dshost_$name $value\n")
+}
+
+/// One sample per kernel family.
+priv fn per_kernel(mut out: str, kernels: Vec<KernelStatus>, name: str, kind: str, help: str, value: KernelStatus -> str) {
+    family(mut out, name, kind, help)
+    for k in kernels { out.push("dshost_$name{kernel=\"${k.name}\"} ${value(k)}\n") }
+}
+
+/// Share of HBM_CEILING a kernel's reported traffic reached, 0 before any report.
+pub fn hbm_ratio(k: KernelStatus) -> f64 {
+    if k.busy_us <= 0.0 { return 0.0 }
+    k.hbm_bytes.to_f64() / (k.busy_us * 1.0e-6) / HBM_CEILING
+}
+
+pub fn render_metrics(s: HostStatus, open_requests: u64) -> str {
+    let out: str = ""
+    single(mut out, "ready", "gauge", "1 while a usable tick image is loaded.", if s.ready { "1" } else { "0" })
+    single(mut out, "steps_total", "counter", "Engine steps completed.", "${s.steps}")
+    single(mut out, "prefill_tokens_total", "counter", "Prompt tokens computed.", "${s.prefill_tokens}")
+    single(mut out, "decode_tokens_total", "counter", "Tokens computed in decode steps.", "${s.decode_tokens}")
+    single(mut out, "requests_waiting", "gauge", "Requests without a cache slot.", "${s.waiting}")
+    single(mut out, "requests_running", "gauge", "Requests in the current batch.", "${s.running}")
+    single(mut out, "requests_open", "gauge", "Requests whose client is still connected.", "$open_requests")
+    single(mut out, "weight_bytes", "gauge", "Weights resident in device memory.", "${s.weight_bytes}")
+    single(mut out, "graphs", "gauge", "CUDA graphs captured and verified.", "${s.graphs}")
+    single(mut out, "tick_generation", "gauge", "Tick images loaded so far.", "${s.tick_generation}")
+    single(mut out, "tick_traps_total", "counter", "Steps that crashed and were recovered.", "${s.tick_traps}")
+    single(mut out, "tick_load_seconds", "gauge", "Time the last tick image took to load.", "${s.tick_load_us.to_f64() * 1.0e-6}")
+    per_kernel(mut out, s.kernels, "kernel_generation", "gauge", "Successful loads of this kernel.") { k => "${k.generation}" }
+    per_kernel(mut out, s.kernels, "kernel_runs_total", "counter", "Profiled runs.") { k => "${k.runs}" }
+    per_kernel(mut out, s.kernels, "kernel_busy_seconds_total", "counter", "Time reported by profiled runs.") { k => "${k.busy_us * 1.0e-6}" }
+    per_kernel(mut out, s.kernels, "kernel_hbm_bytes_total", "counter", "HBM traffic reported by profiled runs.") { k => "${k.hbm_bytes}" }
+    per_kernel(mut out, s.kernels, "kernel_flops_total", "counter", "Operations reported by profiled runs.") { k => "${k.flops}" }
+    per_kernel(mut out, s.kernels, "kernel_hbm_ceiling_ratio", "gauge", "Reported HBM rate over the measured B300 ceiling.") { k => "${hbm_ratio(k)}" }
+    single(mut out, "hbm_ceiling_bytes_per_second", "gauge", "Measured B300 HBM copy ceiling.", "$HBM_CEILING")
+    out
+}

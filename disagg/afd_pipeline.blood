@@ -1,0 +1,178 @@
+namespace dsdisagg.afd_pipeline
+
+// Attention GPUs and expert GPUs passing micro-batches back and forth.
+//
+// While experts work on micro-batch 0, attention works on micro-batch 1. The planner
+// picks how many micro-batches hide the transfers; the actors queue the work on the
+// GPUs in that order through the NVLink rings.
+
+/// Stage times of one layer for one micro-batch.
+@derive(Copy, Eq, Show)
+pub struct StageNs { pub attention: u64, pub send: u64, pub expert: u64, pub back: u64 }
+
+pub const MAX_IN_FLIGHT: u32 = 8
+
+/// Time until `m` micro-batches have passed `layers` layers, by replaying every
+/// stage on its resource. With `shares_gpu` one GPU does attention and experts and
+/// one link carries both directions.
+@budget(max_heap_allocs: 0)
+pub fn makespan_ns(s: StageNs, m: u32, layers: u32, shares_gpu: bool) -> u64
+    requires m >= 1 && m <= MAX_IN_FLIGHT
+{
+    let cost = [s.attention, s.send, s.expert, s.back]
+    let resource: [u64; 4] = if shares_gpu { [0, 1, 0, 1] } else { [0, 1, 2, 3] }
+    let free: [u64; 4] = [0, 0, 0, 0]
+    let ready: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let done: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let stages = layers.to_u64() * 4
+    for _ in 0..stages * m.to_u64() {
+        // Next is whatever can start first; ties go to the micro-batch furthest behind.
+        let pick: u32 = 0
+        let start = std.u64.MAX
+        for b in 0..m {
+            if done[b] == stages { continue }
+            let at = std.num.max(ready[b], free[resource[done[b] % 4]])
+            if at < start || at == start && done[b] < done[pick] {
+                pick = b
+                start = at
+            }
+        }
+        let stage = done[pick] % 4
+        let end = start + cost[stage]
+        free[resource[stage]] = end
+        ready[pick] = end
+        done[pick] += 1
+    }
+    let last: u64 = 0
+    for b in 0..m { last = std.num.max(last, ready[b]) }
+    last
+}
+
+/// Kernels the actors queue. Inputs are filled ring slots on the kernel's own GPU, in
+/// peer order; outputs are slots in the peers' memory that the kernel writes directly.
+/// Only the kernel knows how many rows go where, so it writes the counts into the slot.
+pub shareable service StageKernels {
+    /// Adds the experts' results of the layer before (none for layer 0), runs attention
+    /// for `layer` and routes rows to the experts. At `layer == layers` there are no
+    /// outputs: it runs the head.
+    fn attention(gpu: u32, layer: u32, micro_batch: u32, inputs: [u64], outputs: [u64]) fails { dsdisagg.nvlink_ring.FabricError }
+    /// Runs this GPU's experts on every peer's rows and returns their partial sums.
+    fn experts(gpu: u32, layer: u32, micro_batch: u32, inputs: [u64], outputs: [u64]) fails { dsdisagg.nvlink_ring.FabricError }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AfdShape {
+    pub attention: u32
+    pub experts: u32
+    pub layers: u32
+    pub micro_batches: u32
+    pub epoch: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShapeFault { Gpus, Layers, MicroBatches, Slots }
+
+/// Rejects a shape that could stall. A sender must be able to queue every micro-batch
+/// before the first one comes back, so rings need at least that many slots.
+pub fn AfdShape.fault(s: AfdShape, num_slots: u32) -> Option<ShapeFault> {
+    if s.attention == 0 || s.experts == 0 || s.attention + s.experts > dsdisagg.topology.NUM_GPUS { return .Some(.Gpus) }
+    if s.layers == 0 || s.layers > 0xffff { return .Some(.Layers) }
+    if s.micro_batches == 0 || s.micro_batches > MAX_IN_FLIGHT { return .Some(.MicroBatches) }
+    if num_slots < s.micro_batches { return .Some(.Slots) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Progress { Advanced, Blocked, Finished }
+
+/// Queues the work of one GPU for one pass over the layers. Actors share only the
+/// rings, so each can run on its own thread.
+pub struct GpuActor {
+    pub gpu: u32
+    priv shape: AfdShape
+    priv slot_bytes: u64
+    priv layer: u32
+    priv micro_batch: u32
+    /// Slots gathered so far for the current stage.
+    priv received: u32
+    priv claimed: u32
+    priv inputs: [dsdisagg.nvlink_ring.DsRingSlot; 8]
+    priv outputs: [dsdisagg.nvlink_ring.DsRingSlot; 8]
+    priv input_at: [u64; 8]
+    priv output_at: [u64; 8]
+}
+
+pub fn GpuActor.new(gpu: u32, shape: AfdShape, slot_bytes: u64) -> GpuActor
+    requires gpu < shape.attention + shape.experts && shape.micro_batches <= MAX_IN_FLIGHT
+{
+    let tag = dsdisagg.nvlink_ring.DsRingTag { rows: 0, layer: 0, micro_batch: 0, cargo: 0, epoch: 0 }
+    let empty = dsdisagg.nvlink_ring.DsRingSlot {
+        ticket: 0, payload: 0, bytes: 0, ready_value: 0, tag, request: 0, reserved: 0,
+    }
+    GpuActor {
+        gpu, shape, slot_bytes,
+        layer: 0, micro_batch: 0, received: 0, claimed: 0,
+        inputs: [empty; 8], outputs: [empty; 8],
+        input_at: [0u64; 8], output_at: [0u64; 8],
+    }
+}
+
+priv fn is_expert(a: GpuActor) -> bool { a.gpu >= a.shape.attention }
+
+priv fn num_peers(a: GpuActor) -> u32 { if is_expert(a) { a.shape.attention } else { a.shape.experts } }
+
+/// The GPU on the other side that `i` counts.
+priv fn peer(a: GpuActor, i: u32) -> u32 { if is_expert(a) { i } else { a.shape.attention + i } }
+
+/// Queues at most one kernel with the transfers around it. `.Blocked` means a peer's
+/// thread must queue something first; calling again picks up where this stopped.
+@budget(max_heap_allocs: 0)
+pub fn GpuActor.step(mut a: GpuActor, mesh: dsdisagg.nvlink_ring.Mesh) -> Progress
+    needs { dsdisagg.nvlink_ring.Fabric, StageKernels } fails { dsdisagg.nvlink_ring.FabricError }
+{
+    let expert = is_expert(a)
+    // Attention has one more stage than there are layers: the last results and the head.
+    let last = if expert { a.shape.layers } else { a.shape.layers + 1 }
+    if a.layer == last { return .Finished }
+    let peers = num_peers(a)
+    let takes = if expert || a.layer > 0 { peers } else { 0 }
+    let gives = if expert || a.layer < a.shape.layers { peers } else { 0 }
+    while a.received < takes {
+        let from = peer(a, a.received)
+        let .Some(s) = mesh.ring(from, a.gpu).try_receive()? else { return .Blocked }
+        a.inputs[a.received] = s
+        a.input_at[a.received] = s.payload
+        a.received += 1
+    }
+    let tag = dsdisagg.nvlink_ring.DsRingTag {
+        rows: 0,
+        layer: a.layer.to_u16(),
+        micro_batch: a.micro_batch.to_u16(),
+        cargo: if expert { dsdisagg.nvlink_ring.CARGO_RETURN } else { dsdisagg.nvlink_ring.CARGO_DISPATCH },
+        epoch: a.shape.epoch,
+    }
+    while a.claimed < gives {
+        let to = peer(a, a.claimed)
+        let .Some(s) = mesh.ring(a.gpu, to).claim(a.slot_bytes, tag)? else { return .Blocked }
+        a.outputs[a.claimed] = s
+        a.output_at[a.claimed] = s.payload
+        a.claimed += 1
+    }
+    let inputs = a.input_at[0..takes.to_u64()]
+    let outputs = a.output_at[0..gives.to_u64()]
+    if expert {
+        StageKernels.experts(a.gpu, a.layer, a.micro_batch, inputs, outputs)?
+    } else {
+        StageKernels.attention(a.gpu, a.layer, a.micro_batch, inputs, outputs)?
+    }
+    for i in 0..gives { mesh.ring(a.gpu, peer(a, i)).commit(a.outputs[i])? }
+    for i in 0..takes { mesh.ring(peer(a, i), a.gpu).release(a.inputs[i])? }
+    a.received = 0
+    a.claimed = 0
+    a.micro_batch += 1
+    if a.micro_batch == a.shape.micro_batches {
+        a.micro_batch = 0
+        a.layer += 1
+    }
+    .Advanced
+}

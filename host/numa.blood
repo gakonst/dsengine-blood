@@ -1,0 +1,77 @@
+/// NUMA placement. A thread's memory policy only affects pages it allocates later,
+/// and CUDA places its host-side buffers when the context is created. So the node
+/// must be bound first: Gpu.open demands the proof that bind returns.
+namespace dshost
+
+/// Proof that this thread is bound to a NUMA node. Only bind_numa makes one.
+@derive(Copy)
+pub struct NumaBound { priv node: u32 }
+
+pub fn NumaBound.node(b: NumaBound) -> u32 { b.node }
+
+@derive(Show)
+pub struct NumaError { pub node: u32, pub op: str, pub errno: i32 }
+
+pub service Numa {
+    fn bind(node: u32) fails { NumaError }
+}
+
+pub fn bind_numa(node: u32) -> NumaBound needs { Numa } fails { NumaError } {
+    Numa.bind(node)?
+    NumaBound { node }
+}
+
+/// 1024 bits, the size glibc's cpu_set_t and the kernel's node masks share.
+@repr(C) @derive(Copy)
+priv struct BitMask { words: [u64; 16] = [0; 16] }
+
+priv fn BitMask.set(mut m: BitMask, bit: u64) {
+    if bit < 1024 { m.words[bit / 64] |= 1 << bit % 64 }
+}
+
+pub shareable extern service NumaSys {
+    priv fn set_mempolicy(nr: i64, ...mode: i64, mask: BitMask, max_node: i64) -> i64 fails { std.os.Errno } = "syscall"
+    priv fn sched_setaffinity(pid: i32, size: std.ffi.CSize, mask: BitMask) -> i32 fails { std.os.Errno } = "sched_setaffinity"
+}
+
+const MPOL_BIND: i64 = 2
+
+/// CPU numbers in a kernel list such as "0-3,8,10-11".
+pub fn parse_cpu_list(text: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    let cpus: Vec<u64> = []
+    if text.trim().is_empty() { return cpus }
+    for part in text.trim().split(",") {
+        let ends = part.split("-")
+        let from = std.num.parse_u64(ends[0])?
+        let to = if ends.len() > 1 { std.num.parse_u64(ends[1])? } else { from }
+        for cpu in from..=to { cpus.push(cpu) }
+    }
+    cpus
+}
+
+pub layer Numa.Linux: Numa needs { NumaSys, std.sys.Fs } {
+    fn bind(node: u32) fails { NumaError } {
+        let list = "/sys/devices/system/node/node$node/cpulist"
+        let cpus = try { parse_cpu_list(std.sys.Fs.read_text(list)?)? } catch {
+            _ => fail NumaError { node, op: "read cpulist", errno: 0 }
+        }
+        let mask = BitMask {}
+        for cpu in cpus { mask.set(cpu) }
+        if cpus.len() > 0 {
+            try { let _ = NumaSys.sched_setaffinity(0, std.ffi.CSize.from_u64(128), mask)? } catch {
+                std.os.Errno { code } => fail NumaError { node, op: "sched_setaffinity", errno: code }
+            }
+        }
+        let nodes = BitMask {}
+        nodes.set(node.to_u64())
+        let nr: i64 = if std.os.host_cpu() is .Aarch64 { 237 } else { 238 }
+        try { let _ = NumaSys.set_mempolicy(nr, MPOL_BIND, nodes, 1024)? } catch {
+            std.os.Errno { code } => fail NumaError { node, op: "set_mempolicy", errno: code }
+        }
+    }
+}
+
+/// For hosts without NUMA control, such as a container that forbids it.
+pub layer Numa.Off: Numa {
+    fn bind(_node: u32) fails { NumaError } {}
+}

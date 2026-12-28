@@ -1,0 +1,233 @@
+namespace dsdisagg.topology
+
+// Which GPU does what, what each GPU must hold, and what one request costs to
+// move between roles. Geometry matches the published config of
+// DeepSeek-V4.1-Flash-1214; sizes are for one 8x B300 node.
+
+pub const NUM_GPUS: u32 = 8
+pub const NUM_LAYERS: u32 = 40
+/// Layers after this one only read compressed KV, so prefill drops most rows there.
+pub const YOCO_BOUNDARY_LAYER: u32 = 20
+/// Trailing prompt rows that still run through the later layers.
+pub const YOCO_REPLAY_TOKENS: u32 = 140
+pub const NUM_EXPERTS: u32 = 384
+pub const EXPERTS_PER_TOKEN: u32 = 6
+
+/// HBM an engine can allocate on one GPU: 267.7 GiB.
+pub const USABLE_HBM_BYTES: u64 = 287_440_686_284
+/// MXFP4 routed experts, all layers.
+pub const EXPERT_BYTES: u64 = 289_000_000_000
+/// FP8 n-gram tables of layers 1 and 14.
+pub const ENGRAM_BYTES: u64 = 197_000_000_000
+/// Attention, shared experts, compressors, indexers, embedding and head. Every GPU
+/// that runs attention holds a copy.
+pub const DENSE_BYTES: u64 = 24_000_000_000
+
+pub const BLOCK_TOKENS: u32 = 128
+/// Compressed FP4 KV plus index keys of one block, over the four KV source layers.
+pub const BLOCK_BYTES: u64 = 115_200
+/// One sequence's sliding-window ring slab, sized for 1024-token chunks.
+pub const RING_SLAB_BYTES: u64 = 26_611_200
+/// What of that ring a decoder needs: 128 rows of 528 bytes for 43 layers, plus
+/// eight 4 KiB compressor rows for each of the three 2:1 sources.
+pub const RING_LIVE_BYTES: u64 = 128 * 528 * 43 + 8 * 4096 * 3
+/// 24 table rows of 256 values and 8 scale bytes, for each of two layers.
+pub const ENGRAM_ROW_BYTES: u64 = 2 * 24 * 264
+
+@derive(Copy, Eq, Show)
+pub enum Topology {
+    /// Every GPU runs everything. Experts are split over all of them.
+    Colocated { gpus: u32 }
+    /// Two full engines: one prefills, one decodes.
+    PrefillDecode { prefill: u32, decode: u32 }
+    /// Attention and KV on some GPUs, experts on the others.
+    AttentionExpert { attention: u32, experts: u32 }
+    /// Separate prefill and decode attention that share one pool of experts.
+    SharedExpert { prefill: u32, decode: u32, experts: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role { Unified, Prefill, Decode, Attention, PrefillAttention, DecodeAttention, Expert }
+
+pub fn Topology.num_gpus(t: Topology) -> u32 {
+    match t {
+        .Colocated(n) => n,
+        .PrefillDecode { prefill, decode } => prefill + decode,
+        .AttentionExpert { attention, experts } => attention + experts,
+        .SharedExpert { prefill, decode, experts } => prefill + decode + experts,
+    }
+}
+
+/// True when every role has a GPU and the node has enough of them.
+pub fn Topology.is_valid(t: Topology) -> bool {
+    let staffed = match t {
+        .Colocated(n) => n > 0,
+        .PrefillDecode { prefill, decode } => prefill > 0 && decode > 0,
+        .AttentionExpert { attention, experts } => attention > 0 && experts > 0,
+        .SharedExpert { prefill, decode, experts } => prefill > 0 && decode > 0 && experts > 0,
+    }
+    staffed && t.num_gpus() <= NUM_GPUS
+}
+
+pub fn Topology.label(t: Topology) -> str {
+    match t {
+        .Colocated(n) => "colocated EP$n",
+        .PrefillDecode { prefill, decode } => "${prefill}P:${decode}D",
+        .AttentionExpert { attention, experts } => "${attention}A+${experts}E",
+        .SharedExpert { prefill, decode, experts } => "${prefill}PA+${decode}DA+${experts}E",
+    }
+}
+
+/// GPUs are numbered role by role, in the order the variant names them.
+pub fn Topology.role(t: Topology, gpu: u32) -> Role {
+    match t {
+        .Colocated(_) => .Unified,
+        .PrefillDecode { prefill, .. } => if gpu < prefill { .Prefill } else { .Decode },
+        .AttentionExpert { attention, .. } => if gpu < attention { .Attention } else { .Expert },
+        .SharedExpert { prefill, decode, .. } => if gpu < prefill {
+            .PrefillAttention
+        } else if gpu < prefill + decode {
+            .DecodeAttention
+        } else {
+            .Expert
+        },
+    }
+}
+
+priv fn runs_attention(r: Role) -> bool { r != .Expert }
+
+/// GPUs that share one full set of experts with a GPU of role `r`.
+priv fn expert_group(t: Topology, r: Role) -> u32 {
+    match t {
+        .Colocated(n) => n,
+        .PrefillDecode { prefill, decode } => if r == .Prefill { prefill } else { decode },
+        .AttentionExpert { experts, .. } | .SharedExpert { experts, .. } => experts,
+    }
+}
+
+priv fn holds_experts(r: Role) -> bool {
+    match r {
+        .Unified | .Prefill | .Decode | .Expert => true,
+        .Attention | .PrefillAttention | .DecodeAttention => false,
+    }
+}
+
+/// True when GPU `from` regularly sends to GPU `to`: activations to and from
+/// experts, or a finished prompt's KV to its decoder.
+pub fn Topology.sends(t: Topology, from: u32, to: u32) -> bool {
+    if from == to || from >= t.num_gpus() || to >= t.num_gpus() { return false }
+    match (t.role(from), t.role(to)) {
+        (.Unified, .Unified) | (.Prefill, .Prefill) | (.Decode, .Decode) => true,
+        (.Prefill, .Decode) | (.PrefillAttention, .DecodeAttention) => true,
+        (a, b) => runs_attention(a) != runs_attention(b),
+    }
+}
+
+/// Where the n-gram tables live.
+@derive(Copy, Eq, Show)
+pub enum EngramPlace {
+    /// Each engine splits its own copy over its GPUs.
+    PerEngine
+    /// One copy for the node, split over all GPUs and read over NVLink.
+    Node
+    /// Pinned host memory. Rows depend only on token ids, so they can be fetched early.
+    Host
+}
+
+/// Bytes GPU `gpu` must hold with `seqs` running sequences of `context` tokens in
+/// its pool, spread evenly over the pool's attention GPUs.
+pub fn Topology.gpu_bytes(t: Topology, gpu: u32, seqs: u32, context: u32, engram: EngramPlace) -> u64 {
+    let r = t.role(gpu)
+    let group = expert_group(t, r).to_u64()
+    let bytes: u64 = 0
+    if holds_experts(r) { bytes += EXPERT_BYTES / group }
+    if runs_attention(r) {
+        let peers = match t {
+            .Colocated(n) => n,
+            .PrefillDecode { prefill, decode } | .SharedExpert { prefill, decode, .. } => if r == .Prefill || r == .PrefillAttention { prefill } else { decode },
+            .AttentionExpert { attention, .. } => attention,
+        }
+        bytes += DENSE_BYTES + ceil_div(seqs, peers) * seq_bytes(context)
+    }
+    bytes + match engram {
+        .PerEngine => ENGRAM_BYTES / group,
+        .Node => ENGRAM_BYTES / t.num_gpus().to_u64(),
+        .Host => 0,
+    }
+}
+
+priv fn ceil_div(a: u32, b: u32) -> u64 { ((a + b - 1) / b).to_u64() }
+
+/// Cache of one running sequence.
+pub fn seq_bytes(context: u32) -> u64 { ceil_div(context, BLOCK_TOKENS) * BLOCK_BYTES + RING_SLAB_BYTES }
+
+/// True when the most loaded GPU has room. Prefill GPUs keep two prompts each.
+pub fn Topology.fits(t: Topology, seqs: u32, context: u32, engram: EngramPlace) -> bool {
+    for gpu in 0..t.num_gpus() {
+        let r = t.role(gpu)
+        let live = if r == .Prefill || r == .PrefillAttention { 2 * t.num_gpus() } else { seqs }
+        if t.gpu_bytes(gpu, live, context, engram) > USABLE_HBM_BYTES { return false }
+    }
+    true
+}
+
+/// Bytes a decoder needs to take over a prompt: its KV blocks and the live window.
+pub fn handoff_bytes(prompt: u32) -> u64 {
+    ceil_div(prompt, BLOCK_TOKENS) * BLOCK_BYTES + RING_LIVE_BYTES
+}
+
+/// Most bytes one GPU must receive before it can serve experts in a group of
+/// `group` GPUs, given the `held` bytes of that share it already has.
+pub fn reshard_bytes(group: u32, held: u64) -> u64 { (EXPERT_BYTES / group.to_u64()).saturating_sub(held) }
+
+// Elastic split. A flip re-shards experts, so it must pay for itself.
+
+@derive(Copy, Eq, Show)
+pub struct Pressure {
+    /// Time a new prompt waits before its first chunk runs.
+    pub prefill_wait_us: u64
+    pub prefill_target_us: u64
+    pub decode_step_us: u64
+    pub decode_target_us: u64
+}
+
+/// Moves one GPU towards the side that misses its target, after `patience` ticks in
+/// a row agree. The other side must be under half its target, so roles do not flap.
+@derive(Copy, Eq, Show)
+pub struct ElasticSplit {
+    pub prefill: u32
+    pub decode: u32
+    pub min_side: u32 = 2
+    pub patience: u32 = 8
+    priv streak: i32 = 0
+}
+
+pub fn ElasticSplit.new(prefill: u32, decode: u32) -> ElasticSplit { .{ prefill, decode } }
+
+/// Feeds one measurement. Returns true when the split changed.
+@budget(max_heap_allocs: 0)
+pub fn ElasticSplit.observe(mut s: ElasticSplit, p: Pressure) -> bool {
+    let wants_prefill = p.prefill_wait_us > p.prefill_target_us && p.decode_step_us * 2 < p.decode_target_us
+    let wants_decode = p.decode_step_us > p.decode_target_us && p.prefill_wait_us * 2 < p.prefill_target_us
+    s.streak = if wants_prefill {
+        std.num.max(s.streak, 0) + 1
+    } else if wants_decode {
+        std.num.min(s.streak, 0) - 1
+    } else {
+        0
+    }
+    let limit = s.patience.to_i32()
+    if s.streak >= limit && s.decode > s.min_side {
+        s.prefill += 1
+        s.decode -= 1
+        s.streak = 0
+        return true
+    }
+    if s.streak <= -limit && s.prefill > s.min_side {
+        s.prefill -= 1
+        s.decode += 1
+        s.streak = 0
+        return true
+    }
+    false
+}

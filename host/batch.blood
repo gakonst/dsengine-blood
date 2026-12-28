@@ -1,0 +1,139 @@
+/// Lays out one step's input arrays and the plan that points at them, following the
+/// conventions in abi/ds_batch_plan.h: slot -1 writes nothing, block 0 is the null
+/// block, and decode arrays are padded to the token count in the graph key.
+///
+/// Every cache slot owns a fixed run of blocks, so there is no allocator here and no
+/// prefix sharing. The dscore scheduler replaces this file once the packages share a
+/// workspace.
+namespace dshost
+
+/// Most prompt tokens one step computes.
+pub const MAX_PREFILL_TOKENS: u32 = 4096
+/// Ring entries per slot. Two windows, so a write never lands on a row still in use.
+pub const SWA_RING: u32 = 256
+/// Array starts are 256-byte aligned.
+const ALIGN: u64 = 256
+
+/// Tokens one sequence computes this step.
+pub struct PlanRow { pub slot: u32, pub first_position: u32, pub tokens: Vec<i32> }
+
+/// Byte offset of each array in the upload, for a given shape.
+@derive(Copy)
+priv struct Layout {
+    positions: u64, slots: u64, swa_slots: u64, cu_q: u64, cu_k: u64, reinit: u64, blocks: u64, total: u64
+}
+
+priv fn aligned(bytes: u64) -> u64 { (bytes + ALIGN - 1) / ALIGN * ALIGN }
+
+priv fn layout(tokens: u64, rows: u64, blocks_per_row: u64) -> Layout {
+    let t = aligned(tokens * 4)
+    let r = aligned((rows + 1) * 4)
+    let reinit = t * 4 + r * 2
+    let blocks = reinit + aligned(rows)
+    Layout {
+        positions: t, slots: t * 2, swa_slots: t * 3, cu_q: t * 4, cu_k: t * 4 + r, reinit, blocks,
+        total: blocks + aligned(rows * blocks_per_row * 4),
+    }
+}
+
+/// Upload space that fits every plan the engine can build.
+pub fn plan_arena_bytes(max_seqs: u32, max_seq_len: u32) -> u64 {
+    let tokens = std.num.max(MAX_PREFILL_TOKENS, max_bucket(max_seqs))
+    layout(tokens.to_u64(), max_bucket(max_seqs).to_u64(), (max_seq_len / PAGE_TOKENS).to_u64()).total
+}
+
+/// Decode steps are padded to a power of two, so a few graphs cover every batch.
+pub fn bucket_for(rows: u32) -> u32 {
+    let b: u32 = 1
+    while b < rows { b *= 2 }
+    b
+}
+
+pub fn max_bucket(max_seqs: u32) -> u32 { bucket_for(max_seqs) }
+
+/// Bits 0-23 padded tokens, 24-31 draft_k, 32-55 block-table width, 56-63 phase.
+pub fn graph_key(phase: u32, padded_tokens: u32, draft_k: u32, blocks_per_row: u32) -> u64 {
+    padded_tokens.to_u64() | draft_k.to_u64() << 24 | blocks_per_row.to_u64() << 32 | phase.to_u64() << 56
+}
+
+/// First block of a slot. Block 0 stays the null block.
+priv fn first_block(p: Pools, slot: u32) -> u32 { 1 + slot * (p.max_seq_len / PAGE_TOKENS) }
+
+pub fn kv_blocks_for(max_seqs: u32, max_seq_len: u32) -> u32 { 1 + max_seqs * (max_seq_len / PAGE_TOKENS) }
+
+/// A plan and the bytes to upload to pools.plan_base before running it.
+pub struct StagedPlan { pub plan: DsBatchPlan, pub arrays: std.bytes.Bytes }
+
+pub fn stage_plan(r: Resident, phase: u32, rows: Vec<PlanRow>, step_id: u64) -> StagedPlan {
+    let p = r.pools
+    let blocks_per_row = p.max_seq_len / PAGE_TOKENS
+    let tokens: u32 = 0
+    for row in rows { tokens += row.tokens.len().to_u32() }
+    let n_rows = rows.len().to_u32()
+    let decode = phase == PHASE_DECODE
+    let padded = if decode { bucket_for(tokens) } else { tokens }
+    let padded_rows = if decode { padded } else { n_rows }
+    let at = layout(padded.to_u64(), padded_rows.to_u64(), blocks_per_row.to_u64())
+    let b = std.bytes.Bytes.zeroed(at.total)
+    let i: u64 = 0
+    let longest: u32 = 0
+    let kv_total: u32 = 0
+    for r_at in 0..rows.len() {
+        let row = rows[r_at]
+        let base = first_block(p, row.slot)
+        let pos = row.first_position
+        for token in row.tokens {
+            let slot = (base + pos / PAGE_TOKENS) * PAGE_TOKENS + pos % PAGE_TOKENS
+            b.put_u32_le(i * 4, token.to_u32())
+            b.put_u32_le(at.positions + i * 4, pos)
+            b.put_u32_le(at.slots + i * 4, slot)
+            b.put_u32_le(at.swa_slots + i * 4, row.slot * SWA_RING + pos % SWA_RING)
+            i += 1
+            pos += 1
+        }
+        kv_total += pos
+        longest = std.num.max(longest, pos)
+        b.put_u32_le(at.cu_q + (r_at + 1) * 4, i.to_u32())
+        b.put_u32_le(at.cu_k + (r_at + 1) * 4, kv_total)
+        let row_blocks = at.blocks + r_at * blocks_per_row.to_u64() * 4
+        for k in 0..blocks_per_row { b.put_u32_le(row_blocks + k.to_u64() * 4, base + k) }
+    }
+    // A padding row is one token that reads the null block and writes nothing.
+    for pad in i..padded.to_u64() {
+        b.put_u32_le(at.slots + pad * 4, NO_SLOT.to_u32())
+        b.put_u32_le(at.swa_slots + pad * 4, NO_SLOT.to_u32())
+        b.put_u32_le(at.cu_q + (pad + 1) * 4, (pad + 1).to_u32())
+        b.put_u32_le(at.cu_k + (pad + 1) * 4, kv_total)
+    }
+    let plan = DsBatchPlan {
+        batch_id: step_id,
+        step_id,
+        phase,
+        num_tokens: tokens,
+        num_seqs: n_rows,
+        num_prefill_seqs: if decode { 0 } else { n_rows },
+        num_decode_seqs: if decode { n_rows } else { 0 },
+        max_seq_len: longest,
+        max_kv_len: p.max_seq_len,
+        num_kv_blocks: p.kv_blocks,
+        numa_node: r.gpu.numa_node,
+        flags: FLAG_USE_FP4_KV,
+        cuda_graph_key: graph_key(phase, padded, 0, blocks_per_row),
+        token_ids_ptr: p.plan_base,
+        positions_ptr: p.plan_base + at.positions,
+        slot_mapping_ptr: p.plan_base + at.slots,
+        swa_slot_mapping_ptr: p.plan_base + at.swa_slots,
+        cu_seqlens_q_ptr: p.plan_base + at.cu_q,
+        cu_seqlens_k_ptr: p.plan_base + at.cu_k,
+        swa_reinit_mask_ptr: p.plan_base + at.reinit,
+        block_table_ptr: p.plan_base + at.blocks,
+        indexer_topk_ptr: p.topk_base,
+        moe_expert_ids_ptr: p.expert_ids_base,
+        moe_expert_weights_ptr: p.expert_weights_base,
+        kv_pool_base_ptr: p.kv_base,
+        swa_pool_base_ptr: p.swa_base,
+        indexer_pool_base_ptr: p.indexer_base,
+        stream_handle: r.gpu.stream,
+    }
+    StagedPlan { plan, arrays: b }
+}

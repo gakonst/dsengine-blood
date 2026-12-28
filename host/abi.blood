@@ -1,0 +1,185 @@
+/// Blood side of abi/ds_batch_plan.h and abi/ds_kernel_plugin.h. Field order and
+/// widths must match those headers exactly; host_tests.blood pins the sizes and
+/// fixtures/stub_kernel.c checks the values a plugin receives.
+namespace dshost
+
+pub const PLAN_MAGIC: u32 = 0x4453_3132
+pub const PLUGIN_MAGIC: u32 = 0x4453_4B50
+pub const ABI_VERSION: u32 = 1
+
+pub const NUM_LAYERS: u32 = 40
+/// DSpark (mtp.N) layers follow the backbone as layers 40 to 42.
+pub const NUM_DRAFT_LAYERS: u32 = 3
+pub const HIDDEN: u64 = 5120
+pub const MOE_INTER: u64 = 2304
+pub const NUM_EXPERTS: u32 = 384
+pub const NUM_DRAFT_EXPERTS: u32 = 128
+pub const EXPERTS_PER_TOKEN: u64 = 6
+pub const INDEXER_TOPK: u64 = 512
+pub const SWA_WINDOW: u32 = 128
+
+/// Tokens per cache page, and bytes per cached token row in each slab.
+pub const PAGE_TOKENS: u32 = 128
+pub const FP8_SWA_BYTES_PER_TOK: u64 = 528
+pub const FP4_KV_BYTES_PER_TOK: u64 = 288
+pub const FP4_INDEXER_BYTES_PER_TOK: u64 = 68
+
+pub const PHASE_PREFILL: u32 = 0
+pub const PHASE_DECODE: u32 = 1
+
+pub const FLAG_CAPTURE_GRAPH: u32 = 1
+pub const FLAG_USE_FP4_KV: u32 = 2
+
+/// Slot of a row that must not write that cache.
+pub const NO_SLOT: i32 = -1
+
+/// One engine step, 216 bytes.
+@repr(C) @derive(Copy, Eq)
+pub struct DsBatchPlan {
+    pub magic: u32 = PLAN_MAGIC
+    pub abi_version: u32 = ABI_VERSION
+    pub batch_id: u64 = 0
+    pub step_id: u64 = 0
+    pub phase: u32 = 0
+    pub num_tokens: u32 = 0
+    pub num_seqs: u32 = 0
+    pub num_prefill_seqs: u32 = 0
+    pub num_decode_seqs: u32 = 0
+    pub max_seq_len: u32 = 0
+    pub max_kv_len: u32 = 0
+    pub draft_k: u32 = 0
+    pub swa_window: u32 = SWA_WINDOW
+    pub kv_block_size: u32 = PAGE_TOKENS
+    pub num_kv_blocks: u32 = 0
+    pub numa_node: u32 = 0
+    pub role: u32 = 0
+    pub flags: u32 = 0
+    pub cuda_graph_key: u64 = 0
+    pub token_ids_ptr: u64 = 0
+    pub positions_ptr: u64 = 0
+    pub cu_seqlens_q_ptr: u64 = 0
+    pub cu_seqlens_k_ptr: u64 = 0
+    pub block_table_ptr: u64 = 0
+    pub slot_mapping_ptr: u64 = 0
+    pub swa_slot_mapping_ptr: u64 = 0
+    pub swa_reinit_mask_ptr: u64 = 0
+    pub indexer_topk_ptr: u64 = 0
+    pub moe_expert_ids_ptr: u64 = 0
+    pub moe_expert_weights_ptr: u64 = 0
+    pub kv_pool_base_ptr: u64 = 0
+    pub swa_pool_base_ptr: u64 = 0
+    pub indexer_pool_base_ptr: u64 = 0
+    pub stream_handle: u64 = 0
+    pub reserved: u64 = 0
+}
+
+/// Static description of one layer, 72 bytes.
+@repr(C) @derive(Copy, Eq)
+pub struct DsLayerSpec {
+    pub layer_idx: u32
+    pub kv_source_layer: i32
+    pub index_source_layer: i32
+    pub is_engram: u32
+    pub hidden_size: u32 = 5120
+    pub q_heads: u32 = 64
+    pub head_dim: u32 = 512
+    pub qk_rope_dim: u32 = 64
+    pub q_lora: u32 = 1280
+    pub o_lora: u32 = 1024
+    pub o_groups: u32 = 8
+    pub experts: u32 = NUM_EXPERTS
+    pub topk: u32 = 6
+    pub moe_inter: u32 = 2304
+    pub swa_window: u32 = SWA_WINDOW
+    pub yoco_role: u32
+    pub yoco_compact_rows: u32
+    pub expert_base: u32 = 0
+}
+
+/// A weight resident in HBM, 32 bytes. The host owns device_ptr for the whole
+/// process lifetime; plugins only borrow it.
+@repr(C) @derive(Copy, Eq)
+pub struct DsWeightHandle {
+    pub device_ptr: u64
+    pub byte_size: u64
+    pub dtype: u32
+    pub layer_idx: i32
+    pub kind: u32
+    pub row_bytes: u32
+}
+
+/// What a kernel reports about one run, 32 bytes.
+@repr(C) @derive(Copy)
+pub struct DsKernelMetrics {
+    pub elapsed_us: f64 = 0.0
+    pub hbm_bytes: u64 = 0
+    pub flops: u64 = 0
+    pub roofline_pct: f64 = 0.0
+}
+
+/// The plugin's table, 64 bytes. Function pointers and strings are raw addresses.
+@repr(C) @derive(Copy)
+pub struct DsKernelPluginVTable {
+    pub magic: u32 = 0
+    pub abi_version: u32 = 0
+    pub kind: u32 = 0
+    pub struct_size: u32 = 0
+    pub name: u64 = 0
+    pub target: u64 = 0
+    pub build_id: u64 = 0
+    pub init: u64 = 0
+    pub run: u64 = 0
+    pub teardown: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum KernelKind { CsaPrefill, Mxfp4Moe, DecodeKvSwa, LightningIndexer, DsparkVerify }
+
+pub struct KernelEntry { pub kind: KernelKind, pub code: u32, pub name: str }
+
+/// Every kernel family, its DsKernelKind value and its name. A plugin's file in the
+/// kernel directory is "libds_NAME.so".
+pub const KERNELS: [KernelEntry; 5] = [
+    KernelEntry { kind: .CsaPrefill, code: 1, name: "csa_prefill" },
+    KernelEntry { kind: .Mxfp4Moe, code: 2, name: "mxfp4_moe" },
+    KernelEntry { kind: .DecodeKvSwa, code: 3, name: "decode_kv_swa" },
+    KernelEntry { kind: .LightningIndexer, code: 4, name: "lightning_indexer" },
+    KernelEntry { kind: .DsparkVerify, code: 5, name: "dspark_verify" },
+]
+
+pub fn kernel_named(name: str) -> Option<KernelKind> {
+    for k in KERNELS {
+        if k.name == name { return .Some(k.kind) }
+    }
+    .None
+}
+
+/// Last entry of an ascending list at or below layer, or -1.
+priv fn source_at(sources: [u32], layer: u32) -> i32 {
+    let found: i32 = -1
+    for s in sources {
+        if s <= layer { found = s.to_i32() }
+    }
+    found
+}
+
+const KV_SOURCES: [u32; 4] = [2, 8, 14, 20]
+const INDEX_SOURCES: [u32; 8] = [2, 8, 14, 20, 24, 28, 32, 36]
+/// Last layer that writes compressed KV.
+const LAST_KV_SOURCE: u32 = 20
+
+pub fn layer_spec(layer: u32, expert_base: u32) -> DsLayerSpec {
+    let draft = layer >= NUM_LAYERS
+    let kv = if draft { -1 } else { source_at(KV_SOURCES, layer) }
+    DsLayerSpec {
+        layer_idx: layer,
+        kv_source_layer: kv,
+        index_source_layer: if draft { -1 } else { source_at(INDEX_SOURCES, layer) },
+        is_engram: if layer == 1 || layer == 14 { 1 } else { 0 },
+        experts: if draft { NUM_DRAFT_EXPERTS } else { NUM_EXPERTS },
+        topk: if draft { 3 } else { 6 },
+        yoco_role: if kv < 0 { 0 } else if kv == layer.to_i32() { 1 } else { 2 },
+        yoco_compact_rows: if layer == LAST_KV_SOURCE { 1 } else { 0 },
+        expert_base,
+    }
+}

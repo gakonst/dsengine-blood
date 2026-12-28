@@ -1,0 +1,183 @@
+/// In-memory Gpu and Plugins for tests. Deterministic, and strict about the mistakes a
+/// real driver would punish: out-of-range copies, copies while capturing, and use of a
+/// graph that was destroyed.
+///
+/// Mock device work is one operation: launching function f on address p sets the
+/// 8-byte word at p to word * 31 + f. That is enough to tell plugins apart and to tell
+/// whether a replay did the same work.
+namespace dshost
+
+@derive(Copy)
+pub struct MockLaunch { pub function: u64, pub target: u64 }
+
+/// Only the first MiB of a block is kept; writes past that are checked and dropped.
+priv struct MockBlock { base: u64, len: u64, data: std.bytes.Bytes }
+priv struct MockGraph { exec: u64, work: Vec<MockLaunch> }
+
+pub struct MockGpu {
+    priv next: u64
+    priv blocks: Vec<MockBlock>
+    priv capturing: Option<Vec<MockLaunch>>
+    priv graphs: Vec<MockGraph>
+    /// Plugin lifecycle events, such as "init 7" and "teardown 7".
+    pub log: Vec<str>
+}
+
+priv fn mock_gpu() -> MockGpu { MockGpu { next: 0x1000_0000, blocks: [], capturing: .None, graphs: [], log: [] } }
+
+priv fn mock_live_graphs(m: MockGpu) -> u64 { m.graphs.len() }
+priv fn mock_allocations(m: MockGpu) -> u64 { m.blocks.len() }
+
+const MOCK_KEPT: u64 = 1024 * 1024
+
+priv fn MockGpu.block_at(m: MockGpu, at: u64, bytes: u64) -> u64 fails { GpuError } {
+    m.blocks.find_index({ b => at >= b.base && at + bytes <= b.base + b.len }) ?? fail GpuError { call: "mock address", code: 1 }
+}
+
+priv fn MockGpu.write(mut m: MockGpu, at: u64, src: [u8]) fails { GpuError } {
+    let i = m.block_at(at, src.len())?
+    let off = at - m.blocks[i].base
+    let kept = m.blocks[i].data.len()
+    if off < kept { m.blocks[i].data.copy_from_slice(off, src, 0, std.num.min(src.len(), kept - off)) }
+}
+
+priv fn MockGpu.read(m: MockGpu, at: u64, n: u64) -> Vec<u8> fails { GpuError } {
+    let i = m.block_at(at, n)?
+    let off = at - m.blocks[i].base
+    let kept = m.blocks[i].data
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for k in off..off + n { out.push(if k < kept.len() { kept.byte(k) } else { 0 }) }
+    out
+}
+
+priv fn MockGpu.run(mut m: MockGpu, w: MockLaunch) fails { GpuError } {
+    let old = std.bytes.load_u64_le(m.read(w.target, 8)?, 0)
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(old.wrapping_mul(31).wrapping_add(w.function))
+    m.write(w.target, b)?
+}
+
+priv fn refuse_in_capture(m: MockGpu, call: str) fails { GpuError } {
+    if m.capturing is .Some(_) { fail GpuError { call: call.clone(), code: 900 } }
+}
+
+pub layer Gpu.Mock(state: std.sync.Shared<std.sync.Mutex<MockGpu>>): Gpu {
+    fn open(bound: NumaBound, ordinal: i32, _kind: ContextKind) -> GpuRank fails { GpuError } {
+        GpuRank { ordinal, numa_node: bound.node(), context: 0xc0, stream: 0x5e }
+    }
+
+    fn alloc(bytes: u64) -> u64 fails { GpuError } {
+        state.with_mutex { m =>
+            let base = m.next
+            m.next += (bytes + 511) / 256 * 256
+            m.blocks.push(MockBlock { base, len: bytes, data: std.bytes.Bytes.zeroed(std.num.min(bytes, MOCK_KEPT)) })
+            base
+        }
+    }
+
+    fn upload(_stream: u64, dst: u64, src: [u8]) fails { GpuError } {
+        state.with_mutex({ m => refuse_in_capture(m, "upload")?; m.write(dst, src)? })
+    }
+
+    fn download(src: u64, mut dst: [u8]) fails { GpuError } {
+        let n = dst.len()
+        let bytes = state.with_mutex({ m => m.read(src, n)? })
+        for i in 0..n { dst[i] = bytes[i] }
+    }
+
+    fn fill(dst: u64, value: u8, bytes: u64) fails { GpuError } {
+        let src: Vec<u8> = Vec.filled(bytes, value)
+        state.with_mutex({ m => m.write(dst, src)? })
+    }
+
+    fn sync(_stream: u64) fails { GpuError } { state.with_mutex({ m => refuse_in_capture(m, "sync")? }) }
+
+    fn begin_capture(_stream: u64) fails { GpuError } {
+        state.with_mutex({ m => refuse_in_capture(m, "begin_capture")?; m.capturing = .Some([]) })
+    }
+
+    fn end_capture(_stream: u64) -> u64 fails { GpuError } {
+        state.with_mutex { m =>
+            let work = std.mem.replace(mut m.capturing, .None) ?? []
+            let exec = m.next
+            m.next += 1
+            m.graphs.push(MockGraph { exec, work })
+            exec
+        }
+    }
+
+    fn launch_graph(exec: u64, _stream: u64) fails { GpuError } {
+        state.with_mutex({ m =>
+            let i = m.graphs.find_index({ g => g.exec == exec }) ?? fail GpuError { call: "launch_graph", code: 400 }
+            let work = m.graphs[i].work.clone()
+            for w in work { m.run(w)? }
+        })
+    }
+
+    fn drop_graph(exec: u64) fails { GpuError } { state.with_mutex { m => m.graphs.retain { g => g.exec != exec } } }
+
+    fn load_module(_image: [u8]) -> u64 fails { GpuError } { 1 }
+    fn function(_module: u64, _name: str) -> u64 fails { GpuError } { 1 }
+    fn unload_module(_module: u64) fails { GpuError } {}
+
+    fn launch(function: u64, _grid: [u32; 3], _block: [u32; 3], _stream: u64, args: [u64]) fails { GpuError } {
+        let w = MockLaunch { function, target: args[0] }
+        state.with_mutex({ m =>
+            let work = std.mem.replace(mut m.capturing, .None)
+            match work {
+                .Some(list) => { let all = list.clone(); all.push(w); m.capturing = .Some(all) }
+                .None => m.run(w)?
+            }
+        })
+    }
+}
+
+/// Text of a plugin file that Plugins.Stub accepts. The build number is also its
+/// function id. flags is empty, "off-stream", "bad-abi" or "bad-init".
+priv fn stub_plugin(kind: u32, build: u64, flags: str = "") -> Vec<u8> { std.bytes.of_str("$kind $build $flags") }
+
+priv fn stub_run(k: LoadedKernel, scratch: u64) -> i32 needs { Gpu } {
+    // A plugin that works outside the stream: a capture cannot record this write.
+    if k.teardown == 1 { Gpu.fill(scratch + 8, 1, 1) ?? () }
+    let ran = try Gpu.launch(k.run, [1, 1, 1], [1, 1, 1], 0, [scratch])
+    if ran is .Ok(_) { 0 } else { 4 }
+}
+
+/// Plugins whose files are the text above. A LoadedKernel's run address is its build
+/// number, and its init address is 1 for a build that fails init.
+pub layer Plugins.Stub(state: std.sync.Shared<std.sync.Mutex<MockGpu>>): Plugins needs { Gpu, std.sys.Fs } {
+    fn open(path: str) -> PluginImage fails { LoadError } {
+        let text = std.sys.Fs.read_text(path) catch { _ => fail LoadError { path: path.clone(), why: "unreadable" } }
+        let parts = text.split(" ")
+        if parts.len() != 3 { fail LoadError { path: path.clone(), why: "not a plugin" } }
+        let build = std.num.parse_u64(parts[1]) ?? 0
+        let vtable = DsKernelPluginVTable {
+            magic: PLUGIN_MAGIC, abi_version: if parts[2] == "bad-abi" { 9 } else { ABI_VERSION },
+            kind: (std.num.parse_u64(parts[0]) ?? 0).to_u32(), struct_size: 64, build_id: build, run: build,
+            init: if parts[2] == "bad-init" { 1 } else { 2 }, teardown: if parts[2] == "off-stream" { 1 } else { 2 },
+        }
+        PluginImage { image: build, vtable, name: "stub", target: "mock" }
+    }
+
+    fn init(k: LoadedKernel, _gpu: GpuRank) -> i32 {
+        state.with_mutex { m => m.log.push("init ${k.build_id}") }
+        if k.init == 1 { 6 } else { 0 }
+    }
+
+    fn run(
+        k: LoadedKernel, _plan: DsBatchPlan, _layer: DsLayerSpec, _weights: [DsWeightHandle], scratch: u64, _scratch_bytes: u64,
+    ) -> i32 {
+        stub_run(k, scratch)
+    }
+
+    fn run_profiled(
+        k: LoadedKernel, _plan: DsBatchPlan, _layer: DsLayerSpec, _weights: [DsWeightHandle], scratch: u64, _scratch_bytes: u64,
+        mut metrics: DsKernelMetrics,
+    ) -> i32 {
+        metrics = DsKernelMetrics { elapsed_us: 2.0, hbm_bytes: 1000, flops: 10 }
+        stub_run(k, scratch)
+    }
+
+    fn teardown(k: LoadedKernel) { state.with_mutex { m => m.log.push("teardown ${k.build_id}") } }
+    fn close(image: u64) { state.with_mutex { m => m.log.push("close $image") } }
+}

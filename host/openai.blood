@@ -1,0 +1,267 @@
+/// OpenAI wire types, and the board where the engine thread leaves output for the
+/// HTTP thread to send.
+namespace dshost
+
+@derive(std.Json)
+pub struct ChatMessage { pub role: str, pub content: str }
+
+@derive(std.Json)
+pub struct ChatRequest {
+    pub model: Option<str>
+    pub messages: Vec<ChatMessage>
+    pub stream: Option<bool>
+    pub max_tokens: Option<u32>
+    pub max_completion_tokens: Option<u32>
+}
+
+@derive(std.Json)
+pub struct CompletionRequest {
+    pub model: Option<str>
+    pub prompt: str
+    pub stream: Option<bool>
+    pub max_tokens: Option<u32>
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct Usage { pub prompt_tokens: u32, pub completion_tokens: u32, pub total_tokens: u32 }
+
+@derive(std.Json)
+pub struct ChatChoice { pub index: u32, pub message: ChatMessage, pub finish_reason: str }
+
+@derive(std.Json)
+pub struct ChatCompletion {
+    pub id: str
+    pub r#object: str
+    pub created: i64
+    pub model: str
+    pub choices: Vec<ChatChoice>
+    pub usage: Usage
+}
+
+/// The part of a message one stream event adds.
+@derive(std.Json)
+pub struct ChatDelta {
+    @std.Json(omit_empty: true) pub role: Option<str>
+    @std.Json(omit_empty: true) pub content: Option<str>
+}
+
+@derive(std.Json)
+pub struct ChatChunkChoice { pub index: u32, pub delta: ChatDelta, pub finish_reason: Option<str> }
+
+@derive(std.Json)
+pub struct ChatChunk {
+    pub id: str
+    pub r#object: str
+    pub created: i64
+    pub model: str
+    pub choices: Vec<ChatChunkChoice>
+}
+
+@derive(std.Json)
+pub struct TextChoice { pub index: u32, pub text: str, pub finish_reason: Option<str> }
+
+/// Both the full reply and each stream event of /v1/completions.
+@derive(std.Json)
+pub struct TextCompletion {
+    pub id: str
+    pub r#object: str
+    pub created: i64
+    pub model: str
+    pub choices: Vec<TextChoice>
+    @std.Json(omit_empty: true) pub usage: Option<Usage>
+}
+
+@derive(std.Json)
+pub struct ModelCard { pub id: str, pub r#object: str, pub owned_by: str }
+
+@derive(std.Json)
+pub struct ModelList { pub r#object: str, pub data: Vec<ModelCard> }
+
+@derive(std.Json)
+pub struct ApiFault { pub message: str, pub r#type: str }
+
+@derive(std.Json)
+pub struct ApiError { pub error: ApiFault }
+
+pub fn ApiError.new(kind: str, message: str) -> ApiError {
+    ApiError { error: ApiFault { message: message.clone(), r#type: kind.clone() } }
+}
+
+/// kernel is a name from KERNELS. file defaults to that kernel's usual file and must
+/// be a plain file name inside the kernel directory.
+@derive(std.Json)
+pub struct ReloadRequest { pub kernel: str, pub file: Option<str> }
+
+@derive(std.Json)
+pub struct ReloadAccepted { pub kernel: str, pub generation_before: u64 }
+
+// Health.
+
+@derive(std.Json)
+pub struct KernelStatus {
+    pub name: str
+    pub loaded: bool
+    pub generation: u64
+    pub build_id: u64
+    pub error: str
+    /// Zero unless the host runs with --profile.
+    pub runs: u64
+    pub busy_us: f64
+    pub hbm_bytes: u64
+    pub flops: u64
+}
+
+@derive(std.Json)
+pub struct HostStatus {
+    pub ready: bool = false
+    pub gpu: i32 = 0
+    pub numa_node: u32 = 0
+    pub weights: u64 = 0
+    pub weight_bytes: u64 = 0
+    /// Digest of every weight's device address and size. Reloads must not change it.
+    pub weight_fingerprint: str = ""
+    pub tick_generation: u64 = 0
+    pub tick_traps: u64 = 0
+    pub tick_load_us: u64 = 0
+    pub tick_error: str = ""
+    pub steps: u64 = 0
+    pub prefill_tokens: u64 = 0
+    pub decode_tokens: u64 = 0
+    pub waiting: u64 = 0
+    pub running: u64 = 0
+    pub graphs: u64 = 0
+    pub kernels: Vec<KernelStatus> = []
+}
+
+// The board.
+
+@derive(Copy, Eq, Show)
+pub enum Api { Chat, Text }
+
+/// One request's output on its way to the client.
+pub struct Flight {
+    pub api: Api
+    pub stream: bool
+    pub created: i64
+    pub prompt_tokens: u32
+    pub completion_tokens: u32 = 0
+    /// Collected text of a request that does not stream.
+    pub text: str = ""
+    /// Bytes ready to send.
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub finished: bool = false
+    /// The request failed after its 200 was promised, so the connection is cut.
+    pub aborted: bool = false
+}
+
+pub struct Board {
+    pub model: str
+    pub flights: Map<u64, Flight>
+    pub status: HostStatus
+}
+
+/// Requests that may be open at once.
+pub const MAX_FLIGHTS: u64 = 4096
+
+pub fn Board.new(model: str) -> Board { Board { model: model.clone(), flights: Map.new(), status: HostStatus {} } }
+
+priv fn reason_name(r: FinishReason) -> str { match r { .Stop => "stop", .Length => "length" } }
+
+/// Text of a token. There is no tokenizer yet: a token is a Unicode code point.
+pub fn token_text(token: i32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_scalar(token.to_u32())
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn encode_prompt(text: str) -> Vec<i32> {
+    let tokens: Vec<i32> = []
+    for c in text.chars() { tokens.push(c.to_i32()) }
+    tokens
+}
+
+priv fn push_event(mut out: std.bytes.Bytes, json: str) {
+    out.push_str("data: ")
+    out.push_str(json)
+    out.push_str("\n\n")
+}
+
+/// Appends one stream event: some text, a finish reason, or both.
+priv fn push_chunk(mut f: Flight, id: u64, model: str, text: Option<str>, finish: Option<str>) {
+    let json = match f.api {
+        .Chat => {
+            // The first event also names the role.
+            let role: Option<str> = if f.completion_tokens == 1 && text is .Some(_) { .Some("assistant") } else { .None }
+            std.json.encode(ChatChunk {
+                id: "chatcmpl-$id", r#object: "chat.completion.chunk", created: f.created, model: model.clone(),
+                choices: [ChatChunkChoice { index: 0, delta: ChatDelta { role, content: text.clone() }, finish_reason: finish.clone() }],
+            })
+        }
+        .Text => std.json.encode(TextCompletion {
+            id: "cmpl-$id", r#object: "text_completion", created: f.created, model: model.clone(),
+            choices: [TextChoice { index: 0, text: text.clone() ?? "", finish_reason: finish.clone() }], usage: .None,
+        })
+    }
+    push_event(mut f.out, json)
+}
+
+/// The whole reply of a request that does not stream.
+priv fn full_reply(f: Flight, id: u64, model: str, finish: str) -> str {
+    let usage = Usage {
+        prompt_tokens: f.prompt_tokens, completion_tokens: f.completion_tokens,
+        total_tokens: f.prompt_tokens + f.completion_tokens,
+    }
+    match f.api {
+        .Chat => std.json.encode(ChatCompletion {
+            id: "chatcmpl-$id", r#object: "chat.completion", created: f.created, model: model.clone(),
+            choices: [ChatChoice {
+                index: 0, message: ChatMessage { role: "assistant", content: f.text.clone() }, finish_reason: finish.clone(),
+            }],
+            usage,
+        })
+        .Text => std.json.encode(TextCompletion {
+            id: "cmpl-$id", r#object: "text_completion", created: f.created, model: model.clone(),
+            choices: [TextChoice { index: 0, text: f.text.clone(), finish_reason: .Some(finish.clone()) }], usage: .Some(usage),
+        })
+    }
+}
+
+/// Turns an engine event into bytes for its client. Events for a client that already
+/// left are dropped.
+pub fn Board.apply(mut b: Board, ev: Event) {
+    let id = match ev { .Token { id, .. } => id, .Done { id, .. } => id, .Failed { id, .. } => id }
+    let model = b.model.clone()
+    let _ = b.flights.modify(id) { f =>
+        match ev {
+            .Token { token, .. } => {
+                f.completion_tokens += 1
+                if f.stream { push_chunk(mut f, id, model, .Some(token_text(token)), .None) } else { f.text.push(token_text(token)) }
+            }
+            .Done { reason, .. } => {
+                if f.stream {
+                    push_chunk(mut f, id, model, .None, .Some(reason_name(reason)))
+                    f.out.push_str("data: [DONE]\n\n")
+                } else {
+                    f.out.push_str(full_reply(f, id, model, reason_name(reason)))
+                }
+                f.finished = true
+            }
+            .Failed { message, .. } => {
+                if f.stream { push_event(mut f.out, std.json.encode(ApiError.new("engine_error", message))) } else { f.aborted = true }
+                f.finished = true
+            }
+        }
+    }
+}
+
+/// Moves what is ready for id into out.
+pub fn Board.take(mut b: Board, id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let step = http.PullStep.Abort
+    let _ = b.flights.modify(id) { f =>
+        let ready = f.out.len()
+        out.push_bytes(f.out)
+        f.out.clear()
+        step = if f.aborted { .Abort } else if f.finished { .Done } else if ready > 0 { .More } else { .Wait }
+    }
+    step
+}

@@ -1,0 +1,331 @@
+/// CUDA driver and dlopen bindings, and the two services the engine is written
+/// against: Gpu (memory, streams, graphs, modules) and Plugins (kernel .so files).
+///
+/// The driver is opened with dlopen instead of being linked, so one binary builds on
+/// a CPU-only machine, starts against fixtures/fake_cuda.c there, and binds the real
+/// libcuda.so.1 on a B300. Unit tests use Gpu.Mock and Plugins.Stub.
+///
+/// There is deliberately no binding for cuMemFree: nothing here can free a weight.
+namespace dshost
+
+pub shareable extern service Dl {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(handle: u64) -> i32 = "dlclose"
+    fn dlerror() -> Option<str> = "dlerror"
+}
+
+const RTLD_NOW_LOCAL: i32 = 2
+
+@derive(Show)
+pub struct LoadError { pub path: str, pub why: str }
+
+/// Opens a shared library with private symbols, so two versions can coexist.
+pub fn open_library(path: str) -> u64 needs { Dl } fails { LoadError } {
+    let handle = provide { std.mem.Arena } {
+        Dl.dlopen(std.ffi.CStr.from_str(path) ?? c"", RTLD_NOW_LOCAL)
+    }
+    if handle == 0 { fail LoadError { path: path.clone(), why: Dl.dlerror() ?? "dlopen failed" } }
+    handle
+}
+
+pub fn find_symbol(handle: u64, path: str, name: str) -> u64 needs { Dl } fails { LoadError } {
+    let at = provide { std.mem.Arena } { Dl.dlsym(handle, std.ffi.CStr.from_str(name) ?? c"") }
+    if at == 0 { fail LoadError { path: path.clone(), why: "no symbol $name" } }
+    at
+}
+
+/// libc calls that move bytes to and from raw addresses.
+pub shareable extern service RawMem {
+    priv fn malloc(bytes: std.ffi.CSize) -> u64 = "malloc"
+    priv fn free(ptr: u64) = "free"
+    priv fn strnlen(s: u64, max: std.ffi.CSize) -> std.ffi.CSize = "strnlen"
+    priv fn read_bytes(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    priv fn read_vtable(mut dst: DsKernelPluginVTable, src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    priv fn write_words(dst: u64, @ptr src: [u64], n: std.ffi.CSize) -> u64 = "memcpy"
+}
+
+/// CUDA driver API. Each op takes the address dlsym found as its first argument.
+pub shareable extern service CudaDriver {
+    @indirect priv fn init(fp: u64, flags: u32) -> i32
+    @indirect priv fn device_get(fp: u64, mut device: i32, ordinal: i32) -> i32
+    @indirect priv fn primary_ctx_retain(fp: u64, mut ctx: u64, device: i32) -> i32
+    @indirect priv fn ctx_create(fp: u64, mut ctx: u64, flags: u32, device: i32) -> i32
+    @indirect priv fn ctx_set_current(fp: u64, ctx: u64) -> i32
+    @indirect priv fn mem_alloc(fp: u64, mut ptr: u64, bytes: std.ffi.CSize) -> i32
+    @indirect priv fn memcpy_htod_async(fp: u64, dst: u64, @ptr src: [u8], bytes: std.ffi.CSize, stream: u64) -> i32
+    @indirect priv fn memcpy_dtoh(fp: u64, @ptr mut dst: [u8], src: u64, bytes: std.ffi.CSize) -> i32
+    @indirect priv fn memset_d8(fp: u64, dst: u64, value: u8, bytes: std.ffi.CSize) -> i32
+    @indirect priv fn module_load_data(fp: u64, mut module: u64, @ptr image: [u8]) -> i32
+    @indirect priv fn module_get_function(fp: u64, mut function: u64, module: u64, name: std.ffi.CStr) -> i32
+    @indirect priv fn module_unload(fp: u64, module: u64) -> i32
+    @indirect priv fn launch_kernel(
+        fp: u64, function: u64, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, shared_bytes: u32,
+        stream: u64, params: u64, extra: u64,
+    ) -> i32
+    @indirect priv fn stream_create(fp: u64, mut stream: u64, flags: u32) -> i32
+    @indirect priv fn stream_synchronize(fp: u64, stream: u64) -> i32
+    @indirect priv fn stream_begin_capture(fp: u64, stream: u64, mode: i32) -> i32
+    @indirect priv fn stream_end_capture(fp: u64, stream: u64, mut graph: u64) -> i32
+    @indirect priv fn graph_instantiate(fp: u64, mut exec: u64, graph: u64, flags: u64) -> i32
+    @indirect priv fn graph_launch(fp: u64, exec: u64, stream: u64) -> i32
+    @indirect priv fn graph_destroy(fp: u64, graph: u64) -> i32
+    @indirect priv fn graph_exec_destroy(fp: u64, exec: u64) -> i32
+}
+
+/// Resolves the driver. The suffixed names are the ones cuda.h maps the plain names
+/// to; the plain symbols are the 32-bit ABI kept for old binaries.
+pub fn open_driver(path: str) -> CudaTable needs { Dl } fails { LoadError } {
+    let lib = open_library(path)?
+    CudaTable {
+        init: find_symbol(lib, path, "cuInit")?,
+        device_get: find_symbol(lib, path, "cuDeviceGet")?,
+        primary_ctx_retain: find_symbol(lib, path, "cuDevicePrimaryCtxRetain")?,
+        ctx_create: find_symbol(lib, path, "cuCtxCreate_v2")?,
+        ctx_set_current: find_symbol(lib, path, "cuCtxSetCurrent")?,
+        mem_alloc: find_symbol(lib, path, "cuMemAlloc_v2")?,
+        memcpy_htod_async: find_symbol(lib, path, "cuMemcpyHtoDAsync_v2")?,
+        memcpy_dtoh: find_symbol(lib, path, "cuMemcpyDtoH_v2")?,
+        memset_d8: find_symbol(lib, path, "cuMemsetD8_v2")?,
+        module_load_data: find_symbol(lib, path, "cuModuleLoadData")?,
+        module_get_function: find_symbol(lib, path, "cuModuleGetFunction")?,
+        module_unload: find_symbol(lib, path, "cuModuleUnload")?,
+        launch_kernel: find_symbol(lib, path, "cuLaunchKernel")?,
+        stream_create: find_symbol(lib, path, "cuStreamCreate")?,
+        stream_synchronize: find_symbol(lib, path, "cuStreamSynchronize")?,
+        stream_begin_capture: find_symbol(lib, path, "cuStreamBeginCapture_v2")?,
+        stream_end_capture: find_symbol(lib, path, "cuStreamEndCapture")?,
+        graph_instantiate: find_symbol(lib, path, "cuGraphInstantiateWithFlags")?,
+        graph_launch: find_symbol(lib, path, "cuGraphLaunch")?,
+        graph_destroy: find_symbol(lib, path, "cuGraphDestroy")?,
+        graph_exec_destroy: find_symbol(lib, path, "cuGraphExecDestroy")?,
+    }
+}
+
+/// A driver call that returned a CUresult other than 0.
+@derive(Show)
+pub struct GpuError { pub call: str, pub code: i32 }
+
+priv fn check(call: str, code: i32) fails { GpuError } {
+    if code != 0 { fail GpuError { call: call.clone(), code } }
+}
+
+@derive(Copy, Eq)
+pub enum ContextKind {
+    /// The context cudaMalloc and other runtime calls in a plugin also use.
+    Primary
+    /// A separate context, for a plugin that must not share state with the runtime.
+    Private
+}
+
+pub service Gpu {
+    /// Creates the context and stream. Taking NumaBound makes binding first a
+    /// compile-time requirement.
+    fn open(bound: NumaBound, ordinal: i32, kind: ContextKind) -> GpuRank fails { GpuError }
+    fn alloc(bytes: u64) -> u64 fails { GpuError }
+    /// Queues a copy. The source must stay alive until the next sync.
+    fn upload(stream: u64, dst: u64, src: [u8]) fails { GpuError }
+    fn download(src: u64, mut dst: [u8]) fails { GpuError }
+    fn fill(dst: u64, value: u8, bytes: u64) fails { GpuError }
+    fn sync(stream: u64) fails { GpuError }
+    fn begin_capture(stream: u64) fails { GpuError }
+    /// Ends the capture and returns an executable graph.
+    fn end_capture(stream: u64) -> u64 fails { GpuError }
+    fn launch_graph(exec: u64, stream: u64) fails { GpuError }
+    fn drop_graph(exec: u64) fails { GpuError }
+    /// Loads a .cubin, .ptx or .fatbin image. PTX must end in a NUL byte.
+    fn load_module(image: [u8]) -> u64 fails { GpuError }
+    fn function(module: u64, name: str) -> u64 fails { GpuError }
+    fn unload_module(module: u64) fails { GpuError }
+    /// Every kernel parameter is passed as 8 bytes.
+    fn launch(function: u64, grid: [u32; 3], block: [u32; 3], stream: u64, args: [u64]) fails { GpuError }
+}
+
+pub layer Gpu.Cuda(t: CudaTable): Gpu needs { CudaDriver, RawMem } {
+    fn open(bound: NumaBound, ordinal: i32, kind: ContextKind) -> GpuRank fails { GpuError } {
+        check("cuInit", CudaDriver.init(t.init, 0))?
+        let device: i32 = 0
+        check("cuDeviceGet", CudaDriver.device_get(t.device_get, mut device, ordinal))?
+        let context: u64 = 0
+        match kind {
+            .Primary => check("cuDevicePrimaryCtxRetain", CudaDriver.primary_ctx_retain(t.primary_ctx_retain, mut context, device))?
+            .Private => check("cuCtxCreate", CudaDriver.ctx_create(t.ctx_create, mut context, 0, device))?
+        }
+        check("cuCtxSetCurrent", CudaDriver.ctx_set_current(t.ctx_set_current, context))?
+        let stream: u64 = 0
+        check("cuStreamCreate", CudaDriver.stream_create(t.stream_create, mut stream, 0))?
+        GpuRank { ordinal, numa_node: bound.node(), context, stream }
+    }
+
+    fn alloc(bytes: u64) -> u64 fails { GpuError } {
+        let ptr: u64 = 0
+        check("cuMemAlloc", CudaDriver.mem_alloc(t.mem_alloc, mut ptr, std.ffi.CSize.from_u64(bytes)))?
+        ptr
+    }
+
+    fn upload(stream: u64, dst: u64, src: [u8]) fails { GpuError } {
+        let n = std.ffi.CSize.from_u64(src.len())
+        check("cuMemcpyHtoDAsync", CudaDriver.memcpy_htod_async(t.memcpy_htod_async, dst, src, n, stream))?
+    }
+
+    fn download(src: u64, mut dst: [u8]) fails { GpuError } {
+        let n = std.ffi.CSize.from_u64(dst.len())
+        check("cuMemcpyDtoH", CudaDriver.memcpy_dtoh(t.memcpy_dtoh, mut dst, src, n))?
+    }
+
+    fn fill(dst: u64, value: u8, bytes: u64) fails { GpuError } {
+        check("cuMemsetD8", CudaDriver.memset_d8(t.memset_d8, dst, value, std.ffi.CSize.from_u64(bytes)))?
+    }
+
+    fn sync(stream: u64) fails { GpuError } {
+        check("cuStreamSynchronize", CudaDriver.stream_synchronize(t.stream_synchronize, stream))?
+    }
+
+    fn begin_capture(stream: u64) fails { GpuError } {
+        // CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: other threads may keep allocating.
+        check("cuStreamBeginCapture", CudaDriver.stream_begin_capture(t.stream_begin_capture, stream, 1))?
+    }
+
+    fn end_capture(stream: u64) -> u64 fails { GpuError } {
+        let graph: u64 = 0
+        check("cuStreamEndCapture", CudaDriver.stream_end_capture(t.stream_end_capture, stream, mut graph))?
+        let exec: u64 = 0
+        let made = CudaDriver.graph_instantiate(t.graph_instantiate, mut exec, graph, 0)
+        // The executable graph no longer needs its template.
+        check("cuGraphDestroy", CudaDriver.graph_destroy(t.graph_destroy, graph))?
+        check("cuGraphInstantiate", made)?
+        exec
+    }
+
+    fn launch_graph(exec: u64, stream: u64) fails { GpuError } {
+        check("cuGraphLaunch", CudaDriver.graph_launch(t.graph_launch, exec, stream))?
+    }
+
+    fn drop_graph(exec: u64) fails { GpuError } {
+        check("cuGraphExecDestroy", CudaDriver.graph_exec_destroy(t.graph_exec_destroy, exec))?
+    }
+
+    fn load_module(image: [u8]) -> u64 fails { GpuError } {
+        let module: u64 = 0
+        check("cuModuleLoadData", CudaDriver.module_load_data(t.module_load_data, mut module, image))?
+        module
+    }
+
+    fn function(module: u64, name: str) -> u64 fails { GpuError } {
+        let found: u64 = 0
+        let code = provide { std.mem.Arena } {
+            CudaDriver.module_get_function(t.module_get_function, mut found, module, std.ffi.CStr.from_str(name) ?? c"")
+        }
+        check("cuModuleGetFunction", code)?
+        found
+    }
+
+    fn unload_module(module: u64) fails { GpuError } {
+        check("cuModuleUnload", CudaDriver.module_unload(t.module_unload, module))?
+    }
+
+    fn launch(function: u64, grid: [u32; 3], block: [u32; 3], stream: u64, args: [u64]) fails { GpuError } {
+        // cuLaunchKernel wants an array of pointers to the values. Both halves live
+        // in one block: n pointers, then the n values they point at. The driver
+        // copies the values before it returns.
+        let n = args.len()
+        let host = RawMem.malloc(std.ffi.CSize.from_u64(16 * n + 16))
+        if host == 0 { fail GpuError { call: "malloc", code: 2 } }
+        let words: Vec<u64> = []
+        for i in 0..n { words.push(host + 8 * (n + i)) }
+        for a in args { words.push(a) }
+        let _ = RawMem.write_words(host, words, std.ffi.CSize.from_u64(16 * n))
+        let code = CudaDriver.launch_kernel(
+            t.launch_kernel, function, grid[0], grid[1], grid[2], block[0], block[1], block[2], 0, stream, host, 0,
+        )
+        RawMem.free(host)
+        check("cuLaunchKernel", code)?
+    }
+}
+
+// Kernel plugins.
+
+/// A plugin as found on disk: loaded, but not validated or initialised.
+pub struct PluginImage {
+    pub image: u64
+    pub vtable: DsKernelPluginVTable
+    pub name: str
+    pub target: str
+}
+
+pub service Plugins {
+    fn open(path: str) -> PluginImage fails { LoadError }
+    fn init(k: LoadedKernel, gpu: GpuRank) -> i32
+    fn run(
+        k: LoadedKernel, plan: DsBatchPlan, layer: DsLayerSpec, weights: [DsWeightHandle], scratch: u64, scratch_bytes: u64,
+    ) -> i32
+    /// Like run, and also asks for metrics, which may make the plugin sync the stream.
+    fn run_profiled(
+        k: LoadedKernel, plan: DsBatchPlan, layer: DsLayerSpec, weights: [DsWeightHandle], scratch: u64, scratch_bytes: u64,
+        mut metrics: DsKernelMetrics,
+    ) -> i32
+    fn teardown(k: LoadedKernel)
+    fn close(image: u64)
+}
+
+pub shareable extern service PluginCalls {
+    @indirect priv fn get_vtable(fp: u64) -> u64
+    @indirect priv fn init(fp: u64, context: u64, ordinal: i32, numa_node: u32) -> i32
+    /// no_metrics is the NULL out_metrics argument.
+    @indirect priv fn run(
+        fp: u64, plan: DsBatchPlan, layer: DsLayerSpec, @ptr weights: [DsWeightHandle], num_weights: i32, scratch: u64,
+        scratch_bytes: std.ffi.CSize, no_metrics: u64,
+    ) -> i32
+    @indirect priv fn run_profiled(
+        fp: u64, plan: DsBatchPlan, layer: DsLayerSpec, @ptr weights: [DsWeightHandle], num_weights: i32, scratch: u64,
+        scratch_bytes: std.ffi.CSize, mut metrics: DsKernelMetrics,
+    ) -> i32
+    @indirect priv fn teardown(fp: u64)
+}
+
+priv fn read_c_string(at: u64) -> str needs { RawMem } {
+    if at == 0 { return "" }
+    let b = std.bytes.Bytes.zeroed(RawMem.strnlen(at, std.ffi.CSize.from_u64(64)).to_u64())
+    let n = b.len()
+    let _ = RawMem.read_bytes(mut b.slice_mut(0, n), at, std.ffi.CSize.from_u64(n))
+    std.text.from_utf8_lossy(b)
+}
+
+pub layer Plugins.Dl: Plugins needs { Dl, PluginCalls, RawMem } {
+    fn open(path: str) -> PluginImage fails { LoadError } {
+        let image = open_library(path)?
+        errdefer Dl.dlclose(image)
+        let table = PluginCalls.get_vtable(find_symbol(image, path, "ds_kernel_plugin_get_vtable")?)
+        if table == 0 { fail LoadError { path: path.clone(), why: "ds_kernel_plugin_get_vtable returned NULL" } }
+        let vtable = DsKernelPluginVTable {}
+        let _ = RawMem.read_vtable(mut vtable, table, std.ffi.CSize.from_u64(std.mem.size_of<DsKernelPluginVTable>()))
+        // The strings are only readable once the magic proves this is a vtable.
+        let known = vtable.magic == PLUGIN_MAGIC
+        PluginImage {
+            image, vtable,
+            name: if known { read_c_string(vtable.name) } else { "" },
+            target: if known { read_c_string(vtable.target) } else { "" },
+        }
+    }
+
+    fn init(k: LoadedKernel, gpu: GpuRank) -> i32 { PluginCalls.init(k.init, gpu.context, gpu.ordinal, gpu.numa_node) }
+
+    fn run(
+        k: LoadedKernel, plan: DsBatchPlan, layer: DsLayerSpec, weights: [DsWeightHandle], scratch: u64, scratch_bytes: u64,
+    ) -> i32 {
+        PluginCalls.run(k.run, plan, layer, weights, weights.len().to_i32(), scratch, std.ffi.CSize.from_u64(scratch_bytes), 0)
+    }
+
+    fn run_profiled(
+        k: LoadedKernel, plan: DsBatchPlan, layer: DsLayerSpec, weights: [DsWeightHandle], scratch: u64, scratch_bytes: u64,
+        mut metrics: DsKernelMetrics,
+    ) -> i32 {
+        PluginCalls.run_profiled(
+            k.run, plan, layer, weights, weights.len().to_i32(), scratch, std.ffi.CSize.from_u64(scratch_bytes), mut metrics,
+        )
+    }
+
+    fn teardown(k: LoadedKernel) { PluginCalls.teardown(k.teardown) }
+
+    fn close(image: u64) { let _ = Dl.dlclose(image) }
+}

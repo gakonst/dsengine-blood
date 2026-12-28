@@ -1,0 +1,421 @@
+namespace dsdisagg.nvlink_ring
+
+// Single-producer single-consumer rings between GPUs.
+//
+// The host never waits for a GPU. A ring has two pairs of counters: host cursors say
+// which slots have work queued, and two fence words in GPU memory say which slots the
+// GPUs have really filled and emptied. Streams wait on the fences, so a host thread
+// can queue many layers ahead of the hardware.
+//
+//   producer stream: wait free >= t + 1 - slots, fill slot t, write ready = t + 1
+//   consumer stream: wait ready >= t + 1, use slot t in place, write free = t + 1
+//
+// Each side only ever waits on memory of its own GPU; writes cross the link. A stream
+// only waits for a value whose write is already queued, so a full driver queue drains
+// even when one host thread drives every GPU.
+
+pub const RING_MAGIC: u32 = 0x5250_5344
+pub const RING_VERSION: u32 = 1
+/// Fences sit on their own lines so two rings never share one.
+pub const FENCE_STRIDE: u64 = 128
+const SLOT_WORDS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum FabricCall { WaitValue, WriteValue, Copy, GetHandle, OpenHandle, Kernel }
+
+/// A driver call that did not return 0.
+@derive(Copy, Eq, Show)
+pub struct FabricError { pub call: FabricCall, pub code: i32 }
+
+/// Ordered work on one stream per GPU. Every call queues and returns.
+pub shareable service Fabric {
+    /// Stream of `gpu` stops until the 8 bytes at `address` are at least `value`.
+    fn wait_geq(gpu: u32, address: u64, value: u64) fails { FabricError }
+    /// Stores `value` after everything queued before it is visible to other GPUs.
+    fn write(gpu: u32, address: u64, value: u64) fails { FabricError }
+    fn copy(gpu: u32, to: u64, from: u64, bytes: u64) fails { FabricError }
+}
+
+// What a slot carries.
+/// Rows on their way to experts.
+pub const CARGO_DISPATCH: u32 = 0
+/// Partial sums on their way back.
+pub const CARGO_RETURN: u32 = 1
+/// A finished prompt's KV blocks and window.
+pub const CARGO_KV: u32 = 2
+pub const CARGO_ENGRAM: u32 = 3
+
+@repr(C) @derive(abi.C, Copy, Eq, Show)
+pub struct DsRingTag {
+    pub rows: u32
+    pub layer: u16
+    pub micro_batch: u16
+    /// One of the `CARGO_` values.
+    pub cargo: u32
+    /// Changes when a peer restarts, so late work of the old peer can be told apart.
+    pub epoch: u32
+}
+
+/// One queued transfer. A kernel gets `payload` and works on it in place.
+@repr(C) @derive(abi.C, Copy, Eq, Show)
+pub struct DsRingSlot {
+    pub ticket: u64
+    /// Address in the receiving GPU's memory.
+    pub payload: u64
+    pub bytes: u64
+    /// The consumer may start once the ready fence reaches this.
+    pub ready_value: u64
+    pub tag: DsRingTag
+    pub request: u64
+    pub reserved: u64
+}
+
+/// Device addresses of one ring.
+@derive(Copy, Eq, Show)
+pub struct RingWire {
+    pub src_gpu: u32
+    pub dst_gpu: u32
+    /// Power of two.
+    pub num_slots: u32
+    pub slot_bytes: u64
+    /// Slots and ready fence, in the receiver's memory.
+    pub payload: u64
+    pub ready: u64
+    /// Free fence, in the sender's memory.
+    pub free: u64
+}
+
+pub fn RingWire.slot_address(w: RingWire, ticket: u64) -> u64 {
+    w.payload + ticket % w.num_slots.to_u64() * w.slot_bytes
+}
+
+/// Host side of one ring. One thread sends and one receives; they may differ.
+/// Cursors and slots are atomics, so sharing the ring by reference is safe.
+pub struct NvlinkRing {
+    pub wire: RingWire
+    /// Tickets published so far.
+    priv head: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// Tickets consumed so far.
+    priv tail: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv words: Vec<std.sync.Atomic<u64>>
+}
+
+/// Allocates the host slots. Both fence words must be 0 before the first send.
+pub fn NvlinkRing.new(wire: RingWire) -> NvlinkRing
+    requires wire.num_slots > 0 && wire.num_slots & (wire.num_slots - 1) == 0
+{
+    NvlinkRing {
+        wire,
+        head: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        tail: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        words: [std.sync.Atomic.new(0u64) for _ in 0..wire.num_slots.to_u64() * SLOT_WORDS],
+    }
+}
+
+/// Slots queued and not yet consumed by the receiving host thread.
+pub fn NvlinkRing.queued(r: NvlinkRing) -> u64 {
+    // Tail first: it never passes a head read after it.
+    let tail = r.tail.value.load(.Acquire)
+    r.head.value.load(.Acquire) - tail
+}
+
+priv fn store_slot(r: NvlinkRing, s: DsRingSlot) {
+    let at = s.ticket % r.wire.num_slots.to_u64() * SLOT_WORDS
+    let shape = s.tag.rows.to_u64() | s.tag.layer.to_u64() << 32 | s.tag.micro_batch.to_u64() << 48
+    let origin = s.tag.cargo.to_u64() | s.tag.epoch.to_u64() << 32
+    let words = [s.ticket, s.payload, s.bytes, s.ready_value, shape, origin, s.request, s.reserved]
+    for i in 0..SLOT_WORDS { r.words[at + i].store(words[i], .Relaxed) }
+}
+
+priv fn load_slot(r: NvlinkRing, ticket: u64) -> DsRingSlot {
+    let at = ticket % r.wire.num_slots.to_u64() * SLOT_WORDS
+    let w: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..SLOT_WORDS { w[i] = r.words[at + i].load(.Relaxed) }
+    DsRingSlot {
+        ticket: w[0],
+        payload: w[1],
+        bytes: w[2],
+        ready_value: w[3],
+        tag: .{
+            rows: (w[4] & 0xffff_ffff).to_u32(),
+            layer: (w[4] >> 32 & 0xffff).to_u16(),
+            micro_batch: (w[4] >> 48).to_u16(),
+            cargo: (w[5] & 0xffff_ffff).to_u32(),
+            epoch: (w[5] >> 32).to_u32(),
+        },
+        request: w[6],
+        reserved: w[7],
+    }
+}
+
+/// Claims the next slot, or `.None` when all are queued. The sender's stream then
+/// waits until the receiver has emptied it, and a kernel may write `payload`
+/// directly. Claiming twice without `commit` returns the same slot.
+@budget(max_heap_allocs: 0)
+pub fn NvlinkRing.claim(r: NvlinkRing, bytes: u64, tag: DsRingTag) -> Option<DsRingSlot> needs { Fabric } fails { FabricError }
+    requires bytes <= r.wire.slot_bytes
+{
+    let ticket = r.head.value.load(.Relaxed)
+    let slots = r.wire.num_slots.to_u64()
+    if ticket - r.tail.value.load(.Acquire) >= slots { return .None }
+    if ticket >= slots { Fabric.wait_geq(r.wire.src_gpu, r.wire.free, ticket + 1 - slots)? }
+    .Some(DsRingSlot {
+        ticket, payload: r.wire.slot_address(ticket), bytes, ready_value: ticket + 1, tag, request: 0, reserved: 0,
+    })
+}
+
+/// Marks a claimed slot as filled by the work queued since `claim`. Traps on any
+/// other slot.
+@budget(max_heap_allocs: 0)
+pub fn NvlinkRing.commit(r: NvlinkRing, s: DsRingSlot) needs { Fabric } fails { FabricError } {
+    assert s.ticket == r.head.value.load(.Relaxed)
+    // Publish only once the fence is queued: otherwise a failed call would leave the
+    // receiver waiting for a value nobody writes.
+    Fabric.write(r.wire.src_gpu, r.wire.ready, s.ready_value)?
+    store_slot(r, s)
+    r.head.value.store(s.ticket + 1, .Release)
+}
+
+/// Copies `bytes` from the sender's memory. False when the ring is full.
+@budget(max_heap_allocs: 0)
+pub fn NvlinkRing.try_send(r: NvlinkRing, from: u64, bytes: u64, tag: DsRingTag) -> bool needs { Fabric } fails { FabricError }
+    requires bytes <= r.wire.slot_bytes
+{
+    let .Some(s) = r.claim(bytes, tag)? else { return false }
+    Fabric.copy(r.wire.src_gpu, s.payload, from, bytes)?
+    r.commit(s)?
+    true
+}
+
+/// Oldest queued slot, or `.None`. Work queued on the receiver's stream after this
+/// sees the filled slot. The slot stays valid until `release`.
+@budget(max_heap_allocs: 0)
+pub fn NvlinkRing.try_receive(r: NvlinkRing) -> Option<DsRingSlot> needs { Fabric } fails { FabricError } {
+    let ticket = r.tail.value.load(.Relaxed)
+    if r.head.value.load(.Acquire) == ticket { return .None }
+    let s = load_slot(r, ticket)
+    Fabric.wait_geq(r.wire.dst_gpu, r.wire.ready, s.ready_value)?
+    .Some(s)
+}
+
+/// Gives the slot back after the work queued since `try_receive`. Traps on any other
+/// slot.
+@budget(max_heap_allocs: 0)
+pub fn NvlinkRing.release(r: NvlinkRing, s: DsRingSlot) needs { Fabric } fails { FabricError } {
+    assert s.ticket == r.tail.value.load(.Relaxed)
+    Fabric.write(r.wire.dst_gpu, r.wire.free, s.ticket + 1)?
+    r.tail.value.store(s.ticket + 1, .Release)
+}
+
+/// Memory one GPU sets aside: a payload region and a fence region.
+@derive(Copy)
+pub struct GpuRegion { pub payload: u64 = 0, pub fences: u64 = 0 }
+
+const PEERS: u32 = dsdisagg.topology.NUM_GPUS
+
+/// Payload bytes each GPU needs, and fence bytes, which start zeroed.
+pub fn payload_region_bytes(num_slots: u32, slot_bytes: u64) -> u64 { PEERS.to_u64() * num_slots.to_u64() * slot_bytes }
+
+pub const FENCE_REGION_BYTES: u64 = 2 * 8 * FENCE_STRIDE
+
+/// One ring for every ordered pair of GPUs.
+pub struct Mesh { priv rings: Vec<NvlinkRing> }
+
+pub fn Mesh.new(regions: [GpuRegion; 8], num_slots: u32, slot_bytes: u64) -> Mesh
+    requires num_slots > 0 && num_slots & (num_slots - 1) == 0
+{
+    Mesh {
+        rings: [NvlinkRing.new(wire_between(regions, i / PEERS, i % PEERS, num_slots, slot_bytes)) for i in 0..PEERS * PEERS],
+    }
+}
+
+priv fn wire_between(regions: [GpuRegion; 8], src: u32, dst: u32, num_slots: u32, slot_bytes: u64) -> RingWire {
+    let span = num_slots.to_u64() * slot_bytes
+    RingWire {
+        src_gpu: src,
+        dst_gpu: dst,
+        num_slots,
+        slot_bytes,
+        payload: regions[dst].payload + src.to_u64() * span,
+        ready: regions[dst].fences + src.to_u64() * FENCE_STRIDE,
+        free: regions[src].fences + (PEERS + dst).to_u64() * FENCE_STRIDE,
+    }
+}
+
+pub fn Mesh.ring(m: Mesh, src: u32, dst: u32) -> view NvlinkRing { m.rings[src * PEERS + dst] }
+
+// Roles in separate processes. Inside one process peer access is enough; across
+// processes each side exports its allocation and the other maps it.
+
+/// CUDA's opaque handle for one device allocation.
+@repr(C) @derive(abi.C, Copy, Eq)
+pub struct DsIpcHandle { pub bytes: [u8; 64] }
+
+/// Everything a peer process needs to join one ring. Offsets count from the start of
+/// the exported allocation, because a handle always names a whole allocation.
+@repr(C) @derive(abi.C, Copy, Eq)
+pub struct DsIpcRingDesc {
+    pub magic: u32
+    pub version: u32
+    pub src_gpu: u32
+    pub dst_gpu: u32
+    pub num_slots: u32
+    pub epoch: u32
+    pub slot_bytes: u64
+    pub payload_offset: u64
+    pub ready_offset: u64
+    pub free_offset: u64
+    /// Size of each allocation, to check offsets against.
+    pub dst_bytes: u64
+    pub src_bytes: u64
+    /// Receiver's allocation: payload slots and ready fence.
+    pub dst_handle: DsIpcHandle
+    /// Sender's allocation: free fence.
+    pub src_handle: DsIpcHandle
+}
+
+@derive(Copy, Eq, Show)
+pub enum DescFault { Magic, Version, Gpus, Slots, Bounds, Alignment, Epoch }
+
+/// First thing wrong with a descriptor from another process, if any.
+pub fn DsIpcRingDesc.fault(d: DsIpcRingDesc, epoch: u32) -> Option<DescFault> {
+    if d.magic != RING_MAGIC { return .Some(.Magic) }
+    if d.version != RING_VERSION { return .Some(.Version) }
+    if d.epoch != epoch { return .Some(.Epoch) }
+    if d.src_gpu >= PEERS || d.dst_gpu >= PEERS || d.src_gpu == d.dst_gpu { return .Some(.Gpus) }
+    if d.num_slots == 0 || d.num_slots & (d.num_slots - 1) != 0 || d.slot_bytes == 0 { return .Some(.Slots) }
+    if d.ready_offset % 8 != 0 || d.free_offset % 8 != 0 { return .Some(.Alignment) }
+    // Divide instead of multiplying, so hostile sizes cannot overflow.
+    let room = d.dst_bytes.saturating_sub(d.payload_offset)
+    let fits = d.slot_bytes <= room / d.num_slots.to_u64() && holds_word(d.dst_bytes, d.ready_offset)
+        && holds_word(d.src_bytes, d.free_offset)
+    if fits { .None } else { .Some(.Bounds) }
+}
+
+priv fn holds_word(bytes: u64, offset: u64) -> bool { bytes >= 8 && offset <= bytes - 8 }
+
+/// Describes a ring whose two allocations start at `dst_base` and `src_base`.
+pub fn DsIpcRingDesc.of(w: RingWire, dst: Exported, src: Exported, epoch: u32) -> DsIpcRingDesc {
+    DsIpcRingDesc {
+        magic: RING_MAGIC,
+        version: RING_VERSION,
+        src_gpu: w.src_gpu,
+        dst_gpu: w.dst_gpu,
+        num_slots: w.num_slots,
+        epoch,
+        slot_bytes: w.slot_bytes,
+        payload_offset: w.payload - dst.base,
+        ready_offset: w.ready - dst.base,
+        free_offset: w.free - src.base,
+        dst_bytes: dst.bytes,
+        src_bytes: src.bytes,
+        dst_handle: dst.handle,
+        src_handle: src.handle,
+    }
+}
+
+/// One exported allocation.
+@derive(Copy)
+pub struct Exported { pub base: u64, pub bytes: u64, pub handle: DsIpcHandle }
+
+/// The same ring at the addresses where this process mapped the two allocations.
+pub fn DsIpcRingDesc.wire(d: DsIpcRingDesc, dst_base: u64, src_base: u64) -> RingWire {
+    RingWire {
+        src_gpu: d.src_gpu,
+        dst_gpu: d.dst_gpu,
+        num_slots: d.num_slots,
+        slot_bytes: d.slot_bytes,
+        payload: dst_base + d.payload_offset,
+        ready: dst_base + d.ready_offset,
+        free: src_base + d.free_offset,
+    }
+}
+
+const CPP_NAMES: str = """
+    #ifdef __cplusplus
+    #define _Static_assert static_assert
+    #define _Alignof alignof
+    #endif
+    """
+const CPP_NAMES_END: str = """
+    #ifdef __cplusplus
+    #undef _Static_assert
+    #undef _Alignof
+    #endif
+    """
+
+/// Declarations of the shared structs for C, C++ and CUDA.
+pub fn c_header() -> str {
+    abi.c_header("DS_NVLINK_RING_H", [
+        CPP_NAMES,
+        abi.C.c_decl(Option<DsRingTag>.None),
+        abi.C.c_decl(Option<DsRingSlot>.None),
+        abi.C.c_decl(Option<DsIpcHandle>.None),
+        abi.C.c_decl(Option<DsIpcRingDesc>.None),
+        CPP_NAMES_END,
+    ])
+}
+
+// CUDA driver. The host resolves the symbols and passes their addresses.
+
+pub shareable extern service CudaP2p {
+    @indirect priv fn wait_value(fp: u64, stream: u64, address: u64, value: u64, flags: u32) -> i32
+    @indirect priv fn write_value(fp: u64, stream: u64, address: u64, value: u64, flags: u32) -> i32
+    @indirect priv fn memcpy_async(fp: u64, to: u64, from: u64, bytes: std.ffi.CSize, stream: u64) -> i32
+    @indirect priv fn ipc_get_handle(fp: u64, mut handle: DsIpcHandle, address: u64) -> i32
+    @indirect priv fn ipc_open_handle(fp: u64, mut address: u64, move handle: DsIpcHandle, flags: u32) -> i32
+}
+
+/// Driver entry points and one stream per GPU.
+@derive(Copy)
+pub struct P2pTable {
+    /// cuStreamWaitValue64_v2
+    pub wait_value: u64
+    /// cuStreamWriteValue64_v2
+    pub write_value: u64
+    /// cuMemcpyAsync: peers are resolved from the addresses.
+    pub memcpy_async: u64
+    /// cuIpcGetMemHandle
+    pub ipc_get_handle: u64
+    /// cuIpcOpenMemHandle_v2
+    pub ipc_open_handle: u64
+    pub streams: [u64; 8]
+}
+
+const CU_STREAM_WAIT_VALUE_GEQ: u32 = 0
+/// Without flags the write is preceded by a memory barrier.
+const CU_STREAM_WRITE_VALUE_DEFAULT: u32 = 0
+const CU_IPC_MEM_ENABLE_PEER_ACCESS: u32 = 1
+
+priv fn check(call: FabricCall, code: i32) fails { FabricError } {
+    if code != 0 { fail FabricError { call, code } }
+}
+
+/// Runs on streams of contexts that already have peer access to each other.
+pub layer Fabric.Cuda(t: P2pTable): Fabric needs { CudaP2p } {
+    fn wait_geq(gpu: u32, address: u64, value: u64) fails { FabricError } {
+        check(.WaitValue, CudaP2p.wait_value(t.wait_value, t.streams[gpu], address, value, CU_STREAM_WAIT_VALUE_GEQ))?
+    }
+
+    fn write(gpu: u32, address: u64, value: u64) fails { FabricError } {
+        check(.WriteValue, CudaP2p.write_value(t.write_value, t.streams[gpu], address, value, CU_STREAM_WRITE_VALUE_DEFAULT))?
+    }
+
+    fn copy(gpu: u32, to: u64, from: u64, bytes: u64) fails { FabricError } {
+        check(.Copy, CudaP2p.memcpy_async(t.memcpy_async, to, from, std.ffi.CSize.from_u64(bytes), t.streams[gpu]))?
+    }
+}
+
+/// Handle for the allocation that starts at `address`.
+pub fn export_allocation(t: P2pTable, address: u64, bytes: u64) -> Exported needs { CudaP2p } fails { FabricError } {
+    let handle = DsIpcHandle { bytes: [0u8; 64] }
+    check(.GetHandle, CudaP2p.ipc_get_handle(t.ipc_get_handle, mut handle, address))?
+    Exported { base: address, bytes, handle }
+}
+
+/// Maps another process's allocation in the current context.
+pub fn import_allocation(t: P2pTable, handle: DsIpcHandle) -> u64 needs { CudaP2p } fails { FabricError } {
+    let address: u64 = 0
+    check(.OpenHandle, CudaP2p.ipc_open_handle(t.ipc_open_handle, mut address, handle, CU_IPC_MEM_ENABLE_PEER_ACCESS))?
+    address
+}

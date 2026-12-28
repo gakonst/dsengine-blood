@@ -1,0 +1,25 @@
+/// Persistent engine host: owns the GPU and its weights, and hot-reloads both its
+/// own scheduler (tick.blood) and the CUDA kernel plugins around them.
+Package {
+    name: "dshost"
+    toolchain: "0.0.26"
+    entry: "dshost.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "dlopen", "dlsym", "dlclose", "dlerror",
+            "malloc", "free", "memcpy", "strnlen",
+            "syscall", "sched_setaffinity",
+            "ds_tick", "ds_guarded_tick",
+            "@indirect",
+        ]
+        common: Link { c_sources: ["guard.c"] }
+    }
+}
