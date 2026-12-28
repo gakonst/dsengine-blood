@@ -26,6 +26,7 @@ BUILD = HERE / "build"
 SOURCE = {"mxfp4_gemv_k5120": "mxfp4_decode_gemv", "mxfp4_gemv_k2304": "mxfp4_decode_gemv",
           "mhc_collapse_rmsnorm_fp8": "fused_mhc_rmsnorm_fp8", "mhc_expand": "fused_mhc_rmsnorm_fp8",
           "mxf4_glu_cluster": "tcgen05_mxf4_cluster", "mxf4_down_cluster": "tcgen05_mxf4_cluster",
+          "mxf4_glu_decode": "tcgen05_mxf4_cluster", "mxf4_down_decode": "tcgen05_mxf4_cluster",
           "p2p_push": "nvlink_p2p_push", "p2p_pop": "nvlink_p2p_push", "p2p_pingpong": "nvlink_p2p_push"}
 HBM_TBS = float(os.environ.get("HBM_TBS", "6.574"))
 F32, F64, U8, U16, U32 = np.float32, np.float64, np.uint8, np.uint16, np.uint32
@@ -171,21 +172,34 @@ class Gpu:
     def run(self, *streams):
         while len(self.streams) < len(streams):
             self.streams.append(self.stream())
+        # Loading a module waits for running kernels. Load every one first: a kernel that waits for a later one never ends.
+        for name in {n for s in streams for n, *_ in s}:
+            self.kernel(name)
         for q, s in zip(self.streams, streams):
             for name, grid, threads, args in s:
                 self.launch(q, name, grid, threads, args)
         for q in self.streams[:len(streams)]:
             self.sync(q)
 
-    def time_us(self, reps, name, grid, threads, args):
+    def noise(self, n, lo=0, hi=256):
+        """n random bytes in [lo, hi). Timings need them: constant data draws less power, which hides clock throttling."""
+        p, m = self.alloc(n), min(n, 64 << 20)
+        a = np.random.default_rng(n).integers(lo, hi, m, U8)
+        self.call("cuMemcpyHtoD_v2", C.c_uint64(p), a.ctypes.data_as(C.c_void_p), C.c_size_t(m))
+        for at in range(m, n, m):
+            self.call("cuMemcpyDtoD_v2", C.c_uint64(p + at), C.c_uint64(p), C.c_size_t(min(m, n - at)))
+        return p
+
+    def time_us(self, seconds, name, grid, threads, args):
         """Mean of back-to-back launches, launch gaps included."""
-        self.launch(self.streams[0], name, grid, threads, args)
-        self.sync()
-        t0 = time.perf_counter()
-        for _ in range(reps):
-            self.launch(self.streams[0], name, grid, threads, args)
-        self.sync()
-        return (time.perf_counter() - t0) / reps * 1e6
+        def go(reps):
+            t0 = time.perf_counter()
+            for _ in range(reps):
+                self.launch(self.streams[0], name, grid, threads, args)
+            self.sync()
+            return (time.perf_counter() - t0) / reps * 1e6
+        go(1)
+        return go(max(3, int(seconds * 1e6 / go(3))))
 
 
 # ---------------------------------------------------------------------------------------------------------------- cases
@@ -202,7 +216,8 @@ def gemv(b, rng, K):
     ref = np.stack([W[e] @ X[t] for e, t in items])
     size = np.stack([np.abs(W[e]) @ np.abs(X[t]) for e, t in items])  # the scale rounding errors live on
     err = np.abs(got - ref)
-    assert (err <= np.abs(ref) * 2.0 ** -8 + size * 2.0 ** -11).all(), f"error {(err / size).max():.2e} of |W||x|"
+    # Half a bf16 step, plus the f16 sums of 16 terms: at worst 16 * 2^-11 of |W| |x|. Over 300 cases they stayed below 1.1 * 2^-11.
+    assert (err <= np.abs(ref) * 2.0 ** -8 + size * 2.0 ** -10).all(), f"error {(err / size).max():.2e} of |W||x|"
     return f"rms error {np.sqrt((err ** 2).mean() / (ref ** 2).mean()):.1e} of the output, bf16 alone gives " \
            f"{np.sqrt(((bf16(E.bf16_bits(ref.astype(F32))) - ref) ** 2).mean() / (ref ** 2).mean()):.1e}"
 
@@ -240,10 +255,10 @@ def cluster_args(b, w_map, x_map, wsf, xsf, groups, route_w, out, out_sf, M, K):
     return w_map + x_map + struct.pack("<7Q2i64x", wsf, xsf, b.put(groups), b.put(np.array([len(groups)], np.int32)), route_w, out, out_sf, M, K)
 
 
-def cluster(b, rng, glu):
-    # 10 steps along K wrap the 4 stages; 7 tiles for 2 clusters wrap both accumulators.
-    M, K, experts, tiles = (512, 1280, 4, 2) if glu else (512, 1280, 4, 1)
-    rows = [32, 1, 7, 20]
+def cluster(b, rng, glu, decode=False):
+    # 1536 elements of K wrap the stages, and every worker gets several tiles.
+    M, K, experts, tiles = 512, 1536 if glu else 2304, 4, 2 if glu else 1
+    rows = [128, 1, 39, 7] if decode else [256, 1, 139, 40]
     groups = np.array([[e, sum(rows[:i]), rows[i]] for i, e in enumerate([3, 0, 1, 2])], np.int32)
     R = sum(rows)
     w, wsf = rand_fp4(rng, experts * M * tiles, K)
@@ -251,23 +266,23 @@ def cluster(b, rng, glu):
     rw = rng.uniform(.05, 1, R).astype(F32)
     n = R * M * (1 if glu else 2)
     out, out_sf = b.alloc(n), b.alloc(R * M // 32)
-    a = cluster_args(b, b.tensor_map(b.put(w), experts * M * tiles, K, 128, 1), b.tensor_map(b.put(x8), R, K, 16, 0),
+    a = cluster_args(b, b.tensor_map(b.put(w), experts * M * tiles, K, 128, 1), b.tensor_map(b.put(x8), R, K, 16 if decode else 64, 0),
                      b.put(wsf), b.put(xsf), groups, b.put(rw), out, out_sf, M, K)
-    b.run([("mxf4_glu_cluster" if glu else "mxf4_down_cluster", 4, 384, [a])])
-    W, X, y = fp4(w, wsf).reshape(experts, tiles, M, K), fp8(x8, xsf), np.empty((R, M))
+    b.run([(f"mxf4_{'glu' if glu else 'down'}_{'decode' if decode else 'cluster'}", 4, 512, [a])])
+    W, X, y, size = fp4(w, wsf).reshape(experts, tiles, M, K), fp8(x8, xsf), np.empty((R, M)), np.empty((R, M))
     for e, r, k in groups:
         d = [X[r:r + k] @ W[e, j].T for j in range(tiles)]
         if glu:
             g = np.minimum(d[0], 10)
             y[r:r + k] = g / (1 + np.exp(-g)) * np.clip(d[1], -10, 10) * rw[r:r + k, None]
         else:
-            y[r:r + k] = d[0]
+            y[r:r + k], size[r:r + k] = d[0], np.abs(X[r:r + k]) @ np.abs(W[e, 0]).T
     if not glu:
         got = b.get(out, U16, (R, M))
-        ref = E.bf16_bits(y.astype(F32))
-        off = np.abs(got.astype(int) - ref.astype(int))
-        assert off.max() <= 1 and (off > 0).mean() < 1e-3, f"{(off > 0).sum()} of {off.size} differ, by up to {off.max()}"
-        return f"{(off > 0).sum()} of {off.size} bf16 values off by one"
+        err, off = np.abs(bf16(got) - y), got != E.bf16_bits(y.astype(F32))
+        # Half a bf16 step, plus FP32 rounding on the scale of |W| |x|, which is much larger than y where terms cancel.
+        assert (err <= np.abs(y) * 2.0 ** -8 + size * 2.0 ** -20).all() and off.mean() < 1e-3, f"{off.sum()} of {off.size} differ"
+        return f"{off.sum()} of {off.size} bf16 values differ from the rounded FP64 result"
     ref, sf = act_quant(y.astype(F32))
     got_sf = b.get(out_sf, U8, sf.shape)
     d = code_steps(b.get(out, U8, ref.shape), ref)
@@ -298,47 +313,58 @@ def p2p(b, rng):
 
 
 CASES = {"gemv_k5120": lambda b, r: gemv(b, r, 5120), "gemv_k2304": lambda b, r: gemv(b, r, 2304), "mhc": mhc, "expand": expand,
-         "glu": lambda b, r: cluster(b, r, True), "down": lambda b, r: cluster(b, r, False), "p2p": p2p}
+         "glu": lambda b, r: cluster(b, r, True), "down": lambda b, r: cluster(b, r, False),
+         "glu_decode": lambda b, r: cluster(b, r, True, True), "down_decode": lambda b, r: cluster(b, r, False, True), "p2p": p2p}
 
 
 # ---------------------------------------------------------------------------------------------------------------- bench
 def bench(libcuda, experts):
     g = Gpu(libcuda=libcuda)
     H, I, sms = 5120, 2304, int(os.environ.get("SMS", "148"))
-    print(f"full-size timings: {experts} distinct experts per step; HBM reference {HBM_TBS} TB/s")
-    k = g.kernel("mxfp4_gemv_k5120")
-    os.utime(BUILD / "mxfp4_decode_gemv.cubin")
-    swapped = C.c_int32()
-    g.ok(g.ld.ptx_reload(C.byref(k), g.streams[0].value, C.byref(swapped)), "reload")
-    print(f"  reload                 {k.load_us / 1000:.2f} ms, weights untouched, generation {k.generation}")
-    items = np.stack([np.arange(experts), np.arange(experts)], 1).astype(U32)
+    print(f"full-size timings on random data: {experts} distinct experts per step; HBM reference {HBM_TBS} TB/s")
+    print("  burst: 10 ms of launches; sustained: 1.5 s, where the power cap sets the clock")
+    for name in ("mxfp4_gemv_k5120", "mxf4_glu_cluster"):
+        k, us = g.kernel(name), []
+        for _ in range(20):
+            os.utime(BUILD / f"{SOURCE[name]}.cubin")
+            g.ok(g.ld.ptx_reload(C.byref(k), g.streams[0].value, None), "reload")
+            us.append(k.load_us)
+        print(f"  reload {SOURCE[name]}: median {np.median(us) / 1000:.2f} ms, worst {max(us) / 1000:.2f} ms, weights untouched")
+
+    def show(label, name, grid, threads, args, size, flops=0):
+        out = []
+        for tag, s in (("burst", .01), ("sustained", 1.5)):
+            time.sleep(.3)
+            us = g.time_us(s, name, grid, threads, args)
+            out.append(f"{tag} {us:7.1f} us {size / us / 1e6:.2f} TB/s ({100 * size / us / 1e6 / HBM_TBS:.0f}%)" + (f" {flops / us / 1e6:.0f} TFLOPS" if flops else ""))
+        print(f"  {name:24s} {label:22s} " + " | ".join(out), flush=True)
+
+    items = g.put(np.stack([np.arange(experts), np.arange(experts)], 1).astype(U32))
     for name, rows, K in (("mxfp4_gemv_k5120", 2 * I, H), ("mxfp4_gemv_k2304", H, I)):
-        # Zero nibbles with valid scales: the kernels have no data-dependent path.
-        ps = [g.put(items), g.alloc(experts * rows * K // 2, 0), g.alloc(experts * rows * K // 32, 120), g.alloc(experts * K, 0x38),
-              g.alloc(experts * K // 32, 120), g.alloc(experts * rows * 2)]
-        size = experts * rows * (K // 2 + K // 32)
-        for parts in sorted({max(1, -(-3 * sms * f // experts)) for f in (1, 2, 4)}):
-            us = g.time_us(20, name, experts * parts, 128, [*ps, rows, parts, 0])
-            print(f"  {name:22s} {us:8.1f} us, {parts:3d} CTAs per expert: {size / us / 1e6:.2f} TB/s, {100 * size / us / 1e6 / HBM_TBS:.0f}% of HBM")
-        g.free(*ps)
-    for name, M, K, tiles in (("mxf4_glu_cluster", I, H, 2), ("mxf4_down_cluster", H, I, 1)):
-        for per in (1, 32):
+        ps = [items, g.noise(experts * rows * K // 2), g.noise(experts * rows * K // 32, 118, 124), g.noise(experts * K, 0, 0x70),
+              g.noise(experts * K // 32, 118, 124), g.alloc(experts * rows * 2)]
+        parts = -(-4 * 4 * sms // experts) if experts > 48 else -(-4 * sms // experts)  # 4 CTAs fit an SM; more only to balance
+        show(f"{parts} CTAs per expert", name, experts * parts, 128, [*ps, rows, parts, 0], experts * rows * (K // 2 + K // 32))
+        g.free(*ps[1:])
+    for name, M, K, tiles, box, pers in (("mxf4_glu_decode", I, H, 2, 16, (1, 32)), ("mxf4_down_decode", H, I, 1, 16, (1, 32)),
+                                         ("mxf4_glu_cluster", I, H, 2, 64, (256,)), ("mxf4_down_cluster", H, I, 1, 64, (256,))):
+        rows = experts * M * tiles
+        w, wsf = g.noise(rows * K // 2), g.noise(rows * K // 32, 118, 124)
+        for per in pers:
             R = experts * per
             groups = np.array([[e, e * per, per] for e in range(experts)], np.int32)
-            w, wsf = g.alloc(experts * M * tiles * K // 2, 0), g.alloc(experts * M * tiles * K // 32, 120)
-            x, xsf, rw = g.alloc(R * K, 0x38), g.alloc(R * K // 32, 120), g.put(np.ones(R, F32))
+            x, xsf, rw = g.noise(R * K, 0, 0x70), g.noise(R * K // 32, 118, 124), g.put(np.ones(R, F32))
             out, osf = g.alloc(R * M * 2), g.alloc(R * M // 32)
-            a = cluster_args(g, g.tensor_map(w, experts * M * tiles, K, 128, 1), g.tensor_map(x, R, K, 16, 0), wsf, xsf, groups, rw, out, osf, M, K)
-            us = g.time_us(20, name, sms // 2 * 2, 384, [a])
-            size = experts * M * tiles * (K // 2 + K // 32)
-            print(f"  {name:22s} {us:8.1f} us, {per:2d} tokens per expert: {size / us / 1e6:.2f} TB/s of weights, {100 * size / us / 1e6 / HBM_TBS:.0f}% of HBM")
-            g.free(w, wsf, x, xsf, rw, out, osf)
-    for T in (32, 2048):
-        h, pre, w, x8, xsf = g.alloc(T * 4 * H * 4, 0), g.alloc(T * 16, 0), g.alloc(H * 4, 0), g.alloc(T * H), g.alloc(T * H // 32)
-        f, post, comb, out = g.alloc(T * H * 4, 0), g.alloc(T * 16, 0), g.alloc(T * 64, 0), g.alloc(T * 4 * H * 4)
-        for name, a, size in (("mhc_collapse_rmsnorm_fp8", [h, pre, w, x8, xsf], T * H * 16), ("mhc_expand", [h, f, post, comb, out], T * H * 36)):
-            us = g.time_us(50, name, T, 128, a)
-            print(f"  {name:24s} {T:5d} tokens {us:7.1f} us, {size / us / 1e6:.2f} TB/s")
+            a = cluster_args(g, g.tensor_map(w, rows, K, 128, 1), g.tensor_map(x, R, K, box, 0), wsf, xsf, groups, rw, out, osf, M, K)
+            show(f"{per} tokens per expert", name, sms // 2 * 2, 512, [a], rows * (K // 2 + K // 32), 2 * R * M * tiles * K)
+            g.free(x, xsf, rw, out, osf)
+        g.free(w, wsf)
+    for T in (32, 8192):  # 8192 tokens are 0.7 GB of stream: nothing of it stays in L2
+        h, pre, w, x8, xsf = g.noise(T * 4 * H * 4, 0, 0x40), g.put(np.ones((T, 4), F32)), g.put(np.ones(H, F32)), g.alloc(T * H), g.alloc(T * H // 32)
+        f, post, comb, out = g.noise(T * H * 4, 0, 0x40), g.put(np.ones((T, 4), F32)), g.put(np.ones((T, 4, 4), F32)), g.alloc(T * 4 * H * 4)
+        # Bytes read plus bytes written.
+        show(f"{T} tokens", "mhc_collapse_rmsnorm_fp8", T, 128, [h, pre, w, x8, xsf], T * (H * 16 + H + H // 32))
+        show(f"{T} tokens", "mhc_expand", T, 128, [h, f, post, comb, out], T * H * 36)
         g.free(h, pre, w, x8, xsf, f, post, comb, out)
     n = C.c_int()
     g.call("cuDeviceGetCount", C.byref(n))
@@ -358,6 +384,10 @@ def bench_p2p(a, b):
     dst, ring, ready, cb, eb, fb, tb = b.alloc(n), b.alloc(n * slots), b.alloc(8, 0), b.alloc(4, 0), b.alloc(4, 0), b.alloc(8, 0), b.alloc(8, 0)
     wait = 2_000_000_000
     push, pop = ring_args(ring, ready, freed, ca, ea, n, slots, wait), ring_args(ring, ready, freed, cb, eb, n, slots, wait)
+    for x in (a, b):
+        x.use()
+        for name in ("p2p_push", "p2p_pop", "p2p_pingpong"):
+            x.kernel(name)
     t0 = time.perf_counter()
     for i in range(reps):
         a.use()

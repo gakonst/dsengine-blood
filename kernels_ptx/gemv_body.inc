@@ -3,33 +3,31 @@
 //   K       elements per weight row: 5120 (w1 | w3) or 2304 (w2)
 //   URB     weight bytes per unit, USB scale bytes per unit, RPU rows per unit
 //
-// A unit is what one warp streams at a time: 5 slots x 32 lanes x 16 bytes. K = 5120 fills it with one row (160 blocks
-// of 32). K = 2304 is 72 blocks a row, so a unit is two rows, 144 blocks: slot 2 changes row at lane 8, and slot 4 is
-// used by lanes 0..15 only. Every slot of a unit is one 512-byte contiguous read, and lane l always meets the same five
-// x blocks, so x stays in registers.
+// A unit is what one warp works on at a time: 5 blocks per lane. K = 5120 fills it with one row (160 blocks of 32).
+// K = 2304 is 72 blocks a row, so a unit is two rows, 144 blocks: block 2 changes row at lane 8, and only lanes 0..15 have
+// a block 4. Lane l always meets the same five x blocks, so x stays in registers.
 
+#define ADD(y) fma.rn.f32 y, %f2, %f3, y;
 #if RPU == 1
-#define RUN_UNIT(B)                                   \
+#define RUN_UNIT                                      \
   mov.f32 %y0, 0f00000000;                            \
-  BLOCK(B, 0) fma.rn.f32 %y0, %f2, %f3, %y0;          \
-  BLOCK(B, 1) fma.rn.f32 %y0, %f2, %f3, %y0;          \
-  BLOCK(B, 2) fma.rn.f32 %y0, %f2, %f3, %y0;          \
-  BLOCK(B, 3) fma.rn.f32 %y0, %f2, %f3, %y0;          \
-  BLOCK(B, 4) fma.rn.f32 %y0, %f2, %f3, %y0;          \
+  BLOCK(0, %all) ADD(%y0)                             \
+  BLOCK(1, %all) ADD(%y0)                             \
+  BLOCK(2, %all) ADD(%y0)                             \
+  BLOCK(3, %all) ADD(%y0)                             \
+  BLOCK(4, %all) ADD(%y0)                             \
   REDUCE(%y0)                                         \
   STORE(%y0, 0)                                       \
   add.u64 %yp, %yp, 8;
 #else
-#define RUN_UNIT(B)                                   \
+#define RUN_UNIT                                      \
   mov.f32 %y0, 0f00000000;                            \
   mov.f32 %y1, 0f00000000;                            \
-  BLOCK(B, 0) fma.rn.f32 %y0, %f2, %f3, %y0;          \
-  BLOCK(B, 1) fma.rn.f32 %y0, %f2, %f3, %y0;          \
-  BLOCK(B, 2)                                         \
-  @%lo fma.rn.f32 %y0, %f2, %f3, %y0;                 \
-  @!%lo fma.rn.f32 %y1, %f2, %f3, %y1;                \
-  BLOCK(B, 3) fma.rn.f32 %y1, %f2, %f3, %y1;          \
-  BLOCK(B, 4) fma.rn.f32 %y1, %f2, %f3, %y1;          \
+  BLOCK(0, %all) ADD(%y0)                             \
+  BLOCK(1, %all) ADD(%y0)                             \
+  BLOCK(2, %all) @%lo ADD(%y0) @!%lo ADD(%y1)         \
+  BLOCK(3, %all) ADD(%y1)                             \
+  BLOCK(4, %q4) ADD(%y1)                              \
   REDUCE(%y0)                                         \
   REDUCE(%y1)                                         \
   STORE(%y0, 0)                                       \
@@ -54,15 +52,16 @@
 {
   .shared .align 16 .b8 xs[10240];   // [block, 16 pairs] f16x2, in the order DECODE produces weights
   .shared .align 16 .b8 ss[640];     // f32 [block], x scale * 2^7
+  .shared .align 16 .b8 ring[RING];  // [warp, slot]: a unit's weights, then its scales
+  .shared .align 8 .b64 full[BARRIERS];              // [warp, slot]: the slot's copies have landed
 
   .reg .b32 %x0_<16>, %x1_<16>, %x2_<16>, %x3_<16>, %x4_<16>;
-  .reg .b32 %wP0_<4>, %wP1_<4>, %wP2_<4>, %wP3_<4>, %wP4_<4>;
-  .reg .b32 %wQ0_<4>, %wQ1_<4>, %wQ2_<4>, %wQ3_<4>, %wQ4_<4>;
-  .reg .b32 %cP<5>, %cQ<5>, %t<8>, %r<32>, %a;
+  .reg .b32 %w0, %w1, %w2, %w3, %c, %t<8>, %r<32>, %a;
+  .reg .b32 %ring, %bars, %off, %slot, %phase, %sl, %br, %wb, %sb;
   .reg .f32 %sx<5>, %y0, %y1, %f<8>;
   .reg .b16 %h<4>;
   .reg .b64 %d<24>, %wp, %sp, %yp, %pol;
-  .reg .pred %early, %more, %last, %q4, %lo, %l0, %all, %p<8>;
+  .reg .pred %early, %more, %q4, %lo, %l0, %all, %p<8>;
 
   createpolicy.fractional.L2::evict_first.b64 %pol, 1.0;
   mov.u32 %r0, %tid.x;
@@ -103,20 +102,16 @@
   add.u64 %d0, %d0, %d1;
   ld.global.nc.v2.u32 {%r14, %r15}, [%d0];   // expert, x row
 
-  // weight and scale pointers of the first unit, then per lane
+  // weight and scale pointers of the first unit
   mad.lo.u32 %t1, %r14, %r9, %r12;
   ld.param.u64 %wp, [p_w];
   cvta.to.global.u64 %wp, %wp;
   mul.wide.u32 %d2, %t1, URB;
   add.u64 %wp, %wp, %d2;
-  mul.wide.u32 %d3, %r1, 16;
-  add.u64 %wp, %wp, %d3;
   ld.param.u64 %sp, [p_wsf];
   cvta.to.global.u64 %sp, %sp;
   mul.wide.u32 %d4, %t1, USB;
   add.u64 %sp, %sp, %d4;
-  cvt.u64.u32 %d5, %r1;
-  add.u64 %sp, %sp, %d5;
   ld.param.u64 %yp, [p_y];
   cvta.to.global.u64 %yp, %yp;
   mul.wide.u32 %d6, %r7, %r5;
@@ -125,17 +120,28 @@
   shl.b64 %d6, %d6, 1;
   add.u64 %yp, %yp, %d6;
 
-  // Slot 4 of lanes 16..31 stays zero when K = 2304.
-  ZERO4(%wP4_)
-  ZERO4(%wQ4_)
-  mov.b32 %cP4, 0;
-  mov.b32 %cQ4, 0;
+  setp.eq.s32 %all, 0, 0;
+  mov.u32 %ring, ring;
+  mul.lo.u32 %t0, %r2, SLOTS * (URB + USB);
+  add.u32 %ring, %ring, %t0;     // this warp's slots
+  mov.u32 %bars, full;
+  mul.lo.u32 %t0, %r2, SLOTS * 8;
+  add.u32 %bars, %bars, %t0;     // and their barriers
 
-  // The first two units are requested before waiting on the previous kernel: weights do not depend on it.
-  setp.gt.s32 %p0, %r13, 0;
-  setp.gt.s32 %p1, %r13, 1;
-  LOAD_UNIT(P, %p0)
-  LOAD_UNIT(Q, %p1)
+  // The ring is requested before waiting on the previous kernel: weights do not depend on it.
+  mov.b32 %slot, 0;
+  mov.b32 %sl, %ring;
+  mov.b32 %br, %bars;
+fill:
+  @%l0 mbarrier.init.shared::cta.b64 [%br], 1;
+  setp.lt.s32 %p0, %slot, %r13;
+  and.pred %p0, %p0, %l0;
+  FILL(%p0)
+  add.u32 %sl, %sl, URB + USB;
+  add.u32 %br, %br, 8;
+  add.u32 %slot, %slot, 1;
+  setp.lt.u32 %p0, %slot, SLOTS;
+  @%p0 bra.uni fill;
 
   griddepcontrol.wait;
   and.b32 %t0, %r6, 2;
@@ -187,13 +193,12 @@ stage_s:
 staged:
   bar.sync 0;
 
-  setp.eq.s32 %all, 0, 0;
   X_SLOT(0, %all)
   X_SLOT(1, %all)
   X_SLOT(2, %all)
   X_SLOT(3, %all)
 #if RPU == 2
-  // Lanes 16..31 have no slot 4: zero scale, and their zero weights make x irrelevant as long as it is finite.
+  // Lanes 16..31 have no block 4.
   mov.f32 %sx4, 0f00000000;
   ZERO4(%x4_)
   mov.b32 %x4_4, 0; mov.b32 %x4_5, 0; mov.b32 %x4_6, 0; mov.b32 %x4_7, 0;
@@ -203,20 +208,32 @@ staged:
   X_SLOT(4, %q4)
 
   setp.le.s32 %p3, %r13, 0;
-  @%p3 bra done;
+  @%p3 bra.uni done;
+  mov.b32 %slot, 0;
+  mov.b32 %phase, 0;
 row_loop:
-  // P holds this unit, Q the next one; each buffer is refilled as soon as it is consumed.
-  RUN_UNIT(P)
-  setp.eq.s32 %last, %r13, 1;
-  @%last bra done;
-  setp.gt.s32 %more, %r13, 2;
-  LOAD_UNIT(P, %more)
-  RUN_UNIT(Q)
-  setp.gt.s32 %more, %r13, 3;
-  LOAD_UNIT(Q, %more)
-  sub.s32 %r13, %r13, 2;
-  setp.gt.s32 %more, %r13, 0;
-  @%more bra row_loop;
+  mul.lo.u32 %off, %slot, URB + USB;
+  add.u32 %sl, %ring, %off;
+  shl.b32 %br, %slot, 3;
+  add.u32 %br, %bars, %br;
+  shl.b32 %t0, %r1, 4;
+  add.u32 %wb, %sl, %t0;         // this lane's weights
+  add.u32 %sb, %sl, %r1;
+  add.u32 %sb, %sb, URB;         // and scales
+landed:
+  mbarrier.try_wait.parity.shared::cta.b64 %p4, [%br], %phase;
+  @!%p4 bra landed;
+  RUN_UNIT
+  setp.gt.s32 %more, %r13, SLOTS;
+  and.pred %more, %more, %l0;
+  FILL(%more)
+  add.u32 %slot, %slot, 1;
+  setp.eq.u32 %p4, %slot, SLOTS;
+  @%p4 mov.b32 %slot, 0;
+  @%p4 xor.b32 %phase, %phase, 1;
+  sub.s32 %r13, %r13, 1;
+  setp.gt.s32 %p4, %r13, 0;
+  @%p4 bra.uni row_loop;
 done:
   ret;
 }

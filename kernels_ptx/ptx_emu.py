@@ -559,6 +559,10 @@ class Machine:
                 r = x << s if name == "shl" else x >> s
                 d(w, np.where(n(w) >= bits, 0 if name == "shl" or ty not in (I32, I64) else x >> ty(bits - 1), r).astype(ty), m)
             return f
+        if name == "mul" and p[1] == "hi" and ty in (U32, I32):
+            def f(w, m): d(w, ((vs[0](w).astype(I64) * vs[1](w).astype(I64)) >> 32).astype(ty) if ty is I32 else
+                           ((vs[0](w).astype(U64) * vs[1](w).astype(U64)) >> U64(32)).astype(U32), m)
+            return f
         fn = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "and": lambda a, b: a & b, "or": lambda a, b: a | b,
               "xor": lambda a, b: a ^ b, "not": lambda a: ~a, "neg": lambda a: -a, "min": np.minimum, "max": np.maximum,
               "div": lambda a, b: trunc_div(a, b), "rem": lambda a, b: a - b * trunc_div(a, b),
@@ -701,6 +705,20 @@ class Machine:
                     b.add(arrive=1)
             return f
 
+        if op.startswith("cp.async.bulk.shared"):  # linear: global to shared memory
+            dst, src, n, bar = adr(0), self.address(e, args[1]), val(2), adr(3)
+            def f(w, m):
+                for i in np.flatnonzero(m):
+                    (c, at), g, size = self.shared_at(w, dst(w)[i]), int(src(w)[i]) - GLOBAL, int(n(w)[i])
+                    if at % 16 or g % 16 or size % 16:
+                        raise Fault("bulk copy alignment")
+                    def go(c=c, at=at, g=g, size=size, b=self.barrier(w, bar(w)[i])):
+                        if not self.mem.ok[g:g + size].all():
+                            raise Fault("bulk copy of memory nobody wrote")
+                        c.sm[at:at + size], c.sm_ok[at:at + size] = self.mem.b[g:g + size], True
+                        b.add(tx=-size)
+                    self.tma.append(go)
+            return f
         if op.startswith("cp.async.bulk.tensor.2d"):
             vec = args[1].strip("[]")
             mp, crd = vec.split(",", 1)
@@ -744,7 +762,9 @@ class Machine:
                 for i, d in enumerate(ds):
                     d(w, w.cta.tmem[lane:lane + 32, col + i], m)
             return f
-        if op.startswith("tcgen05.cp.cta_group::2.32x128b.warpx4"):
+        if re.match(r"tcgen05\.(cp|mma|commit)\.cta_group::", op) and int(op.split("cta_group::")[1][0]) != len(range(e.cluster)):
+            raise Fault("cta_group does not match the cluster")
+        if re.match(r"tcgen05\.cp\.cta_group::[12]\.32x128b\.warpx4", op):
             a, s = adr(0), val(1, U64)
             def f(w, m):
                 for i in np.flatnonzero(m):
@@ -758,7 +778,7 @@ class Machine:
                             c.tmem[:, col:col + 4] = np.tile(c.sm[src:src + 512].view(U32).reshape(32, 4), (4, 1))
                     cl.tc.append(go)
             return f
-        if op.startswith("tcgen05.mma.cta_group::2.kind::mxf8f6f4.block_scale.scale_vec::1X"):
+        if re.match(r"tcgen05\.mma\.cta_group::[12]\.kind::mxf8f6f4\.block_scale\.scale_vec::1X", op):
             d, a, b, i_, sa, sb = adr(0), val(1, U64), val(2, U64), val(3), adr(4), adr(5)
             acc = self.value(e, args[6], bool)
             def f(w, m):
@@ -767,7 +787,7 @@ class Machine:
                     cl = w.cta.cluster
                     cl.tc.append(lambda x=x: self.mma(cl, *x))
             return f
-        if op.startswith("tcgen05.commit.cta_group::2"):
+        if op.startswith("tcgen05.commit"):
             a, mask = adr(0), val(1, U16) if "multicast" in op else None
             def f(w, m):
                 for i in np.flatnonzero(m):
@@ -798,31 +818,35 @@ class Machine:
         bar.add(tx=-nb * box[1])
 
     def mma(self, cl, d, a, b, idesc, sfa, sfb, acc):
-        """Fields as in the instruction descriptor table for kind::mxf8f6f4, 32 elements along K."""
+        """Fields as in the instruction descriptor table for kind::mxf8f6f4, 32 elements along K; 128 rows of A per CTA."""
         M, N, qb, qa = ((idesc >> 27) & 3) * 128, ((idesc >> 17) & 63) * 8, (idesc >> 4) & 3, (idesc >> 29) & 3
         at, bt = (idesc >> 7) & 7, (idesc >> 10) & 7
-        if (at, bt) != (5, 0) or M != 256 or N % 16 or not idesc >> 23 & 1 or idesc & RESERVED:
+        if (at, bt) != (0, 5) or M != 128 * len(cl.ctas) or N % 16 or not idesc >> 23 & 1 or idesc & RESERVED:
             raise Fault(f"instruction descriptor {idesc:#x}")
 
         def rows(c, desc, n):
+            """Bytes, and which of them somebody wrote."""
             start, sbo = (desc & 0x3fff) << 4, ((desc >> 32) & 0x3fff) << 4
             if (desc >> 61) != 2 or (desc >> 46) & 7 != 1:
                 raise Fault("shared memory descriptor")
             r = np.arange(n)[:, None]
             ix = swz128(start + r // 8 * sbo + r % 8 * 128 + np.arange(32))
-            if not c.sm_ok[ix].all():
-                raise Fault("tensor core read shared memory nobody wrote")
-            return c.sm[ix]
+            return c.sm[ix], c.sm_ok[ix]
 
         def scale(c, col, n, q):
             r = np.arange(n)
             code = (c.tmem[r % 32, col + r % 128 // 32 + r // 128 * 4] >> U32(8 * q)) & U32(255)
             return 2.0 ** (code.astype(F64) - 127)
 
-        B = np.concatenate([e4m3_dec(rows(c, b, N // 2)) for c in cl.ctas])
+        n = N // len(cl.ctas)
+        raw, ok = (np.concatenate(x) for x in zip(*[rows(c, b, n) for c in cl.ctas]))
+        if not ok.all():
+            raise Fault("tensor core read weights nobody wrote")
+        raw = raw.reshape(N, 2, 16)[:, :, :8].reshape(N, 16)  # the packed half of each 16 bytes
+        B = np.stack([E2M1[raw & 15], E2M1[raw >> 4]], 2).reshape(N, 32)
         for c in cl.ctas:
-            raw = rows(c, a, M // 2).reshape(M // 2, 2, 16)[:, :, :8].reshape(M // 2, 16)  # the packed half of each 16 bytes
-            A = np.stack([E2M1[raw & 15], E2M1[raw >> 4]], 2).reshape(M // 2, 32) * scale(c, sfa, M // 2, qa)[:, None]
+            raw, ok = rows(c, a, 128)  # token rows nobody loaded give NaN in their lanes, which nobody may use
+            A = np.where(ok, e4m3_dec(raw), np.nan) * scale(c, sfa, 128, qa)[:, None]
             y = A @ (B * scale(c, sfb, N, qb)[:, None]).T
             old = c.tmem[:, d:d + N].view(F32).astype(F64) if acc else 0.0
             c.tmem[:, d:d + N] = (y + old).astype(F32).view(U32)

@@ -1,4 +1,4 @@
-// mxfp4_decode_gemv.ptx: y = W x for one token on one MXFP4 expert, straight from HBM through registers.
+// mxfp4_decode_gemv.ptx: y = W x for one token on one MXFP4 expert, decoded in registers.
 //
 // PTX source, run through the C preprocessor first (build_ptx.sh does it, as with .S files).
 //
@@ -12,6 +12,10 @@
 // 11..9 of an f16, read as exactly value * 2^-14, zero and the subnormal included. E4M3 placed at bits 13..7 reads as
 // value * 2^-8, and * 2^15 on top keeps every product an f16 multiple of 2^-17. Each block of 32 is summed in f16
 // (16 terms per half), then scaled and accumulated in f32.
+//
+// Every warp streams its own rows through a ring in shared memory, filled by bulk copies: tens of kilobytes per SM are on
+// their way while all warps compute, and the registers hold x instead of waiting weights. A copy into a slot starts only
+// after the reduction that depends on everything read from it.
 //
 // Weights are read with an evict-first policy: a step streams gigabytes of them, and they must not push the KV window
 // out of L2.
@@ -29,21 +33,6 @@
   and.b32 %t3, %t3, 0x3F803F80;      \
   or.b32 %t2, %t2, %t3;              \
   mul.rn.f16x2 d, %t2, %r19;
-
-#define LD4(B, j, p)                                                                                              \
-  @p ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%w##B##j##_0, %w##B##j##_1, %w##B##j##_2, %w##B##j##_3}, \
-      [%wp + j * 512], %pol;                                                                                      \
-  @p ld.global.nc.L2::cache_hint.u8 %c##B##j, [%sp + j * 32], %pol;
-
-#define LOAD_UNIT(B, p)              \
-  LD4(B, 0, p)                       \
-  LD4(B, 1, p)                       \
-  LD4(B, 2, p)                       \
-  LD4(B, 3, p)                       \
-  and.pred %p7, p, %q4;              \
-  LD4(B, 4, %p7)                     \
-  add.u64 %wp, %wp, 4 * URB;         \
-  add.u64 %sp, %sp, 4 * USB;
 
 // Eight nibbles against four x pairs. Odd nibbles: sign already on a byte's top bit, magnitude 3 above its place.
 // Even nibbles: the same after a shift by 4.
@@ -66,19 +55,32 @@
   fma.rn.f16x2 %a, %t2, x2, %a;      \
   fma.rn.f16x2 %a, %t3, x3, %a;
 
-// One block of 32: leaves its f32 sum in %f2 and its scale (weight * x * 2^7) in %f3.
-#define BLOCK(B, j)                                                        \
+// One block of 32: leaves its f32 sum in %f2 and its scale (weight * x * 2^7) in %f3. The lane reads its 16 bytes and its
+// scale from the ring, or zeros where p is false: a unit of K = 2304 ends before lane 16 of block 4.
+#define BLOCK(j, p)                                                        \
   mov.b32 %a, 0;                                                           \
-  DECODE(%w##B##j##_0, %x##j##_0, %x##j##_1, %x##j##_2, %x##j##_3)         \
-  DECODE(%w##B##j##_1, %x##j##_4, %x##j##_5, %x##j##_6, %x##j##_7)         \
-  DECODE(%w##B##j##_2, %x##j##_8, %x##j##_9, %x##j##_10, %x##j##_11)       \
-  DECODE(%w##B##j##_3, %x##j##_12, %x##j##_13, %x##j##_14, %x##j##_15)     \
+  mov.b32 %c, 0;                                                           \
+  mov.b32 %w0, 0; mov.b32 %w1, 0; mov.b32 %w2, 0; mov.b32 %w3, 0;          \
+  @p ld.shared.v4.b32 {%w0, %w1, %w2, %w3}, [%wb + j * 512];               \
+  @p ld.shared.u8 %c, [%sb + j * 32];                                      \
+  DECODE(%w0, %x##j##_0, %x##j##_1, %x##j##_2, %x##j##_3)                  \
+  DECODE(%w1, %x##j##_4, %x##j##_5, %x##j##_6, %x##j##_7)                  \
+  DECODE(%w2, %x##j##_8, %x##j##_9, %x##j##_10, %x##j##_11)                \
+  DECODE(%w3, %x##j##_12, %x##j##_13, %x##j##_14, %x##j##_15)              \
   mov.b32 {%h0, %h1}, %a;                                                  \
   cvt.f32.f16 %f0, %h0;                                                    \
   cvt.f32.f16 %f1, %h1;                                                    \
   add.f32 %f2, %f0, %f1;                                                   \
-  shl.b32 %t6, %c##B##j, 23;                                               \
+  shl.b32 %t6, %c, 23;                                                     \
   mul.f32 %f3, %t6, %sx##j;
+
+// Lane 0, where p holds: requests the next unit of this warp into the slot at %sl, whose barrier is at %br.
+#define FILL(p)                                                                                                            \
+  @p mbarrier.arrive.expect_tx.shared::cta.b64 _, [%br], URB + USB;                                                        \
+  @p cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%sl], [%wp], URB, [%br], %pol;          \
+  @p cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%sl + URB], [%sp], USB, [%br], %pol;    \
+  add.u64 %wp, %wp, 4 * URB;                                                                                               \
+  add.u64 %sp, %sp, 4 * USB;
 
 #define REDUCE_STEP(v, bit)                        \
   shfl.sync.bfly.b32 %t7, v, bit, 31, 0xffffffff;  \
@@ -103,11 +105,15 @@
   add.u32 %r27, %r27, %r17;                                                                  \
   @p ld.shared.f32 %sx##j, [%r27];
 
+#define SLOTS 4      // units per warp in the ring
+#define BARRIERS 16  // 4 warps * SLOTS
+
 #define ENTRY mxfp4_gemv_k5120
 #define K 5120
 #define RPU 1
 #define URB 2560
 #define USB 160
+#define RING 43520   // BARRIERS * (URB + USB)
 #include "gemv_body.inc"
 
 #undef ENTRY
@@ -115,10 +121,12 @@
 #undef RPU
 #undef URB
 #undef USB
+#undef RING
 #undef RUN_UNIT
 #define ENTRY mxfp4_gemv_k2304
 #define K 2304
 #define RPU 2
 #define URB 2304
 #define USB 144
+#define RING 39168
 #include "gemv_body.inc"

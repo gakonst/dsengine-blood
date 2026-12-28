@@ -31,19 +31,19 @@ SM_REGS, SM_SMEM, SM_THREADS, ISSUE = 65536, 228 * 1024, 2048, 4
 
 # Instructions each kernel exists for: the audit fails if ptxas stops emitting them.
 EXPECT = {
-    "mxfp4_gemv_k5120": {"ldg_128": 1, "ldg_no_allocate": 1, "hfma2": 1},
-    "mxfp4_gemv_k2304": {"ldg_128": 1, "ldg_no_allocate": 1, "hfma2": 1},
+    "mxfp4_gemv_k5120": {"bulk_copy": 2, "lds_128": 5, "hfma2": 1},
+    "mxfp4_gemv_k2304": {"bulk_copy": 2, "lds_128": 5, "hfma2": 1},
     "mhc_collapse_rmsnorm_fp8": {"ldg_256": 1},
     "mhc_expand": {"ldg_256": 1, "stg_256": 1},
-    "mxf4_glu_cluster": {"mma": 1, "mma_2cta": 1, "tma_load": 1, "tmem_load": 1, "setmaxnreg": 3, "stg_256": 1},
-    "mxf4_down_cluster": {"mma": 1, "mma_2cta": 1, "tma_load": 1, "tmem_load": 1, "setmaxnreg": 3, "stg_256": 1},
+    **{f"mxf4_{n}_{w}": {"mma": 1, "mma_2cta": w == "cluster", "tma_load": 1, "tmem_load": 1, "setmaxnreg": 3, "stg_256": 1}
+       for n in ("glu", "down") for w in ("cluster", "decode")},
     "p2p_push": {"ldg_128": 1, "stg_128": 1, "membar_sys": 1},
     "p2p_pop": {"ldg_128": 1, "stg_128": 1, "membar_sys": 1},
     "p2p_pingpong": {"membar_sys": 1},
 }
-THREADS = {"mxf4_glu_cluster": 384, "mxf4_down_cluster": 384, "p2p_pingpong": 1}  # launch sizes PTX does not state
+THREADS = {**{f"mxf4_{n}_{w}": 512 for n in ("glu", "down") for w in ("cluster", "decode")}, "p2p_pingpong": 1}  # launch sizes PTX does not state
 COUNT = {
-    "mma": r"UTC\w*MMA", "mma_2cta": r"UTC\w*MMA\S*\.2CTA", "tma_load": r"UTMALDG", "tmem_load": r"LDTM\b",
+    "mma": r"UTC\w*MMA", "mma_2cta": r"UTC\w*MMA\S*\.2CTA", "tma_load": r"UTMALDG", "bulk_copy": r"U\w*(BLKCP|BULKCP|TMA\w*CP)|UBLKCP", "lds_128": r"LDS\.128", "tmem_load": r"LDTM\b",
     "ldg_128": r"LDG\.\S*\.128", "ldg_256": r"LDG\.\S*\.256", "stg_128": r"STG\.\S*\.128", "stg_256": r"STG\.\S*\.256",
     "ldg_no_allocate": r"LDG\.E\.NA\b", "l2_evict_first": r"(LDG|STG)\.\S*EFL2", "l2_evict_last": r"(LDG|STG)\.\S*ELL2",
     "local_mem": r"(LDL|STL)\b", "hfma2": r"HFMA2\b", "membar_sys": r"MEMBAR\.\S*SYS", "call": r"CALL\b", "setmaxnreg": r"USETMAXREG\b",

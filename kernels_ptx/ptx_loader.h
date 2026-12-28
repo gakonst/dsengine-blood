@@ -4,6 +4,9 @@
  * the old one, waits for the stream, swaps the function and unloads the old module. If the new file does not load, the
  * old kernel keeps running.
  *
+ * cuModuleLoadData waits for the kernels already running in the context. If one of them waits for a kernel that is not
+ * loaded yet, neither ever finishes: load everything that runs together before launching any of it.
+ *
  * libcuda is opened at run time, so this builds and links on a machine without CUDA. The context must be current on the
  * calling thread. Every function returns 0 or a CUresult; -1 means the file or libcuda could not be read. Handles are
  * plain 64-bit values, so Blood can bind these with an extern service. Not thread safe: use one PtxKernel per thread.
