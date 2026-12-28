@@ -1,0 +1,4 @@
+build/
+__pycache__/
+# The repository ignores *.ptx as build output. Here .ptx files are the source.
+!*.ptx

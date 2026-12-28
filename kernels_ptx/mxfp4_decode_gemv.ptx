@@ -1,0 +1,124 @@
+// mxfp4_decode_gemv.ptx: y = W x for one token on one MXFP4 expert, straight from HBM through registers.
+//
+// PTX source, run through the C preprocessor first (build_ptx.sh does it, as with .S files).
+//
+//   mxfp4_gemv_k5120   [w1 | w3] x, K = 5120
+//   mxfp4_gemv_k2304   w2 h,        K = 2304
+//
+// A step is a list of {expert, x row} items, so M tokens that pick 6 experts each are 6 M items. An expert picked by n
+// tokens is streamed n times: with more than about one token per hit expert, tcgen05_mxf4_cluster.cu is the better path.
+//
+// Decoding costs 11 integer operations per 8 weights and no conversion. The three magnitude bits of E2M1, placed at bits
+// 11..9 of an f16, read as exactly value * 2^-14, zero and the subnormal included. E4M3 placed at bits 13..7 reads as
+// value * 2^-8, and * 2^15 on top keeps every product an f16 multiple of 2^-17. Each block of 32 is summed in f16
+// (16 terms per half), then scaled and accumulated in f32.
+//
+// Weights are read with an evict-first policy: a step streams gigabytes of them, and they must not push the KV window
+// out of L2.
+.version 8.8
+.target sm_103a
+.address_size 64
+
+#define ZERO4(r) mov.b32 r##0, 0; mov.b32 r##1, 0; mov.b32 r##2, 0; mov.b32 r##3, 0;
+
+// f16x2 {element hi, element lo} * 2^7 from the 8 E4M3 bytes (lo, hi); sel puts the two bytes at the top of each half.
+#define X_PAIR(d, lo, hi, sel)       \
+  prmt.b32 %t2, lo, hi, sel;         \
+  shr.u32 %t3, %t2, 1;               \
+  and.b32 %t2, %t2, 0x80008000;      \
+  and.b32 %t3, %t3, 0x3F803F80;      \
+  or.b32 %t2, %t2, %t3;              \
+  mul.rn.f16x2 d, %t2, %r19;
+
+#define LD4(B, j, p)                                                                                              \
+  @p ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%w##B##j##_0, %w##B##j##_1, %w##B##j##_2, %w##B##j##_3}, \
+      [%wp + j * 512], %pol;                                                                                      \
+  @p ld.global.nc.L2::cache_hint.u8 %c##B##j, [%sp + j * 32], %pol;
+
+#define LOAD_UNIT(B, p)              \
+  LD4(B, 0, p)                       \
+  LD4(B, 1, p)                       \
+  LD4(B, 2, p)                       \
+  LD4(B, 3, p)                       \
+  and.pred %p7, p, %q4;              \
+  LD4(B, 4, %p7)                     \
+  add.u64 %wp, %wp, 4 * URB;         \
+  add.u64 %sp, %sp, 4 * USB;
+
+// Eight nibbles against four x pairs. Odd nibbles: sign already on a byte's top bit, magnitude 3 above its place.
+// Even nibbles: the same after a shift by 4.
+#define DECODE(w, x0, x1, x2, x3)    \
+  shr.u32 %t0, w, 3;                 \
+  and.b32 %t1, w, 0x80808080;        \
+  and.b32 %t0, %t0, 0x0E0E0E0E;      \
+  or.b32 %t1, %t1, %t0;              \
+  and.b32 %t2, %t1, 0xFF00FF00;      \
+  prmt.b32 %t3, %t1, 0, 0x2404;      \
+  fma.rn.f16x2 %a, %t2, x0, %a;      \
+  fma.rn.f16x2 %a, %t3, x1, %a;      \
+  shl.b32 %t4, w, 4;                 \
+  shl.b32 %t5, w, 1;                 \
+  and.b32 %t4, %t4, 0x80808080;      \
+  and.b32 %t5, %t5, 0x0E0E0E0E;      \
+  or.b32 %t4, %t4, %t5;              \
+  and.b32 %t2, %t4, 0xFF00FF00;      \
+  prmt.b32 %t3, %t4, 0, 0x2404;      \
+  fma.rn.f16x2 %a, %t2, x2, %a;      \
+  fma.rn.f16x2 %a, %t3, x3, %a;
+
+// One block of 32: leaves its f32 sum in %f2 and its scale (weight * x * 2^7) in %f3.
+#define BLOCK(B, j)                                                        \
+  mov.b32 %a, 0;                                                           \
+  DECODE(%w##B##j##_0, %x##j##_0, %x##j##_1, %x##j##_2, %x##j##_3)         \
+  DECODE(%w##B##j##_1, %x##j##_4, %x##j##_5, %x##j##_6, %x##j##_7)         \
+  DECODE(%w##B##j##_2, %x##j##_8, %x##j##_9, %x##j##_10, %x##j##_11)       \
+  DECODE(%w##B##j##_3, %x##j##_12, %x##j##_13, %x##j##_14, %x##j##_15)     \
+  mov.b32 {%h0, %h1}, %a;                                                  \
+  cvt.f32.f16 %f0, %h0;                                                    \
+  cvt.f32.f16 %f1, %h1;                                                    \
+  add.f32 %f2, %f0, %f1;                                                   \
+  shl.b32 %t6, %c##B##j, 23;                                               \
+  mul.f32 %f3, %t6, %sx##j;
+
+#define REDUCE_STEP(v, bit)                        \
+  shfl.sync.bfly.b32 %t7, v, bit, 31, 0xffffffff;  \
+  add.f32 v, v, %t7;
+#define REDUCE(v) REDUCE_STEP(v, 16) REDUCE_STEP(v, 8) REDUCE_STEP(v, 4) REDUCE_STEP(v, 2) REDUCE_STEP(v, 1)
+
+#define STORE(v, off)                \
+  cvt.rn.bf16.f32 %h2, v;            \
+  @%l0 st.global.b16 [%yp + off], %h2;
+
+// Loads slot j's x block and its scale into registers, on the lanes where p holds.
+#define X_SLOT(j, p)                                                                         \
+  add.u32 %r25, %r1, j * 32;                                                                 \
+  rem.u32 %r25, %r25, K / 32;                                                                \
+  shl.b32 %r26, %r25, 6;                                                                     \
+  add.u32 %r26, %r26, %r16;                                                                  \
+  @p ld.shared.v4.b32 {%x##j##_0, %x##j##_1, %x##j##_2, %x##j##_3}, [%r26];                  \
+  @p ld.shared.v4.b32 {%x##j##_4, %x##j##_5, %x##j##_6, %x##j##_7}, [%r26 + 16];             \
+  @p ld.shared.v4.b32 {%x##j##_8, %x##j##_9, %x##j##_10, %x##j##_11}, [%r26 + 32];           \
+  @p ld.shared.v4.b32 {%x##j##_12, %x##j##_13, %x##j##_14, %x##j##_15}, [%r26 + 48];         \
+  shl.b32 %r27, %r25, 2;                                                                     \
+  add.u32 %r27, %r27, %r17;                                                                  \
+  @p ld.shared.f32 %sx##j, [%r27];
+
+#define ENTRY mxfp4_gemv_k5120
+#define K 5120
+#define RPU 1
+#define URB 2560
+#define USB 160
+#include "gemv_body.inc"
+
+#undef ENTRY
+#undef K
+#undef RPU
+#undef URB
+#undef USB
+#undef RUN_UNIT
+#define ENTRY mxfp4_gemv_k2304
+#define K 2304
+#define RPU 2
+#define URB 2304
+#define USB 144
+#include "gemv_body.inc"

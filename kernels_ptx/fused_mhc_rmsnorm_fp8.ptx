@@ -1,0 +1,223 @@
+// fused_mhc_rmsnorm_fp8.ptx: the streaming ends of a manifold hyper-connection block, one CTA per token.
+//
+//   mhc_collapse_rmsnorm_fp8   x = sum_c pre[c] h[c];  y = weight * x / sqrt(mean(x^2) + 1e-20);  E4M3 + UE8M0 per 32
+//   mhc_expand                 out[j] = post[j] f + sum_c comb[c][j] h[c]
+//
+// The collapse reads the 4-copy stream once and never writes it back: a thread keeps its 40 values of the 5120 in
+// registers between the norm and the quantizer. h, f and the outputs move in 256-bit accesses.
+//
+// L2 policy: collapse marks the stream evict-last, because expand reads it again after the layer has streamed its
+// weights through L2. Expand reads it evict-first, which releases it.
+//
+// PTX source, run through the C preprocessor first (build_ptx.sh does it, as with .S files).
+.version 8.8
+.target sm_103a
+.address_size 64
+
+#define D 5120
+#define COPY 20480   // bytes per copy: D f32
+#define STEP 4096    // bytes between a thread's slots: 128 threads x 32
+#define V8(r) {r##0, r##1, r##2, r##3, r##4, r##5, r##6, r##7}
+
+#define LD_H(j, c) \
+  ld.global.nc.L1::no_allocate.L2::evict_last.v8.f32 V8(%h##j##_##c##_), [%d0 + c * COPY + j * STEP];
+#define LD_SLOT(j) LD_H(j, 0) LD_H(j, 1) LD_H(j, 2) LD_H(j, 3)
+
+#define MIX1(j, i)                                   \
+  mul.f32 %x##j##_##i, %h##j##_0_##i, %p0;               \
+  fma.rn.f32 %x##j##_##i, %h##j##_1_##i, %p1, %x##j##_##i;  \
+  fma.rn.f32 %x##j##_##i, %h##j##_2_##i, %p2, %x##j##_##i;  \
+  fma.rn.f32 %x##j##_##i, %h##j##_3_##i, %p3, %x##j##_##i;  \
+  fma.rn.f32 %sum, %x##j##_##i, %x##j##_##i, %sum;
+#define MIX(j) MIX1(j, 0) MIX1(j, 1) MIX1(j, 2) MIX1(j, 3) MIX1(j, 4) MIX1(j, 5) MIX1(j, 6) MIX1(j, 7)
+
+#define SUM_STEP(bit) shfl.sync.bfly.b32 %f0, %sum, bit, 31, 0xffffffff; add.f32 %sum, %sum, %f0;
+
+#define NORM1(j, i)                       \
+  mul.f32 %x##j##_##i, %x##j##_##i, %s;         \
+  mul.f32 %x##j##_##i, %x##j##_##i, %w##i;      \
+  abs.f32 %f0, %x##j##_##i;                  \
+  max.f32 %m, %m, %f0;
+#define SCALE1(j, i) mul.f32 %x##j##_##i, %x##j##_##i, %f1;
+
+// A slot is 8 consecutive values; 4 neighbouring threads share one scale block.
+#define QUANT(j)                                                                   \
+  ld.global.nc.v8.f32 V8(%w), [%d1 + j * STEP];                                    \
+  mov.f32 %m, 0f38D1B717;                             /* 1e-4 */                   \
+  NORM1(j, 0) NORM1(j, 1) NORM1(j, 2) NORM1(j, 3)                                  \
+  NORM1(j, 4) NORM1(j, 5) NORM1(j, 6) NORM1(j, 7)                                  \
+  shfl.sync.bfly.b32 %f0, %m, 1, 31, 0xffffffff;                                   \
+  max.f32 %m, %m, %f0;                                                             \
+  shfl.sync.bfly.b32 %f0, %m, 2, 31, 0xffffffff;                                   \
+  max.f32 %m, %m, %f0;                                                             \
+  mul.f32 %m, %m, 0f3B124925;                         /* 1 / 448 */                \
+  mov.b32 %r8, %m;                                                                 \
+  add.u32 %r8, %r8, 0x007FFFFF;                       /* 2^ceil(log2 m) */         \
+  shr.u32 %r8, %r8, 23;                                                            \
+  sub.u32 %r9, 254, %r8;                                                           \
+  shl.b32 %f1, %r9, 23;                               /* 1 / scale, exact */       \
+  SCALE1(j, 0) SCALE1(j, 1) SCALE1(j, 2) SCALE1(j, 3)                              \
+  SCALE1(j, 4) SCALE1(j, 5) SCALE1(j, 6) SCALE1(j, 7)                              \
+  cvt.rn.satfinite.e4m3x2.f32 %b0, %x##j##_1, %x##j##_0;                             \
+  cvt.rn.satfinite.e4m3x2.f32 %b1, %x##j##_3, %x##j##_2;                             \
+  cvt.rn.satfinite.e4m3x2.f32 %b2, %x##j##_5, %x##j##_4;                             \
+  cvt.rn.satfinite.e4m3x2.f32 %b3, %x##j##_7, %x##j##_6;                             \
+  mov.b32 %r10, {%b0, %b1};                                                        \
+  mov.b32 %r11, {%b2, %b3};                                                        \
+  st.global.L1::no_allocate.v2.b32 [%d2 + j * 1024], {%r10, %r11};                 \
+  @%lead st.global.b8 [%d3 + j * 32], %r8;
+
+.visible .entry mhc_collapse_rmsnorm_fp8(
+  .param .u64 p_h,       // f32 [T, 4, D]
+  .param .u64 p_pre,     // f32 [T, 4], collapse weight of each copy
+  .param .u64 p_weight,  // f32 [D], RMSNorm weight
+  .param .u64 p_x8,      // out: E4M3 [T, D]
+  .param .u64 p_xsf      // out: UE8M0 [T, D / 32]
+)
+.reqntid 128, 1, 1
+{
+  .shared .align 4 .f32 part[4];
+  .reg .f32 %h0_0_<8>, %h0_1_<8>, %h0_2_<8>, %h0_3_<8>, %h1_0_<8>, %h1_1_<8>, %h1_2_<8>, %h1_3_<8>;
+  .reg .f32 %h2_0_<8>, %h2_1_<8>, %h2_2_<8>, %h2_3_<8>, %h3_0_<8>, %h3_1_<8>, %h3_2_<8>, %h3_3_<8>;
+  .reg .f32 %h4_0_<8>, %h4_1_<8>, %h4_2_<8>, %h4_3_<8>;
+  .reg .f32 %x0_<8>, %x1_<8>, %x2_<8>, %x3_<8>, %x4_<8>, %w<8>, %p<4>, %f<8>, %sum, %s, %m;
+  .reg .b32 %r<16>;
+  .reg .b16 %b<4>;
+  .reg .b64 %d<12>;
+  .reg .pred %lead, %l0;
+
+  griddepcontrol.wait;
+  griddepcontrol.launch_dependents;
+  mov.u32 %r0, %tid.x;
+  mov.u32 %r1, %ctaid.x;
+  and.b32 %r2, %r0, 31;
+  shr.u32 %r3, %r0, 5;
+  and.b32 %r4, %r0, 3;
+  setp.eq.u32 %lead, %r4, 0;
+  setp.eq.u32 %l0, %r2, 0;
+  mul.wide.u32 %d8, %r0, 32;                    // this thread's first value, in f32 bytes
+
+  ld.param.u64 %d0, [p_h];
+  cvta.to.global.u64 %d0, %d0;
+  mul.wide.u32 %d4, %r1, 4 * COPY;
+  add.u64 %d0, %d0, %d4;
+  add.u64 %d0, %d0, %d8;
+  LD_SLOT(0) LD_SLOT(1) LD_SLOT(2) LD_SLOT(3) LD_SLOT(4)
+
+  ld.param.u64 %d5, [p_pre];
+  cvta.to.global.u64 %d5, %d5;
+  mul.wide.u32 %d6, %r1, 16;
+  add.u64 %d5, %d5, %d6;
+  ld.global.nc.v4.f32 {%p0, %p1, %p2, %p3}, [%d5];
+  ld.param.u64 %d1, [p_weight];
+  cvta.to.global.u64 %d1, %d1;
+  add.u64 %d1, %d1, %d8;
+  ld.param.u64 %d2, [p_x8];
+  cvta.to.global.u64 %d2, %d2;
+  mul.wide.u32 %d7, %r1, D;
+  add.u64 %d2, %d2, %d7;
+  mul.wide.u32 %d9, %r0, 8;
+  add.u64 %d2, %d2, %d9;
+  ld.param.u64 %d3, [p_xsf];
+  cvta.to.global.u64 %d3, %d3;
+  mul.wide.u32 %d10, %r1, D / 32;
+  add.u64 %d3, %d3, %d10;
+  shr.u32 %r5, %r0, 2;
+  cvt.u64.u32 %d11, %r5;
+  add.u64 %d3, %d3, %d11;
+
+  mov.f32 %sum, 0f00000000;
+  MIX(0) MIX(1) MIX(2) MIX(3) MIX(4)
+  SUM_STEP(16) SUM_STEP(8) SUM_STEP(4) SUM_STEP(2) SUM_STEP(1)
+  mov.u32 %r6, part;
+  shl.b32 %r7, %r3, 2;
+  add.u32 %r7, %r6, %r7;
+  @%l0 st.shared.f32 [%r7], %sum;
+  bar.sync 0;
+  ld.shared.v4.f32 {%f2, %f3, %f4, %f5}, [%r6];
+  add.f32 %f2, %f2, %f3;
+  add.f32 %f4, %f4, %f5;
+  add.f32 %f2, %f2, %f4;
+  mul.f32 %f2, %f2, 0f394CCCCD;                 // / 5120
+  add.f32 %f2, %f2, 0f1E3CE508;                 // + 1e-20
+  rsqrt.approx.f32 %s, %f2;                     // one Newton step: s += s / 2 * (1 - f2 s^2)
+  mul.f32 %f3, %f2, %s;
+  neg.f32 %f3, %f3;
+  fma.rn.f32 %f3, %f3, %s, 0f3F800000;
+  mul.f32 %f4, %s, 0f3F000000;
+  fma.rn.f32 %s, %f4, %f3, %s;
+
+  QUANT(0) QUANT(1) QUANT(2) QUANT(3) QUANT(4)
+  ret;
+}
+
+#define EXP1(o, j, i)                              \
+  mul.f32 %o##i, %g##i, %q##j;                     \
+  fma.rn.f32 %o##i, %a0_##i, %m0_##j, %o##i;         \
+  fma.rn.f32 %o##i, %a1_##i, %m1_##j, %o##i;         \
+  fma.rn.f32 %o##i, %a2_##i, %m2_##j, %o##i;         \
+  fma.rn.f32 %o##i, %a3_##i, %m3_##j, %o##i;
+#define EXPAND(j)                                                                                          \
+  EXP1(o, j, 0) EXP1(o, j, 1) EXP1(o, j, 2) EXP1(o, j, 3) EXP1(o, j, 4) EXP1(o, j, 5) EXP1(o, j, 6) EXP1(o, j, 7) \
+  st.global.L1::no_allocate.L2::evict_normal.v8.f32 [%d2 + j * COPY], V8(%o);
+#define LD_A(c) ld.global.nc.L1::no_allocate.L2::evict_first.v8.f32 V8(%a##c##_), [%d0 + c * COPY];
+
+.visible .entry mhc_expand(
+  .param .u64 p_h,       // f32 [T, 4, D]
+  .param .u64 p_f,       // f32 [T, D], the block's output
+  .param .u64 p_post,    // f32 [T, 4]
+  .param .u64 p_comb,    // f32 [T, 4, 4]: comb[c][j] weighs input copy c in output copy j
+  .param .u64 p_out      // out: f32 [T, 4, D]; must not overlap h
+)
+.reqntid 128, 1, 1
+{
+  .reg .f32 %a0_<8>, %a1_<8>, %a2_<8>, %a3_<8>, %g<8>, %o<8>, %q<4>, %m0_<4>, %m1_<4>, %m2_<4>, %m3_<4>;
+  .reg .b32 %r<8>;
+  .reg .b64 %d<12>;
+  .reg .pred %p0;
+
+  griddepcontrol.wait;
+  griddepcontrol.launch_dependents;
+  mov.u32 %r0, %tid.x;
+  mov.u32 %r1, %ctaid.x;
+  mul.wide.u32 %d8, %r0, 32;
+  mul.wide.u32 %d4, %r1, 4 * COPY;
+  ld.param.u64 %d0, [p_h];
+  cvta.to.global.u64 %d0, %d0;
+  add.u64 %d0, %d0, %d4;
+  add.u64 %d0, %d0, %d8;
+  ld.param.u64 %d2, [p_out];
+  cvta.to.global.u64 %d2, %d2;
+  add.u64 %d2, %d2, %d4;
+  add.u64 %d2, %d2, %d8;
+  ld.param.u64 %d1, [p_f];
+  cvta.to.global.u64 %d1, %d1;
+  mul.wide.u32 %d5, %r1, COPY;
+  add.u64 %d1, %d1, %d5;
+  add.u64 %d1, %d1, %d8;
+  ld.param.u64 %d6, [p_post];
+  cvta.to.global.u64 %d6, %d6;
+  mul.wide.u32 %d7, %r1, 16;
+  add.u64 %d6, %d6, %d7;
+  ld.global.nc.v4.f32 {%q0, %q1, %q2, %q3}, [%d6];
+  ld.param.u64 %d9, [p_comb];
+  cvta.to.global.u64 %d9, %d9;
+  mul.wide.u32 %d10, %r1, 64;
+  add.u64 %d9, %d9, %d10;
+  ld.global.nc.v4.f32 {%m0_0, %m0_1, %m0_2, %m0_3}, [%d9];
+  ld.global.nc.v4.f32 {%m1_0, %m1_1, %m1_2, %m1_3}, [%d9 + 16];
+  ld.global.nc.v4.f32 {%m2_0, %m2_1, %m2_2, %m2_3}, [%d9 + 32];
+  ld.global.nc.v4.f32 {%m3_0, %m3_1, %m3_2, %m3_3}, [%d9 + 48];
+  mov.b32 %r2, 5;
+slot:
+  LD_A(0) LD_A(1) LD_A(2) LD_A(3)
+  ld.global.nc.L1::no_allocate.L2::evict_first.v8.f32 V8(%g), [%d1];
+  EXPAND(0) EXPAND(1) EXPAND(2) EXPAND(3)
+  add.u64 %d0, %d0, STEP;
+  add.u64 %d1, %d1, STEP;
+  add.u64 %d2, %d2, STEP;
+  sub.u32 %r2, %r2, 1;
+  setp.ne.u32 %p0, %r2, 0;
+  @%p0 bra slot;
+  ret;
+}
