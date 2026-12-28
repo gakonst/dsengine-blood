@@ -35,7 +35,7 @@ extern "C" {
 #define DS_MOE_INTER 2304u
 #define DS_SWA_WINDOW 128u
 
-/* Slab geometry (from the ekzhang/resin audit). A page holds DS_PAGE_TOKENS
+/* Slab geometry. A page holds DS_PAGE_TOKENS
  * tokens; the byte counts are per token, per cached layer. */
 #define DS_PAGE_TOKENS 128u
 #define DS_FP8_SWA_BYTES_PER_TOK 528u
@@ -152,9 +152,10 @@ typedef struct DsLayerSpec {
   uint32_t yoco_role;   /* DsYocoRole */
   /* 1 = from this layer on, PREFILL may skip query rows that nothing later
    * reads. It is set on the last producer, which still writes KV for every row.
-   * How many trailing rows to keep is the scheduler's choice (Resin keeps 140).
-   * Exact prefill needs more: each remaining SWA layer looks back
-   * swa_window - 1 rows into the layer before it. */
+   * An exact prefill keeps the last 1 + (swa_window - 1) * (DS_NUM_LAYERS - L)
+   * query rows of each sequence at consumer layer L, which is 2414 at layer 21:
+   * each SWA layer looks back swa_window - 1 rows into the layer before it.
+   * Keeping fewer is faster but changes the output. */
   uint32_t yoco_compact_rows;
   /* First expert resident on this rank. The resident count is the MoE handle's
    * byte_size divided by one expert's bytes; 0 when all experts are resident. */
