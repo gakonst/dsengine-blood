@@ -1,0 +1,696 @@
+// The forward pass, engine construction and the C ABI.
+#include <dlfcn.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include "engine.h"
+#include "tables/engram_consts.h"
+
+using namespace ds;
+
+static double now() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// ---- debug statistics (DS_TRACE=1) ----
+__global__ void stat_kernel(const void* p, bool f32, size_t n, double* out) {
+  double ss = 0, mx = 0, bad = 0;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    float v = f32 ? ((const float*)p)[i] : b2f(((const bf16*)p)[i]);
+    if (!isfinite(v)) bad += 1;
+    else ss += (double)v * v, mx = fmax(mx, fabs((double)v));
+  }
+  atomicAdd(out, ss);
+  atomicAdd(out + 1, bad);
+  atomicMax((unsigned long long*)(out + 2), (unsigned long long)__double_as_longlong(mx));
+}
+static bool tracing() {
+  static const bool on = getenv("DS_TRACE") != nullptr;
+  return on;
+}
+static void trace(Rank& R, const char* what, int layer, const void* p, bool f32, size_t n) {
+  if (!tracing() || R.r) return;
+  double* d = nullptr;
+  CK(cudaMalloc(&d, 24));
+  CK(cudaMemsetAsync(d, 0, 24, R.s));
+  stat_kernel<<<256, 128, 0, R.s>>>(p, f32, n, d);
+  double h[3];
+  CK(cudaMemcpyAsync(h, d, 24, cudaMemcpyDeviceToHost, R.s));
+  CK(cudaStreamSynchronize(R.s));
+  cudaFree(d);
+  fprintf(stderr, "[trace] L%02d %-10s rms=%-12.6g max=%-12.6g nonfinite=%.0f\n", layer, what, std::sqrt(h[0] / n), h[2], h[1]);
+}
+// DS_DUMP=dir writes each layer's output stream for comparison with the reference.
+static void dump(Rank& R, const std::string& name, const void* p, size_t bytes) {
+  static const char* dir = getenv("DS_DUMP");
+  if (!dir || R.r) return;
+  std::vector<char> h(bytes);
+  CK(cudaStreamSynchronize(R.s));
+  CK(cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost));
+  std::ofstream(std::string(dir) + "/" + name + ".bin", std::ios::binary).write(h.data(), bytes);
+}
+
+// DS_TIMING=1 prints where batched forwards spend their time (it synchronises after every group of ops).
+struct Laps {
+  bool on;
+  cudaStream_t s;
+  double t = 0;
+  std::vector<std::pair<const char*, double>> v;
+  Laps(bool on, cudaStream_t s) : on(on), s(s) { if (on) cudaStreamSynchronize(s), t = now(); }
+  void operator()(const char* n) {
+    if (!on) return;
+    cudaStreamSynchronize(s);
+    const double u = now();
+    auto it = std::find_if(v.begin(), v.end(), [&](auto& p) { return !strcmp(p.first, n); });
+    if (it == v.end()) v.push_back({n, u - t}); else it->second += u - t;
+    t = u;
+  }
+  void print(int m) const {
+    if (!on) return;
+    double all = 0;
+    for (auto& p : v) all += p.second;
+    fprintf(stderr, "[timing] %d tokens, %.1f ms:", m, all * 1e3);
+    for (auto& p : v) fprintf(stderr, " %s %.1f", p.first, p.second * 1e3);
+    fprintf(stderr, "\n");
+  }
+};
+
+// ---- forward ----
+void ds_engine::forward(Rank& R, const Batch& b) {
+  const int m = b.tok.size(), tp = sh.tp, r = R.r;
+  cudaStream_t s = R.s;
+  std::copy(b.tok.begin(), b.tok.end(), R.p_tok);
+  std::copy(b.st.begin(), b.st.end(), R.p_st);
+  CK(cudaMemcpyAsync(R.tok, R.p_tok, m * sizeof(int), cudaMemcpyHostToDevice, s));
+  CK(cudaMemcpyAsync(R.st, R.p_st, m * sizeof(SeqTok), cudaMemcpyHostToDevice, s));
+
+  // Sum every rank's partial result in rank order, so all ranks compute identical bits. An event is
+  // used once per forward: a rank running ahead can then never re-record one a peer still waits on.
+  auto reduce = [&](int layer, int k) {
+    const float* parts[8];
+    for (int i = 0; i < tp; ++i) parts[i] = ranks[i]->part[k];
+    if (tp > 1) {
+      CK(cudaEventRecord(R.ev[layer * 2 + k], s));
+      gate->wait();
+      for (int i = 0; i < tp; ++i)
+        if (i != r) CK(cudaStreamWaitEvent(s, ranks[i]->ev[layer * 2 + k], 0));
+    }
+    all_reduce(parts, tp, R.y, (size_t)m * DIM, s);
+  };
+  auto dense = [&](bool f32, const QW& w, const uint8_t* a, const uint8_t* sa, void* out, int stride) {
+    mm_dense(f32, MMJob{w.w, w.s, a, sa, nullptr, out, w.n16, w.kb, m, stride}, s);
+  };
+
+  static const bool timing = getenv("DS_TIMING") != nullptr;
+  Laps lap(timing && r == 0, s);
+  float *pre = R.mix[1], *mixA = R.mix[0], *mixF = R.mix[1];
+  embed_tokens(R.embed, R.tok, m, R.h, pre, s);
+
+  EngramTable tb[2];
+  for (int i = 0; i < 2 && !cfg.no_engram; ++i)
+    if (R.L[ENG_LAYERS[i]].loaded) {
+      const size_t c = (size_t)m * ENG_COLS;
+      std::copy(b.erows[i].begin(), b.erows[i].end(), R.p_erows + i * c);
+      CK(cudaMemcpyAsync(R.erows + i * c, R.p_erows + i * c, c * 8, cudaMemcpyHostToDevice, s));
+      for (int k = 0; k < tp; ++k) tb[i].w[k] = ranks[k]->eng_w[i], tb[i].s[k] = ranks[k]->eng_s[i];
+      int64_t rows = 0;
+      for (int c2 = 0; c2 < ENG_COLS; ++c2) rows += kEngramPrimes[i][c2];
+      tb[i].part = (rows + tp - 1) / tp;
+    }
+
+  bool have_topk = false;
+  for (int l = lb; l < le; ++l) {
+    LayerW& L = R.L[l];
+    for (int i = 0; i < 2; ++i)
+      if (l == ENG_LAYERS[i] && !cfg.no_engram) {
+        engram_lookup(tb[i], R.erows + (size_t)i * m * ENG_COLS, m, R.ea, R.esa, s);
+        dense(false, L.eng_wkv, R.ea, R.esa, R.ekv, ENG_N);
+        engram_gate(R.h, R.ekv, L.eng_q, L.eng_k, m, s);
+        trace(R, "engram", l, R.h, false, (size_t)m * HC * DIM);
+        dump(R, "engram" + std::to_string(l), R.h, (size_t)m * HC * DIM * 2);
+      }
+
+    lap("engram");
+    // Attention
+    const int ratio = ratio_of(l), src = kv_src(l);
+    const float2* rope = R.rope[ratio ? 1 : 0];
+    hc_mix(R.h, m, L.hc_fn[0], L.hc_base[0], L.hc_scale[0], mixA, s);
+    lap("hc_mix");
+    hc_pre_norm(R.h, pre, MIX, m, L.attn_norm, R.x, R.a1, R.sa1, s);
+    lap("hc_pre");
+    dense(false, L.wq_a, R.a1, R.sa1, R.qa, QLORA);
+    dense(false, L.wkv, R.a1, R.sa1, R.kvr, HD);
+    norm_quant(R.qa, m, QLORA, L.q_norm, nullptr, R.aq, R.saq, s);
+    kv_post(R.kvr, L.kv_norm, R.st, m, RopeTab{rope}, R.win[l], ring, s);
+    dense(false, L.wq_b, R.aq, R.saq, R.q, sh.hl * HD);
+    lap("q,kv");
+    if (L.comp_wkv) {
+      fmm_bf16(R.x, m, DIM, L.comp_wkv, HD, R.ckv, ratio == 1, s);
+      if (ratio == 2) fmm_bf16(R.x, m, DIM, L.comp_wgate, HD, R.cscore, false, s);
+      compress(CompArgs{R.ckv, ratio == 2 ? R.cscore : nullptr, L.comp_norm, L.idx_wk, L.idx_knorm, R.st, rope,
+                        R.comp_state[src], R.comp[src], R.keys[src], m, clen[src], ratio}, s);
+    }
+    lap("compress");
+    if (L.idx_wq_b.w) {
+      // With at most IDX_TOPK visible positions every one is selected, so scoring is pointless.
+      have_topk = b.max_visible[ratio] > IDX_TOPK;
+      if (have_topk) {
+        const int vis = b.max_visible[ratio];
+        const bool cands = b.max_visible[1] > CAND_BLOCKS * CAND_SIZE;
+        dense(false, L.idx_wq_b, R.aq, R.saq, R.iq, IDX_H * IDX_D);
+        fmm_bf16(R.x, m, DIM, L.idx_wproj, IDX_H, R.wproj, true, s);
+        index_topk(IndexArgs{R.iq, R.wproj, R.keys[src], R.st, rope, R.scores, R.cand, R.topk, m, clen[src], ratio,
+                             pad8(vis), (clen[3] / CAND_SIZE + 31) / 32,
+                             l == CAND_SRC && cands ? 1 : l > CAND_SRC && cands ? 2 : 0}, s);
+      }
+    }
+    dump(R, "x" + std::to_string(l), R.x, (size_t)m * DIM * 2);
+    dump(R, "wq_a" + std::to_string(l), R.qa, (size_t)m * QLORA * 2);
+    dump(R, "wkv" + std::to_string(l), R.kvr, (size_t)m * HD * 2);
+    dump(R, "wq_b" + std::to_string(l), R.q, (size_t)m * sh.hl * HD * 2);
+    lap("index");
+    attention(AttnArgs{R.q, R.win[l], ratio ? R.comp[src] : nullptr, have_topk ? R.topk : nullptr, L.sink, R.st, rope,
+                       R.ao, R.sao, m, sh.hl, ring, ratio ? clen[src] : 0, ratio}, s);
+    lap("attention");
+    dump(R, "win" + std::to_string(l), R.win[l], (size_t)std::min(m, ring) * HD * 2);
+    if (ratio) dump(R, "comp" + std::to_string(l), R.comp[src], (size_t)m / ratio * HD * 2);
+    dump(R, "ao" + std::to_string(l), R.ao, (size_t)m * sh.hl * HD);
+    dump(R, "sao" + std::to_string(l), R.sao, (size_t)m * sh.hl * HD / 32);
+    if (sh.gl == 1) {
+      dense(false, L.wo_a, R.ao, R.sao, R.o1, OLORA);
+    } else {
+      const int kb = L.wo_a.kb, n16 = OLORA / 16;
+      MMJob j[8];
+      for (int g = 0; g < sh.gl; ++g)
+        j[g] = {L.wo_a.w + (size_t)g * OLORA * kb * 32, L.wo_a.s + (size_t)g * OLORA * kb, R.ao + (size_t)g * m * kb * 32,
+                R.sao + (size_t)g * m * kb, nullptr, R.o1 + g * OLORA, n16, kb, m, sh.gl * OLORA};
+      for (int g = 0; g < sh.gl; ++g) mm_dense(false, j[g], s);
+    }
+    dump(R, "o1" + std::to_string(l), R.o1, (size_t)m * sh.gl * OLORA * 2);
+    quant_rows(R.o1, m, sh.gl * OLORA, R.a2, R.sa2, s);
+    dense(true, L.wo_b, R.a2, R.sa2, R.part[0], DIM);
+    lap("wo");
+    reduce(l, 0);
+    trace(R, "attn", l, R.y, false, (size_t)m * DIM);
+    dump(R, "attn" + std::to_string(l), R.y, (size_t)m * DIM * 2);
+    hc_post(R.h, mixA, R.y, m, s);
+    lap("reduce,post");
+
+    // Experts
+    hc_mix(R.h, m, L.hc_fn[1], L.hc_base[1], L.hc_scale[1], mixF, s);
+    lap("hc_mix");
+    hc_pre_norm(R.h, mixA, MIX, m, L.ffn_norm, R.x, R.a1, R.sa1, s);
+    lap("hc_pre");
+    pre = mixF;
+    fmm_bf16(R.x, m, DIM, L.gate, EXPERTS, R.glog, false, s);
+    gate_topk(R.glog, L.gate_bias, L.gate_bias_other, R.tok, m, R.ridx, R.rwt, s);
+    CK(cudaMemcpyAsync(R.p_ridx, R.ridx, (size_t)m * TOPK * sizeof(int), cudaMemcpyDeviceToHost, s));
+    CK(cudaStreamSynchronize(s));
+
+    lap("gate");
+    // Group tokens by expert; each expert's slots start on a multiple of 8.
+    const int il = sh.il, ikb = il / 32;
+    int cnt[EXPERTS] = {}, start[EXPERTS + 1];
+    for (int i = 0; i < m * TOPK; ++i) ++cnt[R.p_ridx[i]];
+    start[0] = 0;
+    for (int e = 0; e < EXPERTS; ++e) start[e + 1] = start[e] + pad8(cnt[e]);
+    const int slots = start[EXPERTS];
+    std::fill(R.p_col, R.p_col + slots, -1);
+    std::fill(R.p_wsel, R.p_wsel + slots, -1);
+    int at[EXPERTS];
+    std::copy(start, start + EXPERTS, at);
+    for (int t = 0; t < m; ++t) {
+      int* ts = R.p_tokslot + t * TOPK;
+      for (int k = 0; k < TOPK; ++k) {
+        int e = R.p_ridx[t * TOPK + k], sl = at[e]++;
+        R.p_col[sl] = t;
+        R.p_wsel[sl] = t * TOPK + k;
+        ts[k] = sl;
+      }
+      std::sort(ts, ts + TOPK);
+    }
+    CK(cudaMemcpyAsync(R.col, R.p_col, slots * sizeof(int), cudaMemcpyHostToDevice, s));
+    CK(cudaMemcpyAsync(R.wsel, R.p_wsel, slots * sizeof(int), cudaMemcpyHostToDevice, s));
+    CK(cudaMemcpyAsync(R.tokslot, R.p_tokslot, (size_t)m * TOPK * sizeof(int), cudaMemcpyHostToDevice, s));
+    MMJob up[2 * EXPERTS], down[EXPERTS];
+    int ne = 0;
+    for (int e = 0; e < EXPERTS; ++e) {
+      if (!cnt[e]) continue;
+      const int s0 = start[e], n = pad8(cnt[e]);
+      for (int i = 0; i < 2; ++i) {
+        const int w = i * 2;
+        up[ne * 2 + i] = {L.ex[w].w + e * L.ex_w[w], L.ex[w].s + e * L.ex_s[w], R.a1, R.sa1, R.col + s0,
+                          (i ? R.u : R.g) + (size_t)s0 * il, L.ex[w].n16, L.ex[w].kb, n, il};
+      }
+      down[ne++] = {L.ex[1].w + e * L.ex_w[1], L.ex[1].s + e * L.ex_s[1], R.ae + (size_t)s0 * il,
+                    R.sae + (size_t)s0 * pad8(ikb), nullptr, R.ex + (size_t)s0 * DIM, L.ex[1].n16, L.ex[1].kb, n, DIM};
+    }
+    lap("group");
+    mm_run(true, false, up, ne * 2, R.jobs, R.offs, R.p_jobs, R.p_offs, s);
+    swiglu_quant(R.g, R.u, R.rwt, R.wsel, slots, il, R.ae, R.sae, s);
+    lap("experts in");
+    mm_run(true, true, down, ne, R.jobs + 2 * EXPERTS, R.offs + 2 * EXPERTS, R.p_jobs + 2 * EXPERTS,
+           R.p_offs + 2 * EXPERTS, s);
+    lap("experts out");
+    dense(false, L.sh[0], R.a1, R.sa1, R.g, il);
+    dense(false, L.sh[2], R.a1, R.sa1, R.u, il);
+    swiglu_quant(R.g, R.u, nullptr, nullptr, m, il, R.ae, R.sae, s);
+    dense(true, L.sh[1], R.ae, R.sae, R.shout, DIM);
+    moe_sum(R.ex, R.tokslot, R.shout, m, R.part[1], s);
+    lap("shared,sum");
+    reduce(l, 1);
+    trace(R, "moe", l, R.y, false, (size_t)m * DIM);
+    dump(R, "moe" + std::to_string(l), R.y, (size_t)m * DIM * 2);
+    hc_post(R.h, mixF, R.y, m, s);
+    lap("reduce,post");
+    trace(R, "stream", l, R.h, false, (size_t)m * HC * DIM);
+    dump(R, "h" + std::to_string(l), R.h, (size_t)m * HC * DIM * 2);
+    dump(R, "p" + std::to_string(l), pre, (size_t)m * MIX * 4);
+    dump(R, "e" + std::to_string(l), R.ridx, (size_t)m * TOPK * 4);
+  }
+
+  lap.print(m);
+  const int no = b.out_rows.size();
+  if (no) {
+    for (int i = 0; i < no; ++i) {
+      const size_t t = b.out_rows[i];
+      hc_pre_norm(R.h + t * HC * DIM, pre + t * MIX, MIX, 1, R.norm, R.x + (size_t)i * DIM, nullptr, nullptr, s);
+    }
+    fmm_bf16(R.x, no, DIM, R.head, sh.vl, R.logits, false, s);
+    argmax_rows(R.logits, no, sh.vl, R.best_v, R.best_i, s);
+    CK(cudaMemcpyAsync(R.p_best_v, R.best_v, no * 4, cudaMemcpyDeviceToHost, s));
+    CK(cudaMemcpyAsync(R.p_best_i, R.best_i, no * 4, cudaMemcpyDeviceToHost, s));
+    if (b.want_logits)
+      CK(cudaMemcpyAsync(R.p_logits, R.logits, (size_t)no * sh.vl * 4, cudaMemcpyDeviceToHost, s));
+  }
+  CK(cudaStreamSynchronize(s));
+}
+
+void ds_engine::setup_fused(Rank& R) {
+  int sms = 0;
+  CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, R.gpu));
+  R.dec_blocks = std::min(sms, DEC_NB_MAX);
+  R.dec = R.alloc<DecShared>(1);
+  CK(cudaMemset(R.dec, 0, sizeof(DecShared)));
+  R.p_dec_best = R.pin<float>(DEC_NB_MAX), R.p_dec_best_i = R.pin<int>(DEC_NB_MAX);
+  std::vector<DecLayer> v(LAYERS);
+  for (int l = lb; l < le; ++l) {
+    const LayerW& L = R.L[l];
+    DecLayer& d = v[l];
+    d = {};
+    d.attn_norm = L.attn_norm, d.ffn_norm = L.ffn_norm, d.q_norm = L.q_norm, d.kv_norm = L.kv_norm, d.gate = L.gate;
+    d.gate_bias = L.gate_bias, d.gate_bias_other = L.gate_bias_other, d.sink = L.sink;
+    for (int i = 0; i < 2; ++i) d.hc_fn[i] = L.hc_fn[i], d.hc_base[i] = L.hc_base[i], d.hc_scale[i] = L.hc_scale[i];
+    d.wq_a = L.wq_a.w, d.wq_a_s = L.wq_a.s, d.wkv = L.wkv.w, d.wkv_s = L.wkv.s, d.wq_b = L.wq_b.w, d.wq_b_s = L.wq_b.s;
+    d.wo_a = L.wo_a.w, d.wo_a_s = L.wo_a.s, d.wo_b = L.wo_b.w, d.wo_b_s = L.wo_b.s;
+    for (int i = 0; i < 3; ++i) {
+      d.sh[i] = L.sh[i].w, d.sh_s[i] = L.sh[i].s, d.ex[i] = L.ex[i].w, d.ex_s[i] = L.ex[i].s;
+      d.ex_w_bytes[i] = L.ex_w[i], d.ex_s_bytes[i] = L.ex_s[i];
+    }
+    d.comp_wkv = L.comp_wkv, d.comp_wgate = L.comp_wgate, d.comp_norm = L.comp_norm;
+    d.idx_wk = L.idx_wk, d.idx_knorm = L.idx_knorm, d.idx_wproj = L.idx_wproj;
+    d.idx_wq_b = L.idx_wq_b.w, d.idx_wq_b_s = L.idx_wq_b.s;
+    d.eng_wkv = L.eng_wkv.w, d.eng_wkv_s = L.eng_wkv.s, d.eng_q = L.eng_q, d.eng_k = L.eng_k;
+    d.eng_id = -1;
+    for (int i = 0; i < 2 && !cfg.no_engram; ++i)
+      if (l == ENG_LAYERS[i]) {
+        d.eng_id = i;
+        int64_t rows = 0;
+        for (int64_t p : kEngramPrimes[i]) rows += p;
+        d.eng.part = (rows + sh.tp - 1) / sh.tp;
+        for (int k = 0; k < sh.tp; ++k) d.eng.w[k] = ranks[k]->eng_w[i], d.eng.s[k] = ranks[k]->eng_s[i];
+      }
+    d.ratio = ratio_of(l);
+    d.rope = R.rope[d.ratio ? 1 : 0];
+    d.win = R.win[l];
+    if (d.ratio) {
+      const int k = kv_src(l);
+      d.comp = R.comp[k], d.keys = R.keys[k], d.comp_state = R.comp_state[k], d.clen = clen[k];
+    }
+  }
+  R.dec_layers = R.alloc<DecLayer>(LAYERS);
+  CK(cudaMemcpy(R.dec_layers, v.data(), LAYERS * sizeof(DecLayer), cudaMemcpyHostToDevice));
+}
+
+void ds_engine::forward_one(Rank& R, const Batch& b) {
+  DecArgs a{};
+  a.L = R.dec_layers;
+  for (int k = 0; k < sh.tp; ++k) a.peer[k] = ranks[k]->dec;
+  a.embed = R.embed, a.norm = R.norm, a.head = R.head;
+  if (!cfg.no_engram)
+    for (int i = 0; i < 2; ++i) std::copy(b.erows[i].begin(), b.erows[i].end(), a.erows[i]);
+  a.best = R.p_dec_best, a.best_i = R.p_dec_best_i;
+  a.idx_scores = R.scores, a.idx_cand = R.cand, a.logits = b.want_logits ? R.logits : nullptr;
+  a.rank = R.r, a.tp = sh.tp, a.hl = sh.hl, a.gl = sh.gl, a.il = sh.il, a.vl = sh.vl, a.ring = ring, a.lb = lb, a.le = le;
+  a.cand_words = (clen[3] / CAND_SIZE + 31) / 32;
+  a.tok = b.tok[0], a.seq = b.st[0].seq, a.pos = b.st[0].pos, a.blocks = R.dec_blocks, a.step = dec_step;
+#ifdef DS_PROFILE
+  CK(cudaMemset(R.dec->lap, 0, sizeof R.dec->lap));
+#endif
+  decode_fused(a, R.s);
+  if (b.want_logits) CK(cudaMemcpyAsync(R.p_logits, R.logits, (size_t)sh.vl * 4, cudaMemcpyDeviceToHost, R.s));
+  CK(cudaStreamSynchronize(R.s));
+#ifdef DS_PROFILE
+  if (R.r == 0 && b.st[0].pos % 64 == 40) {
+    auto s = std::make_unique<DecShared>();
+    CK(cudaMemcpy(s.get(), R.dec, sizeof(DecShared), cudaMemcpyDeviceToHost));
+    static const int order[] = {12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    double work[DEC_BAR] = {}, idle[DEC_BAR] = {};
+    long long prev = 0, first = 0;
+    for (int l = lb; l < le; ++l)
+      for (int k : order) {
+        const long long *t = s->clock[l][k];
+        if (t[0] <= prev) continue;  // barrier not used in this step
+        if (prev) work[k] += t[0] - prev, idle[k] += t[1] - t[0];
+        else first = t[0];
+        prev = t[1];
+      }
+    int mhz = 0;
+    CK(cudaDeviceGetAttribute(&mhz, cudaDevAttrClockRate, R.gpu));
+    const double us = 1000.0 / mhz;
+    fprintf(stderr, "[profile] pos %d, total %.0f us (block 0; work before / wait at each barrier, summed over layers)\n",
+            b.st[0].pos, (prev - first) * us);
+    static const char* names[] = {"(other)", "mix_project", "collapse", "quant x", "gemv wq_a", "q norm+quant", "gemv wq_b", "xbarrier",
+                                  "absorb", "gate dots", "gemv shared", "route", "gemv expert in", "swiglu", "gemv expert out", "attn scores", "attn values", "x: fence", "x: own blocks", "x: peers", "absorb: loads", "route: loads"};
+    for (int i = 0; i < 22; ++i) fprintf(stderr, "  %-16s %7.1f us\n", names[i], s->lap[i] * us);
+    CK(cudaMemset(R.dec->lap, 0, sizeof R.dec->lap));
+    for (int k : order) if (work[k] > 0) fprintf(stderr, "  barrier %2d: work %7.1f us  wait %7.1f us\n", k, work[k] * us, idle[k] * us);
+  }
+#endif
+  R.p_best_v[0] = -INFINITY;
+  for (int i = 0; i < R.dec_blocks; ++i)
+    if (R.p_dec_best[i] > R.p_best_v[0] || (R.p_dec_best[i] == R.p_best_v[0] && R.p_dec_best_i[i] < R.p_best_i[0]))
+      R.p_best_v[0] = R.p_dec_best[i], R.p_best_i[0] = R.p_dec_best_i[i];
+  if (!std::isfinite(R.p_best_v[0])) {
+    unsigned e = 0;
+    CK(cudaMemcpy(&e, &R.dec->error, 4, cudaMemcpyDeviceToHost));
+    throw std::runtime_error(e ? "fused decode timed out at a barrier" : "fused decode produced no finite logit");
+  }
+}
+
+void ds_engine::each_rank(const std::function<void(Rank&)>& f) {
+  std::mutex mu;
+  std::string err;
+  auto body = [&](int r) {
+    try {
+      CK(cudaSetDevice(ranks[r]->gpu));
+      f(*ranks[r]);
+    } catch (const std::exception& e) {
+      std::lock_guard<std::mutex> g(mu);
+      if (err.empty() || err.find("another GPU") == 0) err = e.what();
+      gate->failed = true;
+    }
+  };
+  workers->run(body);
+  if (!err.empty()) throw std::runtime_error(err);
+}
+
+void ds_engine::run(Batch& b, int* best, float* logits) {
+  const int m = b.tok.size();
+  for (int i = 0; i < m; ++i) {
+    auto& h = hist[b.st[i].seq];
+    h.resize(b.st[i].pos);
+    h.push_back(token_map[b.tok[i]]);
+    b.max_visible[1] = std::max(b.max_visible[1], b.st[i].pos + 1);
+  }
+  b.max_visible[2] = b.max_visible[1] / 2;
+  for (int k = 0; k < 2 && !cfg.no_engram; ++k) {
+    b.erows[k].resize((size_t)m * ENG_COLS);
+    for (int i = 0; i < m; ++i) {
+      const auto& h = hist[b.st[i].seq];
+      const int p = b.st[i].pos;
+      auto tok = [&](int back) { return (int64_t)(p >= back ? h[p - back] : kEngramPadId); };
+      int64_t roll = tok(0) * kEngramMult[k][0], off = 0;
+      for (int n = 1; n < 4; ++n) {
+        roll ^= tok(n) * kEngramMult[k][n];
+        for (int c = 0; c < 8; ++c) {
+          const int64_t prime = kEngramPrimes[k][(n - 1) * 8 + c];
+          b.erows[k][(size_t)i * ENG_COLS + (n - 1) * 8 + c] = roll % prime + off;
+          off += prime;
+        }
+      }
+    }
+  }
+  const bool one = fused && m == 1;
+  if (one) ++dec_step;
+  each_rank([&](Rank& R) { one ? forward_one(R, b) : forward(R, b); });
+  for (size_t i = 0; i < b.out_rows.size(); ++i) {
+    float v = -INFINITY;
+    for (auto& R : ranks) {
+      if (R->p_best_v[i] > v) v = R->p_best_v[i], best[i] = R->p_best_i[i] + R->r * sh.vl;
+      if (logits) memcpy(logits + i * VOCAB + (size_t)R->r * sh.vl, R->p_logits + i * sh.vl, sh.vl * 4);
+    }
+    if (!std::isfinite(v)) throw std::runtime_error("non-finite logits");
+  }
+}
+
+// ---- construction ----
+static std::vector<float2> rope_table(int n, bool yarn) {
+  const double base = yarn ? 160000 : 10000;
+  float f[RD / 2];
+  for (int i = 0; i < RD / 2; ++i) f[i] = 1.0f / powf((float)base, (float)(2 * i) / RD);
+  if (yarn) {
+    auto dim = [&](double rot) { return RD * std::log(65536.0 / (rot * 2 * M_PI)) / (2 * std::log(base)); };
+    const double low = std::max(std::floor(dim(32)), 0.0), high = std::min(std::ceil(dim(1)), RD - 1.0);
+    for (int i = 0; i < RD / 2; ++i) {
+      float ramp = std::min(std::max(((float)i - (float)low) / (float)std::max(high - low, 1e-3), 0.f), 1.f);
+      float smooth = 1.f - ramp;
+      f[i] = f[i] / 16.f * (1.f - smooth) + f[i] * smooth;
+    }
+  }
+  std::vector<float2> t((size_t)n * RD / 2);
+  for (int p = 0; p < n; ++p)
+    for (int i = 0; i < RD / 2; ++i) {
+      float a = (float)p * f[i];
+      t[(size_t)p * RD / 2 + i] = {cosf(a), sinf(a)};
+    }
+  return t;
+}
+
+void ds_engine::alloc_buffers(Rank& R) {
+  const size_t m = max_m, sl = max_slots, q = cfg.max_seqs, il = sh.il;
+  for (int l = lb; l < le; ++l) R.win[l] = R.alloc<bf16>(q * ring * HD);
+  for (int i = 0; i < 4; ++i) {
+    if (KV_SRC[i] < lb || KV_SRC[i] >= le) continue;
+    R.comp[i] = R.alloc<bf16>(q * clen[i] * HD);
+    R.keys[i] = R.alloc<bf16>(q * clen[i] * IDX_D);
+    R.comp_state[i] = R.alloc<float>(q * 2 * HD);
+  }
+  for (int i = 0; i < 2; ++i) {
+    auto t = rope_table(cfg.max_seq_len, i);
+    R.rope[i] = R.alloc<float2>(t.size());
+    CK(cudaMemcpy(R.rope[i], t.data(), t.size() * sizeof(float2), cudaMemcpyHostToDevice));
+  }
+  R.tok = R.alloc<int>(m), R.st = R.alloc<SeqTok>(m);
+  R.h = R.alloc<bf16>(m * HC * DIM), R.x = R.alloc<bf16>(m * DIM), R.y = R.alloc<bf16>(m * DIM);
+  R.a1 = R.alloc<uint8_t>(m * DIM), R.sa1 = R.alloc<uint8_t>(m * DIM / 32);
+  R.qa = R.alloc<bf16>(m * QLORA), R.kvr = R.alloc<bf16>(m * HD);
+  R.aq = R.alloc<uint8_t>(m * QLORA), R.saq = R.alloc<uint8_t>(m * QLORA / 32);
+  R.q = R.alloc<bf16>(m * sh.hl * HD);
+  R.ao = R.alloc<uint8_t>(m * sh.hl * HD), R.sao = R.alloc<uint8_t>(m * sh.hl * HD / 32);
+  R.o1 = R.alloc<bf16>(m * sh.gl * OLORA);
+  R.a2 = R.alloc<uint8_t>(m * sh.gl * OLORA), R.sa2 = R.alloc<uint8_t>(m * sh.gl * OLORA / 32);
+  for (int i = 0; i < 2; ++i) R.mix[i] = R.alloc<float>(m * MIX), R.part[i] = R.alloc<float>(m * DIM);
+  R.ckv = R.alloc<float>(m * HD), R.cscore = R.alloc<float>(m * HD);
+  R.iq = R.alloc<bf16>(m * IDX_H * IDX_D), R.wproj = R.alloc<float>(m * IDX_H);
+  R.topk = R.alloc<int>(m * IDX_TOPK), R.scores = R.alloc<float>(m * pad8(cfg.max_seq_len));
+  R.cand = R.alloc<uint32_t>(m * ((clen[3] / CAND_SIZE + 31) / 32 + 1));
+  R.glog = R.alloc<float>(m * EXPERTS), R.ridx = R.alloc<int>(m * TOPK), R.rwt = R.alloc<float>(m * TOPK);
+  R.col = R.alloc<int>(sl), R.wsel = R.alloc<int>(sl), R.tokslot = R.alloc<int>(m * TOPK);
+  R.g = R.alloc<bf16>(sl * il), R.u = R.alloc<bf16>(sl * il);
+  R.ae = R.alloc<uint8_t>(sl * il), R.sae = R.alloc<uint8_t>(sl * pad8(il / 32));
+  R.ex = R.alloc<float>(sl * DIM), R.shout = R.alloc<float>(m * DIM);
+  R.logits = R.alloc<float>((size_t)max_out * sh.vl), R.best_v = R.alloc<float>(max_out), R.best_i = R.alloc<int>(max_out);
+  R.jobs = R.alloc<MMJob>(3 * EXPERTS), R.offs = R.alloc<int>(3 * EXPERTS);
+  if (!cfg.no_engram) {
+    R.ekv = R.alloc<bf16>(m * ENG_N);
+    R.ea = R.alloc<uint8_t>(m * ENG_K), R.esa = R.alloc<uint8_t>(m * ENG_K / 32);
+    R.erows = R.alloc<int64_t>(2 * m * ENG_COLS), R.p_erows = R.pin<int64_t>(2 * m * ENG_COLS);
+  }
+  R.p_tok = R.pin<int>(m), R.p_st = R.pin<SeqTok>(m), R.p_ridx = R.pin<int>(m * TOPK);
+  R.p_col = R.pin<int>(sl), R.p_wsel = R.pin<int>(sl), R.p_tokslot = R.pin<int>(m * TOPK);
+  R.p_jobs = R.pin<MMJob>(3 * EXPERTS), R.p_offs = R.pin<int>(3 * EXPERTS);
+  R.p_best_v = R.pin<float>(max_out), R.p_best_i = R.pin<int>(max_out);
+  R.p_logits = R.pin<float>((size_t)max_out * sh.vl);
+  R.ev.resize(LAYERS * 2);
+  for (auto& e : R.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+}
+
+void ds_engine::create(const ds_engine_config& c) {
+  const double t0 = now();
+  cfg = c;
+  if (!c.model_dir) throw std::invalid_argument("model_dir is required");
+  model_dir = c.model_dir;
+  if (!cfg.num_gpus) {
+    cfg.num_gpus = 4;
+    for (int i = 0; i < 4; ++i) cfg.gpus[i] = i;
+  }
+  if (!cfg.max_seqs) cfg.max_seqs = 4;
+  if (!cfg.max_seq_len) cfg.max_seq_len = 65536;
+  if (!cfg.max_batch_tokens) cfg.max_batch_tokens = 4096;
+  if (!cfg.layer_end) cfg.layer_end = LAYERS;
+  if (cfg.num_gpus != 1 && cfg.num_gpus != 2 && cfg.num_gpus != 4) throw std::invalid_argument("num_gpus must be 1, 2 or 4");
+  if (cfg.max_seqs < 1 || cfg.max_seq_len < 256 || cfg.max_seq_len > 1048576 || cfg.max_batch_tokens < cfg.max_seqs)
+    throw std::invalid_argument("bad capacity in config");
+  if (cfg.layer_begin < 0 || cfg.layer_end > LAYERS || cfg.layer_begin >= cfg.layer_end)
+    throw std::invalid_argument("bad layer range");
+  cfg.max_seq_len = (cfg.max_seq_len + 63) & ~63;
+  sh = Shape(cfg.num_gpus);
+  lb = cfg.layer_begin, le = cfg.layer_end;
+  if (lb > 2 && kv_src(lb) >= 0 && KV_SRC[kv_src(lb)] != lb) throw std::invalid_argument("layer_begin must own its compressed KV");
+  max_m = cfg.max_batch_tokens;
+  max_slots = max_m * TOPK + 7 * EXPERTS;
+  max_out = cfg.max_seqs;
+  for (ring = 256; ring < max_m + WIN; ring *= 2) {}
+  for (int i = 0; i < 4; ++i) clen[i] = cfg.max_seq_len / ratio_of(KV_SRC[i]);
+
+  if (c.token_map) token_map_path = c.token_map;
+  else {
+    Dl_info di;
+    if (!dladdr((void*)&ds_engine_create, &di)) throw std::runtime_error("cannot locate the library");
+    std::string p = di.dli_fname;
+    token_map_path = p.substr(0, p.rfind('/') == std::string::npos ? 0 : p.rfind('/') + 1) + "tables/token_map.bin";
+  }
+  token_map.resize(VOCAB);
+  std::ifstream f(token_map_path, std::ios::binary);
+  if (!f.read((char*)token_map.data(), VOCAB * 4)) throw std::runtime_error("cannot read " + token_map_path);
+  hist.resize(cfg.max_seqs);
+
+  gate = std::make_unique<Gate>(sh.tp);
+  workers = std::make_unique<Workers>(sh.tp);
+  for (int r = 0; r < sh.tp; ++r) {
+    ranks.push_back(std::make_unique<Rank>());
+    ranks[r]->r = r;
+    ranks[r]->gpu = cfg.gpus[r];
+  }
+  each_rank([&](Rank& R) {
+    for (auto& P : ranks)
+      if (P->r != R.r) {
+        int ok = 0;
+        CK(cudaDeviceCanAccessPeer(&ok, R.gpu, P->gpu));
+        if (!ok) throw std::runtime_error("GPUs cannot access each other's memory");
+        cudaError_t e = cudaDeviceEnablePeerAccess(P->gpu, 0);
+        if (e != cudaErrorPeerAccessAlreadyEnabled) CK(e);
+      }
+    CK(cudaStreamCreateWithFlags(&R.s, cudaStreamNonBlocking));
+  });
+  load_weights();
+  each_rank([&](Rank& R) { alloc_buffers(R); });
+  if (sh.tp > 1 && !getenv("DS_NO_FUSED")) {
+    each_rank([&](Rank& R) { setup_fused(R); });
+    fused = true;
+  }
+  stats.load_seconds = now() - t0;
+}
+
+ds_engine::~ds_engine() {
+  for (auto& R : ranks) {
+    if (cudaSetDevice(R->gpu) != cudaSuccess) continue;
+    if (R->s) cudaStreamSynchronize(R->s);
+    for (auto e : R->ev) cudaEventDestroy(e);
+    for (void* p : R->dev) cudaFree(p);
+    for (void* p : R->host) cudaFreeHost(p);
+    if (R->s) cudaStreamDestroy(R->s);
+  }
+}
+
+// ---- C ABI ----
+template <class F>
+static int32_t guarded(ds_engine* e, F f) {
+  if (!e) return DS_ENGINE_ERR_ARG;
+  if (e->dead) return DS_ENGINE_ERR_RUNTIME;
+  try {
+    return f();
+  } catch (const std::exception& x) {
+    e->error = x.what();
+    e->dead = true;
+    return DS_ENGINE_ERR_RUNTIME;
+  }
+}
+static int32_t bad(ds_engine* e, int32_t code, const char* why) {
+  e->error = why;
+  return code;
+}
+
+extern "C" {
+
+uint32_t ds_engine_abi_version(void) { return DS_ENGINE_ABI_VERSION; }
+
+ds_engine* ds_engine_create(const ds_engine_config* c, char* err, size_t n) {
+  auto e = std::make_unique<ds_engine>();
+  try {
+    if (!c || c->struct_size != sizeof(ds_engine_config)) throw std::invalid_argument("config struct_size mismatch");
+    e->create(*c);
+    return e.release();
+  } catch (const std::exception& x) {
+    if (err && n) snprintf(err, n, "%s", x.what());
+    return nullptr;
+  }
+}
+void ds_engine_destroy(ds_engine* e) { delete e; }
+int32_t ds_engine_vocab_size(const ds_engine*) { return VOCAB; }
+
+int32_t ds_engine_prefill(ds_engine* e, int32_t seq, const int32_t* tokens, int32_t n, int32_t* next, float* logits) {
+  return guarded(e, [&]() -> int32_t {
+    if (seq < 0 || seq >= e->cfg.max_seqs || n < 1 || !tokens || !next) return bad(e, DS_ENGINE_ERR_ARG, "bad argument");
+    for (int i = 0; i < n; ++i)
+      if (tokens[i] < 0 || tokens[i] >= VOCAB) return bad(e, DS_ENGINE_ERR_ARG, "token id out of range");
+    const int p0 = e->hist[seq].size();
+    if (n > e->cfg.max_seq_len - p0) return bad(e, DS_ENGINE_ERR_CAPACITY, "sequence too long");
+    const double t0 = now();
+    for (int i = 0; i < n; i += e->max_m) {
+      Batch b;
+      const int c = std::min(n - i, e->max_m);
+      b.tok.assign(tokens + i, tokens + i + c);
+      for (int k = 0; k < c; ++k) b.st.push_back({seq, p0 + i + k});
+      const bool last = i + c == n;
+      if (last) b.out_rows = {c - 1};
+      b.want_logits = last && logits;
+      e->run(b, next, b.want_logits ? logits : nullptr);
+    }
+    e->stats.prefill_seconds += now() - t0;
+    e->stats.prefill_tokens += n;
+    return DS_ENGINE_OK;
+  });
+}
+
+int32_t ds_engine_decode_step(ds_engine* e, int32_t n, const int32_t* seqs, const int32_t* tokens, int32_t* next,
+                              float* logits) {
+  return guarded(e, [&]() -> int32_t {
+    if (n < 1 || n > e->cfg.max_seqs || !seqs || !tokens || !next) return bad(e, DS_ENGINE_ERR_ARG, "bad argument");
+    Batch b;
+    std::vector<bool> seen(e->cfg.max_seqs);
+    for (int i = 0; i < n; ++i) {
+      if (seqs[i] < 0 || seqs[i] >= e->cfg.max_seqs || seen[seqs[i]] || tokens[i] < 0 || tokens[i] >= VOCAB)
+        return bad(e, DS_ENGINE_ERR_ARG, "bad sequence or token");
+      seen[seqs[i]] = true;
+      const int p = e->hist[seqs[i]].size();
+      if (p >= e->cfg.max_seq_len) return bad(e, DS_ENGINE_ERR_CAPACITY, "sequence too long");
+      b.tok.push_back(tokens[i]);
+      b.st.push_back({seqs[i], p});
+      b.out_rows.push_back(i);
+    }
+    b.want_logits = logits != nullptr;
+    const double t0 = now();
+    e->run(b, next, logits);
+    e->stats.decode_seconds += now() - t0;
+    e->stats.decode_tokens += n;
+    return DS_ENGINE_OK;
+  });
+}
+
+int32_t ds_engine_seq_len(const ds_engine* e, int32_t seq) {
+  return e && seq >= 0 && seq < e->cfg.max_seqs ? (int32_t)e->hist[seq].size() : DS_ENGINE_ERR_ARG;
+}
+int32_t ds_engine_seq_reset(ds_engine* e, int32_t seq) {
+  if (!e || seq < 0 || seq >= e->cfg.max_seqs) return DS_ENGINE_ERR_ARG;
+  e->hist[seq].clear();
+  return DS_ENGINE_OK;
+}
+void ds_engine_get_stats(const ds_engine* e, ds_engine_stats* out) { if (e && out) *out = e->stats; }
+const char* ds_engine_last_error(const ds_engine* e) { return e ? e->error.c_str() : "no engine"; }
+
+}  // extern "C"
