@@ -2,16 +2,12 @@
 /// own scheduler (tick.blood) and the CUDA kernel plugins around them.
 Package {
     name: "dshost"
-    toolchain: "0.0.26"
     entry: "dshost.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "dstok", source: .Path { path: "../tokenizer" }, caps: [.Env, .Fs, .Stdio], allow_ffi: true }
     ]
-    grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-    ]
+    test_deps: [Dep { name: "dscore", source: .Path { path: "../core" }, caps: [.Fs, .Stdio, .Env] }]
     ffi: Ffi {
         symbols: [
             "dlopen", "dlsym", "dlclose", "dlerror",

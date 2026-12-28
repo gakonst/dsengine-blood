@@ -1,0 +1,217 @@
+/// The bridge from scheduler plans to kernel plans. The second test runs the kernels' own
+/// cache code; hot.sh builds it and names it in DS_TEST_KERNEL_ROWS.
+namespace dshost
+
+priv fn header_of(p: dscore.batch_plan.DsBatchPlan) -> DsBatchPlan {
+    DsBatchPlan {
+        batch_id: p.batch_id, step_id: p.step_id, phase: p.phase, num_tokens: p.num_tokens, num_seqs: p.num_seqs,
+        num_prefill_seqs: p.num_prefill_seqs, num_decode_seqs: p.num_decode_seqs, max_seq_len: p.max_seq_len,
+        max_kv_len: p.max_kv_len, draft_k: p.draft_k, swa_window: p.swa_window, kv_block_size: p.kv_block_size,
+        num_kv_blocks: p.num_kv_blocks, numa_node: p.numa_node, role: p.role, flags: p.flags, cuda_graph_key: p.cuda_graph_key,
+        token_ids_ptr: p.token_ids_ptr, positions_ptr: p.positions_ptr, cu_seqlens_q_ptr: p.cu_seqlens_q_ptr,
+        cu_seqlens_k_ptr: p.cu_seqlens_k_ptr, block_table_ptr: p.block_table_ptr, slot_mapping_ptr: p.slot_mapping_ptr,
+        swa_slot_mapping_ptr: p.swa_slot_mapping_ptr, swa_reinit_mask_ptr: p.swa_reinit_mask_ptr,
+    }
+}
+
+priv fn bound_at(base: u64) -> dscore.batch_plan.DeviceBindings {
+    dscore.batch_plan.DeviceBindings {
+        plan_arena: base, slab_arena: 0, indexer_topk: 0, moe_expert_ids: 0, moe_expert_weights: 0, stream: 0,
+    }
+}
+
+priv fn rings_of(b: dscore.batch_plan.PlanBuffer) -> Vec<u32> { [b.rows[i].slot for i in 0..b.num_rows.to_u64()] }
+
+test "a step is laid out as the kernels address it" {
+    let b = dscore.batch_plan.PlanBuffer.new(8, 4, 64)
+    b.begin(4, 2, 2)
+    // Slot 3 at positions 130 and 131, then slot 1 at position 5, fed by row 1 of the step before.
+    b.set_token(0, 40, 130, 7 * 128 + 2, 9 * 640 + 130)
+    b.set_token(1, 41, 131, 7 * 128 + 3, 9 * 640 + 131)
+    b.close_row(0, 2, 132)
+    b.set_token(2, -2, 5, 4 * 128 + 5, 2 * 640 + 5)
+    b.close_row(1, 3, 6)
+    b.set_block(0, 0, 6)
+    b.set_block(0, 1, 7)
+    b.set_block(1, 0, 4)
+    b.set_reinit(1)
+    b.bind(bound_at(0x1000), 0)
+    let p = header_of(b.plan)
+    p.num_tokens = 3
+    p.num_seqs = 2
+    p.num_decode_seqs = 2
+    p.phase = PHASE_DECODE
+    p.max_kv_len = 256
+    p.num_kv_blocks = 50
+    let shape = KernelShape { num_blocks: 50, max_seqs: 4, ring_tokens: 640 }
+    let k = KernelStep.build(p, b.words, 0x1000, [3, 1], [7, 5], shape, 0)?
+    // Rings 1 to 3, so slot 2 is an empty row in the middle.
+    assert k.row_of == [2, 0] && k.token_of == [2, 0, 1]
+    let pools = KernelPools { kv: [100, 200, 300, 400], index: [500, 600, 700, 800], swa: 1 << 40, swa_pos: 1 << 30 }
+    let two = k.layer_plan(14, 0, pools)
+    assert two.num_seqs == 3 && two.kv_block_size == 64 && two.max_kv_len == 128 && two.kv_pool_base_ptr == 300 && two.indexer_pool_base_ptr == 700
+    assert two.swa_pool_base_ptr == (1 << 40) + (14 * 5 * 640 + 640) * 528
+    assert k.words.slice(two.token_ids_ptr / 4, two.token_ids_ptr / 4 + 3) == [-6, 40, 41]
+    // Position 131 completes row 1 of block 7; position 130 writes nothing.
+    assert k.words.slice(two.slot_mapping_ptr / 4, two.slot_mapping_ptr / 4 + 3) == [4 * 64 + 2, -1, 7 * 64 + 1]
+    assert k.words.slice(two.cu_seqlens_q_ptr / 4, two.cu_seqlens_q_ptr / 4 + 4) == [0, 1, 1, 3]
+    assert k.words.slice(two.cu_seqlens_k_ptr / 4, two.cu_seqlens_k_ptr / 4 + 4) == [0, 3, 3, 69]
+    assert k.words.slice(two.swa_slot_mapping_ptr / 4, two.swa_slot_mapping_ptr / 4 + 3) == [5, 2 * 640 + 130, 2 * 640 + 131]
+    assert k.words.slice(two.block_table_ptr / 4, two.block_table_ptr / 4 + 6) == [4, 0, 0, 0, 6, 7]
+    assert k.words[two.swa_reinit_mask_ptr / 4] == 1
+    let one = k.layer_plan(39, 0, pools)
+    assert one.kv_block_size == 128 && one.max_kv_len == 256 && one.kv_pool_base_ptr == 400
+    assert k.words.slice(one.slot_mapping_ptr / 4, one.slot_mapping_ptr / 4 + 3) == [4 * 128 + 5, 7 * 128 + 2, 7 * 128 + 3]
+    assert k.layer_plan(40, 0, pools).kv_pool_base_ptr == 0
+
+    let fixed = KernelStep.build(p, b.words, 0x1000, [3, 1], [7, 5], shape, 6)?
+    let q = fixed.layer_plan(39, 0, pools)
+    assert q.num_seqs == 5 && q.num_tokens == 6 && fixed.row_of == [3, 1]
+    assert fixed.words.slice(q.cu_seqlens_q_ptr / 4, q.cu_seqlens_q_ptr / 4 + 6) == [0, 0, 1, 1, 3, 6]
+    assert fixed.words.slice(q.slot_mapping_ptr / 4 + 3, q.slot_mapping_ptr / 4 + 6) == [-1, -1, -1]
+    assert (try KernelStep.build(p, b.words, 0x1000, [3, 3], [], shape, 0)).err() == .Some(.BadRing)
+    assert (try KernelStep.build(p, b.words, 0x1000, [3, 1], [], shape, 2)).err() == .Some(.TooManyTokens)
+}
+
+pub shareable extern service KernelRows {
+    @indirect priv fn step(
+        fp: u64, plan: DsBatchPlan, layer: DsLayerSpec, @ptr cache: [DsWeightHandle], n: i32, @ptr want: [u64], stride: i32, mut rows: u64,
+    ) -> i32
+}
+
+@overflow(wrap)
+priv fn blend(a: u64, b: u64) -> u64 { std.hash.mix64(a * 0x9e37_79b9_7f4a_7c15 ^ b) }
+
+/// What the model says after position - 1. Token 1 ends a request.
+priv fn next_of(req_id: u64, position: u64) -> i32 {
+    let h = blend(req_id + 77, position)
+    if h % 61 == 0 { 1 } else { 2 + (h % 5000).to_i32() }
+}
+
+/// What must have run by the end, so that the test cannot pass by doing nothing.
+@derive(Copy)
+priv struct Tally { rows: u64 = 0, resumed: u64 = 0, fed_back: u64 = 0, sparse: u64 = 0 }
+
+/// Drives a scheduler over a random load, with two steps in flight, and runs every step
+/// through the kernels' cache code on a few layers.
+priv fn run_load(seed: u64, step_fn: u64) -> Tally needs { KernelRows, RawMem } fails { ViewFault } {
+    let r = dscore.sched.Rank.new(.{
+        max_rows: 8, max_batch_tokens: 512, prefill_chunk: 512, speculate: false,
+        pool: .{ num_slabs: 14, max_seqs: 12, max_blocks_per_seq: 16, ring_tokens: 640, swa_layers: 1 },
+    })
+    let shape = KernelShape { num_blocks: r.pool.num_blocks(), max_seqs: 12, ring_tokens: 640 }
+    let pools = KernelPools { kv: [0; 4], index: [0; 4], swa: RawMem.malloc(std.ffi.CSize.from_u64(shape.swa_bytes())), swa_pos: 0 }
+    for i in 0..4u64 {
+        pools.kv[i] = RawMem.malloc(std.ffi.CSize.from_u64(shape.kv_bytes(i)))
+        pools.index[i] = RawMem.malloc(std.ffi.CSize.from_u64(shape.index_bytes(i)))
+    }
+    let empty: Vec<u64> = Vec.filled(shape.swa_pos_bytes() / 8, 0xffff_ffff_ffff_ffff)
+    pools.swa_pos = RawMem.malloc(std.ffi.CSize.from_u64(shape.swa_pos_bytes()))
+    let _ = RawMem.write_words(pools.swa_pos, empty, std.ffi.CSize.from_u64(shape.swa_pos_bytes()))
+    let arena = RawMem.malloc(std.ffi.CSize.from_u64(1 << 20))
+
+    let shared: Vec<i32> = [2 + (blend(5, i) % 5000).to_i32() for i in 0..400u64]
+    let tally = Tally {}
+    let last: Vec<i32> = []
+    let before: Vec<u32> = []
+    let outputs: Vec<Vec<i32>> = [[], []]
+    let oldest: u32 = 0
+    let flying: u32 = 0
+    let sent: u64 = 0
+    let done: u64 = 0
+    let requests: u64 = 24
+    while done < requests {
+        for slot in 0..12u32 {
+            if r.seqs[slot].stage is .Done { let _ = r.take(slot); done += 1 }
+        }
+        while sent < requests {
+            let h = blend(seed, sent)
+            let prompt = shared.slice(0, 64 * (h % 6))
+            for i in 0..1 + h / 6 % 150 { prompt.push(2 + (blend(h, i) % 5000).to_i32()) }
+            if r.submit(sent, prompt, 1 + (h / 5000 % 70).to_u32()) is .None { break }
+            sent += 1
+        }
+        let planned = if blend(seed, 9000 + tally.rows) % 3 == 0 && flying > 0 { Option<u32>.None } else { r.prepare() }
+        let .Some(i) = planned else {
+            if flying > 0 {
+                let accepted: Vec<u32> = Vec.filled(outputs[oldest].len(), 0)
+                r.complete(oldest, outputs[oldest], accepted)
+                oldest = 1 - oldest
+                flying -= 1
+            }
+            continue
+        }
+        if flying == 0 { oldest = i }
+        flying += 1
+
+        r.bufs[i].bind(bound_at(0x4000), 0)
+        let p = header_of(r.bufs[i].plan)
+        let decode = p.phase == PHASE_DECODE
+        // Every other decode step has the fixed shape a captured graph needs.
+        let padded: u32 = if decode && p.step_id % 2 == 0 { 8 } else { 0 }
+        let k = KernelStep.build(p, r.bufs[i].words, 0x4000, rings_of(r.bufs[i]), before, shape, padded)?
+        let _ = RawMem.write_i32s(arena, k.words, std.ffi.CSize.from_u64(k.words.len() * 4))
+        let head = k.layer_plan(0, 0, pools)
+        let rows = head.num_seqs.to_u64()
+        if rows > p.num_seqs.to_u64() { tally.sparse += 1 }
+
+        // The tokens each row covers: what the scheduler knows, then this step's own.
+        let stride: u64 = 1024
+        let want: Vec<u64> = Vec.filled(rows * stride, 0)
+        let sampled: Vec<i32> = Vec.filled(p.num_seqs.to_u64(), 0)
+        let newest: Vec<i32> = Vec.filled(rows, 0)
+        for n in 0..p.num_seqs.to_u64() {
+            let row = r.bufs[i].rows[n]
+            let at = k.row_of[n].to_u64()
+            if r.bufs[i].reinit(n.to_u32()) { tally.resumed += 1 }
+            let known = r.tokens[row.slot].clone()
+            let from = k.words[head.cu_seqlens_q_ptr / 4 + at].to_u64()
+            for j in 0..row.count.to_u64() {
+                let token = k.words[head.token_ids_ptr / 4 + from + j]
+                if token < 0 { token = last[(-1 - token).to_u64()]; tally.fed_back += 1 }
+                let position = row.start.to_u64() + j
+                assert k.words[head.positions_ptr / 4 + from + j].to_u64() == position
+                if position < known.len() { assert known[position] == token } else { assert token == next_of(row.req_id, position); known.push(token) }
+            }
+            for q in 0..(row.start + row.count).to_u64() { want[at * stride + q] = blend(known[q].to_u32().to_u64(), q) }
+            sampled[n] = next_of(row.req_id, (row.start + row.count).to_u64())
+            newest[at] = sampled[n]
+        }
+        let layers: [u32; 6] = [0, 2, 3, 20, 21, 40]
+        for layer in layers {
+            let inputs = k.layer_inputs(layer, arena, pools)
+            let code = KernelRows.step(
+                step_fn, k.layer_plan(layer, arena, pools), layer_spec(layer, 0), inputs, inputs.len().to_i32(), want, stride.to_i32(), mut tally.rows,
+            )
+            assert code == 0
+        }
+        outputs[i] = sampled
+        last = newest
+        before = k.row_of.clone()
+    }
+    for at in pools.kv { RawMem.free(at) }
+    for at in pools.index { RawMem.free(at) }
+    RawMem.free(pools.swa)
+    RawMem.free(pools.swa_pos)
+    RawMem.free(arena)
+    tally
+}
+
+test "the kernels' own cache code finds every row of real scheduler plans" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe } {
+        let .Some(path) = std.sys.Env.var("DS_TEST_KERNEL_ROWS") else {
+            std.sys.Stdio.eprintln("DS_TEST_KERNEL_ROWS is unset: no kernel code to check against")
+            return
+        }
+        provide { Dl, KernelRows, RawMem } {
+            let step_fn = find_symbol(open_library(path)?, path, "kernel_rows_step")?
+            let all = Tally {}
+            for seed in 0..2u64 {
+                let t = run_load(seed, step_fn)?
+                all = Tally { rows: all.rows + t.rows, resumed: all.resumed + t.resumed, fed_back: all.fed_back + t.fed_back, sparse: all.sparse + t.sparse }
+            }
+            std.sys.Stdio.eprintln("kernel rows: ${all.rows} checked, ${all.resumed} resumed rings, ${all.fed_back} fed-back tokens, ${all.sparse} steps with empty rows")
+            assert all.rows > 1_000_000 && all.resumed > 0 && all.fed_back > 0 && all.sparse > 0
+        }
+    }
+}

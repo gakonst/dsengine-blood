@@ -43,6 +43,7 @@ pub shareable extern service RawMem {
     priv fn read_bytes(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
     priv fn read_vtable(mut dst: DsKernelPluginVTable, src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
     priv fn write_words(dst: u64, @ptr src: [u64], n: std.ffi.CSize) -> u64 = "memcpy"
+    priv fn write_i32s(dst: u64, @ptr src: [i32], n: std.ffi.CSize) -> u64 = "memcpy"
 }
 
 /// CUDA driver API. Each op takes the address dlsym found as its first argument.

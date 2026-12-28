@@ -92,13 +92,14 @@ until_true "[k for k in d['kernels'] if k['name']=='mxfp4_moe'][0]['generation']
 echo "ok   /admin/reload-kernel"
 
 # Rebuilds the scheduler from an edited copy of the sources.
-cp ./*.blood guard.c package.lock "$src/"
+cp ../workspace.blood ../package.lock "$src/"
+(cd .. && cp -r --parents core/*.blood tokenizer/*.blood disagg/*.blood host/*.blood host/guard.c "$src/")
 edit_tick() { # sed-script
-    cp tick.blood "$src/tick.blood"
-    sed -i "$1" "$src/tick.blood"
-    cmp -s tick.blood "$src/tick.blood" && fail "the edit changed nothing"
+    cp tick.blood "$src/host/tick.blood"
+    sed -i "$1" "$src/host/tick.blood"
+    cmp -s tick.blood "$src/host/tick.blood" && fail "the edit changed nothing"
     t=$(now_ms)
-    (cd "$src" && "$BLOOD" build dshost.ds_tick --dev --emit dylib --state-type dshost.EngineState -o "$work/tick.next.so") >/dev/null
+    (cd "$src/host" && "$BLOOD" build dshost.ds_tick --dev --emit dylib --state-type dshost.EngineState -o "$work/tick.next.so") >/dev/null
     built=$(($(now_ms) - t))
     mv "$work/tick.next.so" "$work/tick.so"
 }
@@ -115,8 +116,7 @@ until_true "d['tick_traps'] == 1 and d['ready']" "the host did not survive a cra
 [ "$(ask abc)" = bcd ] || fail "did not fall back to the previous image"
 echo "ok   a trap in the tick failed its request, fell back one image and kept the weights"
 
-cp engine_state.blood "$src/"
-sed -i 's/    pub next_poll_ns: u64$/    pub next_poll_ns: u64\n    pub extra: u64 = 0/' "$src/engine_state.blood"
+sed -i 's/    pub next_poll_ns: u64$/    pub next_poll_ns: u64\n    pub extra: u64 = 0/' "$src/host/engine_state.blood"
 edit_tick 's/let rows: Vec<PlanRow> = \[\]/let rows: Vec<PlanRow> = Vec.new()/'
 until_true "'different EngineState' in d['tick_error']" "an image with another state layout was accepted"
 [ "$(ask abc)" = bcd ] || fail "serving after a refused image"

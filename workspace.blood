@@ -1,0 +1,10 @@
+/// Every Blood package of the engine. `blood check` and `blood test` here cover all of them.
+Workspace {
+    members: ["core", "host", "tokenizer", "disagg"]
+    toolchain: "0.0.26"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

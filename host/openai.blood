@@ -26,7 +26,14 @@ pub struct CompletionRequest {
 pub struct Usage { pub prompt_tokens: u32, pub completion_tokens: u32, pub total_tokens: u32 }
 
 @derive(std.Json)
-pub struct ChatChoice { pub index: u32, pub message: ChatMessage, pub finish_reason: str }
+pub struct ChatReply {
+    pub role: str
+    pub content: str
+    @std.Json(omit_empty: true) pub reasoning_content: Option<str>
+}
+
+@derive(std.Json)
+pub struct ChatChoice { pub index: u32, pub message: ChatReply, pub finish_reason: str }
 
 @derive(std.Json)
 pub struct ChatCompletion {
@@ -43,6 +50,7 @@ pub struct ChatCompletion {
 pub struct ChatDelta {
     @std.Json(omit_empty: true) pub role: Option<str>
     @std.Json(omit_empty: true) pub content: Option<str>
+    @std.Json(omit_empty: true) pub reasoning_content: Option<str>
 }
 
 @derive(std.Json)
@@ -55,6 +63,8 @@ pub struct ChatChunk {
     pub created: i64
     pub model: str
     pub choices: Vec<ChatChunkChoice>
+    /// Only in the last event, and only if the request asked for it.
+    @std.Json(omit_empty: true) pub usage: Option<Usage>
 }
 
 @derive(std.Json)
@@ -111,6 +121,23 @@ pub struct KernelStatus {
     pub flops: u64
 }
 
+/// The whole-model engine of --engine-lib.
+@derive(std.Json)
+pub struct EngineStatus {
+    pub library: str
+    /// loading, ready or failed.
+    pub state: str
+    pub error: str = ""
+    pub gpus: Vec<i32> = []
+    pub max_seqs: u32 = 0
+    pub max_seq_len: u32 = 0
+    pub load_seconds: f64 = 0.0
+    pub prefill_seconds: f64 = 0.0
+    pub decode_seconds: f64 = 0.0
+    /// Tokens per second over the latest decode steps.
+    pub decode_rate: f64 = 0.0
+}
+
 @derive(std.Json)
 pub struct HostStatus {
     pub ready: bool = false
@@ -131,6 +158,7 @@ pub struct HostStatus {
     pub running: u64 = 0
     pub graphs: u64 = 0
     pub kernels: Vec<KernelStatus> = []
+    @std.Json(omit_empty: true) pub engine: Option<EngineStatus> = .None
 }
 
 // The board.
@@ -142,11 +170,18 @@ pub enum Api { Chat, Text }
 pub struct Flight {
     pub api: Api
     pub stream: bool
+    pub include_usage: bool = false
     pub created: i64
+    /// When the request came in and when its first token was ready, 0 until then.
+    pub arrived_ns: u64 = 0
+    pub first_ns: u64 = 0
     pub prompt_tokens: u32
     pub completion_tokens: u32 = 0
+    /// The first stream event, which names the role, was sent.
+    pub opened: bool = false
     /// Collected text of a request that does not stream.
     pub text: str = ""
+    pub reasoning: str = ""
     /// Bytes ready to send.
     pub out: std.bytes.Bytes = std.bytes.Bytes.new()
     pub finished: bool = false
@@ -158,16 +193,19 @@ pub struct Board {
     pub model: str
     pub flights: Map<u64, Flight>
     pub status: HostStatus
+    pub latency: Latency
 }
 
 /// Requests that may be open at once.
 pub const MAX_FLIGHTS: u64 = 4096
 
-pub fn Board.new(model: str) -> Board { Board { model: model.clone(), flights: Map.new(), status: HostStatus {} } }
+pub fn Board.new(model: str) -> Board {
+    Board { model: model.clone(), flights: Map.new(), status: HostStatus {}, latency: Latency.new() }
+}
 
 priv fn reason_name(r: FinishReason) -> str { match r { .Stop => "stop", .Length => "length" } }
 
-/// Text of a token. There is no tokenizer yet: a token is a Unicode code point.
+/// Text of a token when no tokenizer is in use: a token is then a Unicode code point.
 pub fn token_text(token: i32) -> str {
     let b = std.bytes.Bytes.new()
     b.push_scalar(token.to_u32())
@@ -186,15 +224,25 @@ priv fn push_event(mut out: std.bytes.Bytes, json: str) {
     out.push_str("\n\n")
 }
 
+priv fn usage_of(f: Flight) -> Usage {
+    Usage {
+        prompt_tokens: f.prompt_tokens, completion_tokens: f.completion_tokens,
+        total_tokens: f.prompt_tokens + f.completion_tokens,
+    }
+}
+
 /// Appends one stream event: some text, a finish reason, or both.
-priv fn push_chunk(mut f: Flight, id: u64, model: str, text: Option<str>, finish: Option<str>) {
+priv fn push_chunk(mut f: Flight, id: u64, model: str, channel: dstok.Channel, text: Option<str>, finish: Option<str>) {
     let json = match f.api {
         .Chat => {
-            // The first event also names the role.
-            let role: Option<str> = if f.completion_tokens == 1 && text is .Some(_) { .Some("assistant") } else { .None }
+            let role: Option<str> = if f.opened { .None } else { .Some("assistant") }
+            let (content, reasoning) = if channel is .Content { (text.clone(), Option<str>.None) } else { (Option<str>.None, text.clone()) }
             std.json.encode(ChatChunk {
                 id: "chatcmpl-$id", r#object: "chat.completion.chunk", created: f.created, model: model.clone(),
-                choices: [ChatChunkChoice { index: 0, delta: ChatDelta { role, content: text.clone() }, finish_reason: finish.clone() }],
+                choices: [ChatChunkChoice {
+                    index: 0, delta: ChatDelta { role, content, reasoning_content: reasoning }, finish_reason: finish.clone(),
+                }],
+                usage: .None,
             })
         }
         .Text => std.json.encode(TextCompletion {
@@ -202,44 +250,78 @@ priv fn push_chunk(mut f: Flight, id: u64, model: str, text: Option<str>, finish
             choices: [TextChoice { index: 0, text: text.clone() ?? "", finish_reason: finish.clone() }], usage: .None,
         })
     }
+    f.opened = true
+    push_event(mut f.out, json)
+}
+
+/// The event with token counts and no choices that stream_options.include_usage asks for.
+priv fn push_usage(mut f: Flight, id: u64, model: str) {
+    let usage = Option.Some(usage_of(f))
+    let json = match f.api {
+        .Chat => std.json.encode(ChatChunk {
+            id: "chatcmpl-$id", r#object: "chat.completion.chunk", created: f.created, model: model.clone(), choices: [], usage,
+        })
+        .Text => std.json.encode(TextCompletion {
+            id: "cmpl-$id", r#object: "text_completion", created: f.created, model: model.clone(), choices: [], usage,
+        })
+    }
     push_event(mut f.out, json)
 }
 
 /// The whole reply of a request that does not stream.
 priv fn full_reply(f: Flight, id: u64, model: str, finish: str) -> str {
-    let usage = Usage {
-        prompt_tokens: f.prompt_tokens, completion_tokens: f.completion_tokens,
-        total_tokens: f.prompt_tokens + f.completion_tokens,
-    }
     match f.api {
         .Chat => std.json.encode(ChatCompletion {
             id: "chatcmpl-$id", r#object: "chat.completion", created: f.created, model: model.clone(),
             choices: [ChatChoice {
-                index: 0, message: ChatMessage { role: "assistant", content: f.text.clone() }, finish_reason: finish.clone(),
+                index: 0,
+                message: ChatReply {
+                    role: "assistant", content: f.text.clone(),
+                    reasoning_content: if f.reasoning.is_empty() { .None } else { .Some(f.reasoning.clone()) },
+                },
+                finish_reason: finish.clone(),
             }],
-            usage,
+            usage: usage_of(f),
         })
         .Text => std.json.encode(TextCompletion {
             id: "cmpl-$id", r#object: "text_completion", created: f.created, model: model.clone(),
-            choices: [TextChoice { index: 0, text: f.text.clone(), finish_reason: .Some(finish.clone()) }], usage: .Some(usage),
+            choices: [TextChoice { index: 0, text: f.text.clone(), finish_reason: .Some(finish.clone()) }], usage: .Some(usage_of(f)),
         })
     }
 }
 
-/// Turns an engine event into bytes for its client. Events for a client that already
-/// left are dropped.
-pub fn Board.apply(mut b: Board, ev: Event) {
-    let id = match ev { .Token { id, .. } => id, .Done { id, .. } => id, .Failed { id, .. } => id }
+/// Turns output of the generation loop into bytes for its client. Pieces for a client
+/// that already left are dropped.
+pub fn Board.post(mut b: Board, p: Piece, now_ns: u64) {
+    let id = match p { .Token { id, .. } | .Rest { id, .. } | .Done { id, .. } | .Failed { id, .. } => id }
     let model = b.model.clone()
+    let first: Option<u64> = .None
+    let gap: Option<u64> = .None
     let _ = b.flights.modify(id) { f =>
-        match ev {
-            .Token { token, .. } => {
-                f.completion_tokens += 1
-                if f.stream { push_chunk(mut f, id, model, .Some(token_text(token)), .None) } else { f.text.push(token_text(token)) }
+        if p is .Token { .. } {
+            f.completion_tokens += 1
+            if f.completion_tokens == 1 {
+                f.first_ns = now_ns
+                first = .Some(now_ns.saturating_sub(f.arrived_ns))
+            }
+        }
+        match p {
+            .Token { channel, text, .. } | .Rest { channel, text, .. } => {
+                if text.is_empty() {
+                    // The token completed no character yet, or was a control token.
+                } else if f.stream {
+                    push_chunk(mut f, id, model, channel, .Some(text.clone()), .None)
+                } else if channel is .Content {
+                    f.text.push(text)
+                } else {
+                    f.reasoning.push(text)
+                }
             }
             .Done { reason, .. } => {
+                if f.completion_tokens > 1 { gap = .Some(now_ns.saturating_sub(f.first_ns) / (f.completion_tokens - 1).to_u64()) }
                 if f.stream {
-                    push_chunk(mut f, id, model, .None, .Some(reason_name(reason)))
+                    push_chunk(mut f, id, model, .Content, .None, .Some(reason_name(reason)))
+                    if f.include_usage { push_usage(mut f, id, model) }
                     f.out.push_str("data: [DONE]\n\n")
                 } else {
                     f.out.push_str(full_reply(f, id, model, reason_name(reason)))
@@ -252,6 +334,17 @@ pub fn Board.apply(mut b: Board, ev: Event) {
             }
         }
     }
+    if first is .Some(ns) { b.latency.ttft.observe(ns.to_f64() * 1.0e-9) }
+    if gap is .Some(ns) { b.latency.tpot.observe(ns.to_f64() * 1.0e-9) }
+}
+
+/// The same for an event of a tick image, which deals in bare tokens.
+pub fn Board.apply(mut b: Board, ev: Event, now_ns: u64 = 0) {
+    b.post(match ev {
+        .Token { id, token } => .Token { id, channel: .Content, text: token_text(token) }
+        .Done { id, reason } => .Done { id, reason }
+        .Failed { id, message } => .Failed { id, message: message.clone() }
+    }, now_ns)
 }
 
 /// Moves what is ready for id into out.

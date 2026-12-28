@@ -26,15 +26,98 @@ pub fn hbm_ratio(k: KernelStatus) -> f64 {
     k.hbm_bytes.to_f64() / (k.busy_us * 1.0e-6) / HBM_CEILING
 }
 
-pub fn render_metrics(s: HostStatus, open_requests: u64) -> str {
+/// Counts of values at or below each bound, as Prometheus histograms want them.
+pub struct Histogram { priv bounds: Vec<f64>, priv counts: Vec<u64>, priv sum: f64, pub count: u64, priv recent: Vec<f64> }
+
+/// Values the quantiles are taken over.
+const RECENT: u64 = 256
+
+pub fn Histogram.new(bounds: Vec<f64>) -> Histogram {
+    Histogram { bounds: bounds.clone(), counts: Vec.filled(bounds.len(), 0), sum: 0.0, count: 0, recent: [] }
+}
+
+pub fn Histogram.observe(mut h: Histogram, x: f64) {
+    for i in 0..h.bounds.len() { if x <= h.bounds[i] { h.counts[i] += 1 } }
+    if h.recent.len() < RECENT { h.recent.push(x) } else { h.recent[h.count % RECENT] = x }
+    h.sum += x
+    h.count += 1
+}
+
+/// Value that a share q of the last RECENT observations do not exceed, 0 before any.
+pub fn Histogram.quantile(h: Histogram, q: f64) -> f64 {
+    if h.recent.is_empty() { return 0.0 }
+    let sorted = h.recent.clone()
+    sorted.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    sorted[std.num.min((q * sorted.len().to_f64()).to_u64(), sorted.len() - 1)]
+}
+
+priv fn histogram(mut out: str, name: str, help: str, h: Histogram) {
+    family(mut out, name, "histogram", help)
+    for i in 0..h.bounds.len() { out.push("dshost_${name}_bucket{le=\"${h.bounds[i]}\"} ${h.counts[i]}\n") }
+    out.push("dshost_${name}_bucket{le=\"+Inf\"} ${h.count}\ndshost_${name}_sum ${h.sum}\ndshost_${name}_count ${h.count}\n")
+    family(mut out, "${name}_recent", "gauge", "Quantiles over the last $RECENT requests.")
+    let shares: [f64; 3] = [0.5, 0.95, 0.99]
+    for q in shares { out.push("dshost_${name}_recent{quantile=\"$q\"} ${h.quantile(q)}\n") }
+}
+
+/// What clients wait for, over all requests so far.
+pub struct Latency {
+    /// Request received to first token.
+    pub ttft: Histogram
+    /// Mean gap between the tokens after the first, per request.
+    pub tpot: Histogram
+}
+
+pub fn Latency.new() -> Latency {
+    Latency {
+        ttft: Histogram.new([0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0]),
+        tpot: Histogram.new([0.001, 0.0025, 0.005, 0.01, 0.015, 0.02, 0.03, 0.05, 0.1, 0.25]),
+    }
+}
+
+/// The latest decode steps.
+pub struct StepWindow { priv tokens: Vec<u64>, priv ns: Vec<u64>, priv at: u64 }
+
+const WINDOW_STEPS: u64 = 256
+
+pub fn StepWindow.new() -> StepWindow { StepWindow { tokens: Vec.filled(WINDOW_STEPS, 0), ns: Vec.filled(WINDOW_STEPS, 0), at: 0 } }
+
+pub fn StepWindow.push(mut w: StepWindow, tokens: u64, ns: u64) {
+    w.tokens[w.at % WINDOW_STEPS] = tokens
+    w.ns[w.at % WINDOW_STEPS] = ns
+    w.at += 1
+}
+
+/// Tokens per second of decoding, all sequences together. Idle time does not count.
+pub fn StepWindow.rate(w: StepWindow) -> f64 {
+    let tokens: u64 = 0
+    let ns: u64 = 0
+    for i in 0..WINDOW_STEPS { tokens += w.tokens[i]; ns += w.ns[i] }
+    if ns == 0 { 0.0 } else { tokens.to_f64() * 1.0e9 / ns.to_f64() }
+}
+
+priv fn per_second(tokens: u64, seconds: f64) -> f64 { if seconds > 0.0 { tokens.to_f64() / seconds } else { 0.0 } }
+
+priv fn engine_metrics(mut out: str, e: EngineStatus, s: HostStatus, l: Latency) {
+    histogram(mut out, "ttft_seconds", "Request received to first token.", l.ttft)
+    histogram(mut out, "tpot_seconds", "Mean time per token after the first, per request.", l.tpot)
+    single(mut out, "decode_tokens_per_second", "gauge", "Generated tokens per second over the last $WINDOW_STEPS decode steps.", "${e.decode_rate}")
+    single(mut out, "prefill_tokens_per_second", "gauge", "Prompt tokens per second of prefill since start.", "${per_second(s.prefill_tokens, e.prefill_seconds)}")
+    single(mut out, "prefill_seconds_total", "counter", "Time the engine spent in prefill.", "${e.prefill_seconds}")
+    single(mut out, "decode_seconds_total", "counter", "Time the engine spent in decode.", "${e.decode_seconds}")
+    single(mut out, "engine_load_seconds", "gauge", "Time the engine took to load the weights.", "${e.load_seconds}")
+}
+
+pub fn render_metrics(s: HostStatus, open_requests: u64, latency: Latency) -> str {
     let out: str = ""
-    single(mut out, "ready", "gauge", "1 while a usable tick image is loaded.", if s.ready { "1" } else { "0" })
+    single(mut out, "ready", "gauge", "1 while requests can be served.", if s.ready { "1" } else { "0" })
     single(mut out, "steps_total", "counter", "Engine steps completed.", "${s.steps}")
     single(mut out, "prefill_tokens_total", "counter", "Prompt tokens computed.", "${s.prefill_tokens}")
     single(mut out, "decode_tokens_total", "counter", "Tokens computed in decode steps.", "${s.decode_tokens}")
     single(mut out, "requests_waiting", "gauge", "Requests without a cache slot.", "${s.waiting}")
     single(mut out, "requests_running", "gauge", "Requests in the current batch.", "${s.running}")
     single(mut out, "requests_open", "gauge", "Requests whose client is still connected.", "$open_requests")
+    if s.engine is .Some(e) { engine_metrics(mut out, e, s, latency) }
     single(mut out, "weight_bytes", "gauge", "Weights resident in device memory.", "${s.weight_bytes}")
     single(mut out, "graphs", "gauge", "CUDA graphs captured and verified.", "${s.graphs}")
     single(mut out, "tick_generation", "gauge", "Tick images loaded so far.", "${s.tick_generation}")

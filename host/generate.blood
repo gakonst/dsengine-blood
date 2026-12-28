@@ -1,0 +1,370 @@
+/// Text generation on a whole-model engine: which sequence runs next, sampling, turning
+/// tokens into text, and when a reply ends.
+///
+/// Prompts arrive as token ids: the HTTP thread encodes them, so the engine thread never
+/// waits for a tokenizer.
+namespace dshost
+
+/// One request, ready to run.
+pub struct Job {
+    pub id: u64
+    pub prompt: Vec<i32>
+    pub options: GenerateOptions
+    /// The reply is an assistant message rather than a continuation of the prompt.
+    pub chat: bool
+}
+
+/// The request fields that steer generation, as OpenAI and vLLM name them.
+pub struct GenerateOptions {
+    pub stream: bool = false
+    pub include_usage: bool = false
+    /// .None = as many as fit.
+    pub max_tokens: Option<u32> = .None
+    pub sampling: dstok.SamplingParams = dstok.SamplingParams {}
+    pub seed: Option<u64> = .None
+    /// Texts that end the reply. They are matched in the answer, not in the reasoning, and
+    /// are left out of it.
+    pub stop: Vec<str> = []
+}
+
+@derive(Show)
+pub struct BadRequest { pub why: str }
+
+const MAX_STOPS: u64 = 16
+
+priv fn number(n: std.json.DocNode, key: str) -> Option<f64> fails { BadRequest } {
+    let v = n.get(key) ?? return .None
+    if v.is_null() { return .None }
+    let x = v.as_f64() ?? fail BadRequest { why: "$key must be a number" }
+    .Some(x)
+}
+
+priv fn whole(n: std.json.DocNode, key: str) -> Option<u64> fails { BadRequest } {
+    let v = n.get(key) ?? return .None
+    if v.is_null() { return .None }
+    let x = v.as_u64() ?? fail BadRequest { why: "$key must be a whole number of 0 or more" }
+    .Some(x)
+}
+
+priv fn truth(n: std.json.DocNode, key: str) -> bool fails { BadRequest } {
+    let v = n.get(key) ?? return false
+    if v.is_null() { return false }
+    v.as_bool() ?? fail BadRequest { why: "$key must be true or false" }
+}
+
+pub fn GenerateOptions.parse(body: std.json.DocNode) -> GenerateOptions fails { BadRequest } {
+    let o = GenerateOptions { stream: truth(body, "stream")? }
+    if body.get("stream_options") is .Some(s) { o.include_usage = truth(s, "include_usage")? }
+    let limit = whole(body, "max_completion_tokens")?
+    if limit is .None { limit = whole(body, "max_tokens")? }
+    if limit is .Some(n) { o.max_tokens = .Some(std.num.min(n, 0xffff_ffff).to_u32()) }
+    if number(body, "temperature")? is .Some(x) { o.sampling.temperature = x.to_f32() }
+    if number(body, "top_p")? is .Some(x) { o.sampling.top_p = x.to_f32() }
+    // Some clients send -1 for "keep all", which is 0 here.
+    if number(body, "top_k")? is .Some(k) { o.sampling.top_k = if k < 0.0 { 0 } else { k.to_u32() } }
+    let _ = dstok.Sampler.new(o.sampling, 0, 0) catch { dstok.BadSampling { why } => fail BadRequest { why: why.clone() } }
+    o.seed = whole(body, "seed")?
+    if (whole(body, "n")? ?? 1) != 1 { fail BadRequest { why: "n must be 1" } }
+    if body.get("logprobs") is .Some(v) && !v.is_null() && v.as_bool() != .Some(false) { fail BadRequest { why: "logprobs are not supported" } }
+    if body.get("stop") is .Some(s) && !s.is_null() {
+        if s.as_str() is .Some(one) {
+            o.stop.push(one)
+        } else {
+            let each = s.elems()
+            while each.next(s) is .Some(v) { o.stop.push(v.as_str() ?? fail BadRequest { why: "stop must hold texts" }) }
+        }
+        if o.stop.len() > MAX_STOPS || o.stop.any({ x => x.is_empty() }) {
+            fail BadRequest { why: "stop takes up to $MAX_STOPS texts, none of them empty" }
+        }
+    }
+    o
+}
+
+/// Prompt of a /v1/completions request: text, or token ids passed on as they are. Text
+/// may spell out control tokens, and starts with the begin-of-sentence token the model
+/// always saw in training.
+pub fn completion_prompt(body: std.json.DocNode, t: dstok.Tokenizer) -> Vec<i32> fails { BadRequest } {
+    let p = body.get("prompt") ?? fail BadRequest { why: "prompt is missing" }
+    let ids: Vec<i32> = []
+    if p.is_array() {
+        let each = p.elems()
+        while each.next(p) is .Some(v) {
+            let id = v.as_u64() ?? fail BadRequest { why: "prompt must be one text or a list of token ids" }
+            if id >= t.len() { fail BadRequest { why: "token $id is not in the vocabulary" } }
+            ids.push(id.to_i32())
+        }
+        return ids
+    }
+    let text = p.as_str() ?? fail BadRequest { why: "prompt must be one text or a list of token ids" }
+    for id in t.encode(text) {
+        if ids.is_empty() && id != dstok.BOS { ids.push(dstok.BOS.to_i32()) }
+        ids.push(id.to_i32())
+    }
+    ids
+}
+
+/// Withholds text that could be the start of a stop text until it is known not to be.
+pub struct StopFilter { priv stops: Vec<str>, priv held: std.bytes.Bytes }
+
+pub fn StopFilter.new(stops: Vec<str>) -> StopFilter { StopFilter { stops: stops.clone(), held: std.bytes.Bytes.new() } }
+
+/// Length of the longest end of text that a stop text starts with.
+priv fn open_end(text: [u8], stop: [u8]) -> u64 {
+    let n = std.num.min(text.len(), stop.len() - 1)
+    while n > 0 && !text[text.len() - n..text.len()].eq(stop[0..n]) { n -= 1 }
+    n
+}
+
+/// Takes whole characters and returns the text that is safe to send, and whether a stop
+/// text was completed.
+pub fn StopFilter.push(mut f: StopFilter, text: [u8]) -> (str, bool) {
+    if f.stops.is_empty() { return (std.text.from_utf8_lossy(text), false) }
+    f.held.push_bytes(text)
+    let all = std.text.from_utf8_lossy(f.held)
+    let cut: Option<u64> = .None
+    let keep: u64 = 0
+    for s in f.stops {
+        let at = all.find(s) ?? std.u64.MAX
+        if at < (cut ?? std.u64.MAX) { cut = .Some(at) }
+        keep = std.num.max(keep, open_end(all, s))
+    }
+    f.held.clear()
+    if cut is .Some(at) { return (all[0..at].clone(), true) }
+    // A stop text starts with a whole character, so this is a character boundary.
+    let send = all.len() - keep
+    f.held.push_str(all[send..all.len()])
+    (all[0..send].clone(), false)
+}
+
+/// What was withheld, once no more text can follow.
+pub fn StopFilter.finish(mut f: StopFilter) -> str {
+    let rest = std.text.from_utf8_lossy(f.held)
+    f.held.clear()
+    rest
+}
+
+/// Output of the loop for one request.
+pub enum Piece {
+    /// One more token was generated. text is what it completed, often nothing.
+    Token { id: u64, channel: dstok.Channel, text: str }
+    /// Text that was withheld, now that the reply is over. Comes with no token.
+    Rest { id: u64, channel: dstok.Channel, text: str }
+    Done { id: u64, reason: FinishReason }
+    Failed { id: u64, message: str }
+}
+
+priv struct Run {
+    job: Job
+    seq: i32
+    max_tokens: u32
+    /// Prompt tokens the engine has.
+    fed: u64 = 0
+    produced: u32 = 0
+    /// The newest token. The engine gets it with the next decode step.
+    last: i32 = 0
+    /// The engine's own choice is taken and the sampler is unused.
+    greedy: bool
+    sampler: dstok.Sampler
+    /// Row of the current step's logits that belongs to this run, NO_ROW if none does.
+    row: u64 = NO_ROW
+    /// What the sampler took from it.
+    picked: Option<u32> = .None
+    decoder: dstok.StreamDecoder
+    filter: StopFilter
+    finished: bool = false
+}
+
+const NO_ROW: u64 = 0xffff_ffff_ffff_ffff
+
+/// Sampling a token takes about 0.1 ms, so this many are worth sharing between threads.
+const PARALLEL_SAMPLES: u64 = 4
+
+pub struct Generator {
+    priv engine: EngineLib
+    priv max_seqs: u32
+    priv max_seq_len: u32
+    priv chunk: u64
+    pub waiting: Vec<Job>
+    priv runs: Vec<Run>
+    /// One row of scores per sequence.
+    priv logits: Vec<f32>
+    priv prefilled_last: bool
+    pub steps: u64
+    pub prefill_tokens: u64
+    pub decode_tokens: u64
+    /// The last decode steps: how many tokens, and how long the engine and sampling took.
+    pub recent: StepWindow
+    /// Why the engine can no longer be used, empty while it can.
+    pub broken: str
+}
+
+pub fn Generator.new(engine: EngineLib, o: EngineOptions) -> Generator {
+    Generator {
+        engine, max_seqs: o.max_seqs, max_seq_len: o.max_seq_len, chunk: o.prefill_chunk.to_u64(), waiting: [], runs: [],
+        logits: Vec.filled(o.max_seqs.to_u64() * engine.vocab.to_u64(), 0.0), prefilled_last: false, steps: 0,
+        prefill_tokens: 0, decode_tokens: 0, recent: StepWindow.new(), broken: "",
+    }
+}
+
+pub fn Generator.running(g: Generator) -> u64 { g.runs.len() }
+pub fn Generator.is_idle(g: Generator) -> bool { g.waiting.is_empty() && g.runs.is_empty() }
+
+/// Forgets a request whose client left.
+pub fn Generator.cancel(mut g: Generator, id: u64) needs { TextEngine } {
+    g.waiting.retain { j => j.id != id }
+    for r in g.runs { if r.job.id == id { TextEngine.reset(g.engine, r.seq) } }
+    g.runs.retain { r => r.job.id != id }
+}
+
+/// Moves waiting requests into free sequences, oldest first.
+priv fn Generator.admit(mut g: Generator, tok: dstok.Tokenizer, mut out: Vec<Piece>) {
+    while !g.waiting.is_empty() && g.runs.len() < g.max_seqs {
+        let job = g.waiting.remove(0) ?? return
+        let seq: i32 = 0
+        while g.runs.any({ r => r.seq == seq }) { seq += 1 }
+        let room = g.max_seq_len - job.prompt.len().to_u32()
+        let greedy = job.options.sampling.temperature == 0.0 || job.options.sampling.top_k == 1
+        // An unseeded request gets a seed that differs from its neighbours'.
+        let seed = job.options.seed ?? std.hash.mix64(std.perf.now_ns() ^ job.id)
+        let sampler = match (try dstok.Sampler.new(job.options.sampling, seed, if greedy { 0 } else { g.engine.vocab })) {
+            .Ok(s) => s
+            .Err(e) => { out.push(.Failed { id: job.id, message: e.why.clone() }); continue }
+        }
+        let ids: Vec<u32> = [job.prompt[i].to_u32() for i in 0..job.prompt.len()]
+        g.runs.push(Run {
+            seq, max_tokens: std.num.min(job.options.max_tokens ?? room, room), greedy, sampler,
+            decoder: if job.chat { dstok.StreamDecoder.chat(tok, ids) } else { dstok.StreamDecoder.raw(tok) },
+            filter: StopFilter.new(job.options.stop), job,
+        })
+    }
+}
+
+/// Runs one prefill chunk or one decode step and returns what it produced. While both
+/// kinds of work wait they take turns, so a long prompt cannot stall running replies.
+pub fn Generator.step(mut g: Generator, tok: dstok.Tokenizer) -> Vec<Piece> needs { TextEngine, std.tasks.Tasks } {
+    let out: Vec<Piece> = []
+    g.admit(tok, mut out)
+    if g.runs.is_empty() { return out }
+    let prompt = g.runs.find_index { r => r.fed < r.job.prompt.len() }
+    let decodes = g.runs.any({ r => r.fed == r.job.prompt.len() })
+    let ran: Result<(), EngineFault> = match prompt {
+        .Some(i) if !decodes || !g.prefilled_last => { g.prefilled_last = true; try g.prefill(i, tok, mut out) }
+        _ => { g.prefilled_last = false; try g.decode(tok, mut out) }
+    }
+    g.steps += 1
+    if ran is .Err(e) {
+        // The library does not say which sequence was at fault, so the whole step fails.
+        let decoding = !g.prefilled_last
+        for i in 0..g.runs.len() {
+            let mine = if decoding { g.runs[i].fed == g.runs[i].job.prompt.len() } else { prompt == .Some(i) }
+            if e.dead || mine {
+                out.push(.Failed { id: g.runs[i].job.id, message: e.why.clone() })
+                g.runs[i].finished = true
+            }
+        }
+        if e.dead {
+            g.broken = e.why.clone()
+            for j in g.waiting { out.push(.Failed { id: j.id, message: e.why.clone() }) }
+            g.waiting = []
+        }
+    }
+    if g.broken.is_empty() {
+        for r in g.runs { if r.finished { TextEngine.reset(g.engine, r.seq) } }
+    }
+    g.runs.retain { r => !r.finished }
+    out
+}
+
+/// Feeds run i the next chunk of its prompt. The last chunk yields its first token.
+priv fn Generator.prefill(mut g: Generator, i: u64, tok: dstok.Tokenizer, mut out: Vec<Piece>) needs { TextEngine } fails { EngineFault } {
+    let from = g.runs[i].fed
+    let to = std.num.min(from + g.chunk, g.runs[i].job.prompt.len())
+    let last = to == g.runs[i].job.prompt.len()
+    let wanted = if last && !g.runs[i].greedy { g.engine.vocab.to_u64() } else { 0 }
+    let next = TextEngine.prefill(
+        g.engine, g.runs[i].seq, g.runs[i].job.prompt.view_of()[from..to], mut g.logits.items.slice_mut(0, wanted),
+    )?
+    g.runs[i].fed = to
+    g.prefill_tokens += to - from
+    if !last { return }
+    if wanted > 0 { g.runs[i].picked = g.runs[i].sampler.sample(g.logits.view_of()[0..wanted]) }
+    take_token(mut g.runs[i], next, tok, mut out)
+}
+
+/// One token for every sequence whose prompt is complete.
+priv fn Generator.decode(mut g: Generator, tok: dstok.Tokenizer, mut out: Vec<Piece>) needs { TextEngine, std.tasks.Tasks } fails { EngineFault } {
+    let started = std.perf.now_ns()
+    let batch: Vec<u64> = []
+    let seqs: Vec<i32> = []
+    let tokens: Vec<i32> = []
+    let sampled: u64 = 0
+    for i in 0..g.runs.len() {
+        g.runs[i].row = NO_ROW
+        if g.runs[i].fed < g.runs[i].job.prompt.len() { continue }
+        if !g.runs[i].greedy {
+            g.runs[i].row = batch.len()
+            sampled += 1
+        }
+        batch.push(i)
+        seqs.push(g.runs[i].seq)
+        tokens.push(g.runs[i].last)
+    }
+    let vocab = g.engine.vocab.to_u64()
+    let next: Vec<i32> = Vec.filled(batch.len(), 0)
+    let wanted = if sampled > 0 { batch.len() * vocab } else { 0 }
+    TextEngine.decode(g.engine, seqs, tokens, mut next, mut g.logits.items.slice_mut(0, wanted))?
+    if sampled >= PARALLEL_SAMPLES {
+        let logits = g.logits.view_of()
+        std.tasks.par_for_chunks_mut(mut g.runs, 1) { _i, mut one => sample_row(mut one[0], logits, vocab) }
+    } else if sampled > 0 {
+        for r in mut g.runs { sample_row(mut r, g.logits.view_of(), vocab) }
+    }
+    for k in 0..batch.len() { take_token(mut g.runs[batch[k]], next[k], tok, mut out) }
+    g.decode_tokens += batch.len()
+    g.recent.push(batch.len(), std.perf.now_ns() - started)
+}
+
+priv fn sample_row(mut r: Run, logits: [f32], vocab: u64) {
+    if r.row != NO_ROW { r.picked = r.sampler.sample(logits[r.row * vocab..(r.row + 1) * vocab]) }
+}
+
+/// Takes the run's next token, turns it into text and ends the run if it is over.
+priv fn take_token(mut r: Run, greedy: i32, tok: dstok.Tokenizer, mut out: Vec<Piece>) {
+    let id = r.job.id
+    let token = greedy.to_u32()
+    if !r.greedy {
+        let .Some(x) = r.picked else {
+            out.push(.Failed { id, message: "the model returned no usable scores" })
+            r.finished = true
+            return
+        }
+        token = x
+    }
+    r.last = token.to_i32()
+    r.produced += 1
+    let channel = r.decoder.channel()
+    // A raw decoder spells every token out, so the end has to be spotted here.
+    let ended = token == dstok.EOS
+    if !(ended && !r.job.chat) { let _ = r.decoder.push(tok, token) }
+    let text: str = ""
+    let stopped = false
+    if !(ended && !r.job.chat) {
+        if channel is .Content {
+            let (safe, hit) = r.filter.push(r.decoder.text())
+            text = safe
+            stopped = hit
+        } else {
+            text = std.text.from_utf8_lossy(r.decoder.text())
+        }
+    }
+    out.push(.Token { id, channel, text })
+    if !ended && !stopped && r.produced < r.max_tokens { return }
+    if !stopped {
+        let rest = r.filter.finish()
+        r.decoder.finish()
+        rest.push(std.text.from_utf8_lossy(r.decoder.text()))
+        if !rest.is_empty() { out.push(.Rest { id, channel: r.decoder.channel(), text: rest }) }
+    }
+    out.push(.Done { id, reason: if ended || stopped { .Stop } else { .Length } })
+    r.finished = true
+}

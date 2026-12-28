@@ -1,7 +1,6 @@
 /// Disaggregated topologies for DeepSeek-V4.1-Flash-1214 on one 8x B300 node.
 Package {
     name: "dsdisagg"
-    toolchain: "0.0.26"
     entry: "dsdisagg.roofline_sim.main"
     caps: [.Stdio]
     test_caps: [.Scheduler]

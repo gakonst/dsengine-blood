@@ -6,12 +6,19 @@
 /// whichever tick image is current. The engine runs on the main thread, which owns the
 /// CUDA context; HTTP runs on a second thread and talks to it through an inbox and the
 /// board.
+///
+/// With --engine-lib the engine is one shared library that owns GPUs, weights and caches
+/// (engine_lib.blood), and this process adds the tokenizer, sampling and HTTP around it.
 namespace dshost
 
 @derive(cli.Command)
 priv struct Args {
     @cli.Command(default: "/data/models/DeepSeek-V4.1-Flash-1214", value_name: "DIR", help: "safetensors directory") model_dir: str,
-    @cli.Command(default: "20-21", value_name: "A-B", help: "layers to load; 0-42 is the whole model with its draft layers") layers: str,
+    @cli.Command(value_name: "FILE", help: "serve the whole model through this libds_engine.so instead of kernel plugins") engine_lib: Option<str>,
+    @cli.Command(default: "/data/models/DeepSeek-V4.1-Flash-1214/tokenizer.json", value_name: "FILE", help: "tokenizer.json, used with --engine-lib") tokenizer: str,
+    @cli.Command(default: "0,1,2,3", value_name: "LIST", help: "CUDA devices of --engine-lib: 1, 2 or 4 of them") gpus: str,
+    @cli.Command(help: "with --engine-lib, keep ordinary tokens away from the experts that serve the begin-of-sentence token") bos_expert_guard: bool,
+    @cli.Command(value_name: "A-B", help: "layers to load; 20-21 by default, all with --engine-lib; 0-42 includes the draft layers") layers: Option<str>,
     @cli.Command(default: "0-383", value_name: "A-B", help: "routed experts this GPU holds") experts: str,
     @cli.Command(default: "kernels", value_name: "DIR", help: "kernel plugins, watched for new builds") kernel_dir: str,
     @cli.Command(default: "tick.so", value_name: "FILE", help: "tick image, watched for new builds") tick: str,
@@ -43,7 +50,7 @@ priv fn parse_range(flag: str, text: str, max: u32) -> (u32, u32) fails { Stop }
 }
 
 priv fn selection(a: Args) -> Selection fails { Stop } {
-    let (first_layer, last_layer) = parse_range("--layers", a.layers, NUM_LAYERS + NUM_DRAFT_LAYERS - 1)?
+    let (first_layer, last_layer) = parse_range("--layers", a.layers ?? "20-21", NUM_LAYERS + NUM_DRAFT_LAYERS - 1)?
     let (first_expert, last_expert) = parse_range("--experts", a.experts, NUM_EXPERTS - 1)?
     Selection { first_layer, last_layer, first_expert, last_expert }
 }
@@ -114,7 +121,10 @@ pub fn TickHost.fall_back(mut t: TickHost) {
 // HTTP.
 
 pub enum Command {
+    /// For the tick image.
     Submit(Request)
+    /// For the engine of --engine-lib.
+    Generate(Job)
     /// The client left before its request finished.
     Cancel { id: u64 }
     Reload { kernel: u64, path: str }
@@ -134,6 +144,9 @@ pub struct ApiConfig {
     pub admin_token: Option<str>
     pub decode: DecodeMode
     pub max_seq_len: u32
+    /// Set with --engine-lib. Requests are encoded before they are queued, so the engine
+    /// thread sees only token ids.
+    pub tokenizer: Option<dstok.Tokenizer>
 }
 
 priv fn refuse(status: u16, kind: str, message: str) -> http.Outcome {
@@ -155,17 +168,13 @@ pub layer Exchange.Engine(
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
         match req.route_id {
-            ROUTE_CHAT => {
-                let r = req.json<ChatRequest>() catch { http.Answered { .. } => return refuse(400, "invalid_request_error", "the body is not a chat completion request") }
-                if r.messages.is_empty() { return refuse(400, "invalid_request_error", "messages is empty") }
-                // No chat template yet: the prompt is the last message alone.
-                let prompt = encode_prompt(r.messages[r.messages.len() - 1].content)
-                let limit = if r.max_completion_tokens is .Some(_) { r.max_completion_tokens } else { r.max_tokens }
-                submit(config, board, inbox, meta, .Chat, r.stream ?? false, prompt, limit)
-            }
-            ROUTE_TEXT => {
-                let r = req.json<CompletionRequest>() catch { http.Answered { .. } => return refuse(400, "invalid_request_error", "the body is not a completion request") }
-                submit(config, board, inbox, meta, .Text, r.stream ?? false, encode_prompt(r.prompt), r.max_tokens)
+            ROUTE_CHAT | ROUTE_TEXT => {
+                let api: Api = if req.route_id == ROUTE_CHAT { .Chat } else { .Text }
+                let arrived_ns = std.sys.Clock.now()
+                match (try read_ask(config.tokenizer, api, req.body_bytes())) {
+                    .Ok(ask) => submit(config, board, inbox, meta, api, arrived_ns, move ask)
+                    .Err(e) => refuse(400, "invalid_request_error", e.why)
+                }
             }
             ROUTE_MODELS => {
                 let id = board.with_mutex { b => b.model.clone() }
@@ -178,7 +187,7 @@ pub layer Exchange.Engine(
                 .Reply(http.Response.json(if status.ready { 200 } else { 503 }, status))
             }
             ROUTE_METRICS => {
-                let text = board.with_mutex { b => render_metrics(b.status, b.flights.len()) }
+                let text = board.with_mutex { b => render_metrics(b.status, b.flights.len(), b.latency) }
                 .Reply(http.Response.text(200, move text).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
             }
             _ => reload(config, board, inbox, req)
@@ -195,28 +204,58 @@ pub layer Exchange.Engine(
     }
 }
 
+/// A request body, understood.
+priv struct Ask { prompt: Vec<i32>, options: GenerateOptions }
+
+/// Without a tokenizer a prompt is its code points, and that of a chat its last message.
+priv fn read_ask(tokenizer: Option<dstok.Tokenizer>, api: Api, body: [u8]) -> Ask fails { BadRequest } {
+    if tokenizer is .Some(t) {
+        let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { at, .. } => fail BadRequest { why: "the body is not JSON at byte $at" } }
+        let options = GenerateOptions.parse(doc.root())?
+        if api is .Text { return Ask { prompt: completion_prompt(doc.root(), t)?, options } }
+        let ids = try { dstok.ChatRequest.parse(body)?.render()?.encode(t) } catch { dstok.ChatError { why } => fail BadRequest { why: why.clone() } }
+        return Ask { prompt: [ids[i].to_i32() for i in 0..ids.len()], options }
+    }
+    if api is .Text {
+        let r = std.json.decode_bytes<CompletionRequest>(body) catch { std.json.Bad { .. } => fail BadRequest { why: "the body is not a completion request" } }
+        return Ask { prompt: encode_prompt(r.prompt), options: GenerateOptions { stream: r.stream ?? false, max_tokens: r.max_tokens } }
+    }
+    let r = std.json.decode_bytes<ChatRequest>(body) catch { std.json.Bad { .. } => fail BadRequest { why: "the body is not a chat completion request" } }
+    if r.messages.is_empty() { fail BadRequest { why: "messages is empty" } }
+    let limit = if r.max_completion_tokens is .Some(_) { r.max_completion_tokens } else { r.max_tokens }
+    Ask { prompt: encode_prompt(r.messages[r.messages.len() - 1].content), options: GenerateOptions { stream: r.stream ?? false, max_tokens: limit } }
+}
+
 priv fn submit(
     config: ApiConfig, board: std.sync.Shared<std.sync.Mutex<Board>>, inbox: std.sync.Channel<Command>, meta: http.RequestMeta,
-    api: Api, stream: bool, prompt: Vec<i32>, limit: Option<u32>,
+    api: Api, arrived_ns: u64, move ask: Ask,
 ) -> http.Outcome needs { std.sys.Clock } {
-    if config.decode is .Unavailable {
-        return refuse(503, "engine_not_ready", "this engine has no sampler yet; start the host with --echo to test serving")
+    let Ask { prompt, options } = move ask
+    let library = config.tokenizer is .Some(_)
+    if !library && config.decode is .Unavailable {
+        return refuse(503, "engine_not_ready", "kernel plugins have no sampler yet; serve with --engine-lib, or test with --echo")
     }
     let room = config.max_seq_len.to_u64()
     if prompt.is_empty() || prompt.len() >= room {
         return refuse(400, "invalid_request_error", "the prompt has ${prompt.len()} tokens; this engine takes 1 to ${room - 1}")
     }
-    let max_tokens = limit ?? std.num.min(DEFAULT_MAX_TOKENS, (room - prompt.len()).to_u32())
-    if max_tokens == 0 || max_tokens.to_u64() > room - prompt.len() {
-        return refuse(400, "invalid_request_error", "max_tokens must be 1 to ${room - prompt.len()} for this prompt")
+    let left = (room - prompt.len()).to_u32()
+    // A reasoning model needs all the room it can get to reach its answer.
+    let usual = if library && api is .Chat { left } else { std.num.min(DEFAULT_MAX_TOKENS, left) }
+    let max_tokens = options.max_tokens ?? usual
+    if max_tokens == 0 || max_tokens > left {
+        return refuse(400, "invalid_request_error", "max_tokens must be 1 to $left for this prompt")
     }
+    options.max_tokens = .Some(max_tokens)
     let id = meta.request_id
+    let stream = options.stream
     let flight = Flight {
-        api, stream, created: std.sys.Clock.wall().ns / 1_000_000_000, prompt_tokens: prompt.len().to_u32(),
+        api, stream, include_usage: options.include_usage, created: std.sys.Clock.wall().ns / 1_000_000_000, arrived_ns,
+        prompt_tokens: prompt.len().to_u32(),
     }
     let refused: Option<str> = board.with_mutex { b =>
         if !b.status.ready {
-            .Some("no usable tick image is loaded")
+            .Some(if library { "the engine is still loading its weights" } else { "no usable tick image is loaded" })
         } else if b.flights.len() >= MAX_FLIGHTS {
             .Some("too many open requests")
         } else {
@@ -225,7 +264,11 @@ priv fn submit(
         }
     }
     if refused is .Some(why) { return refuse(503, "engine_not_ready", why) }
-    let _ = inbox.try_send(.Submit(Request { id, prompt: prompt.clone(), max_tokens }))
+    let _ = inbox.try_send(if library {
+        .Generate(Job { id, prompt: move prompt, options: move options, chat: api is .Chat })
+    } else {
+        .Submit(Request { id, prompt: move prompt, max_tokens })
+    })
     let head = if stream {
         http.ResponseHead.sse()
     } else {
@@ -290,6 +333,8 @@ priv fn kernel_generations(st: EngineState) -> u64 {
 priv fn accept(mut st: EngineState, move cmd: Command) needs { Gpu, Plugins, std.sys.Fs } {
     match move cmd {
         .Submit(r) => st.waiting.push(move r)
+        // Only the HTTP thread of --engine-lib sends these, and it has its own loop.
+        .Generate(_) => {}
         .Cancel { id } => {
             st.waiting.retain { r => r.id != id }
             st.running.retain { r => r.id != id }
@@ -379,7 +424,7 @@ priv fn engine_loop(
 
         let had_events = !events.is_empty()
         board.with_mutex { b =>
-            for ev in events { b.apply(ev) }
+            for ev in events { b.apply(ev, now) }
             b.status = status
         }
         if had_events || rc == TICK_TRAPPED { server.wake() }
@@ -391,6 +436,67 @@ priv fn engine_loop(
             }
         }
     }
+}
+
+// Engine thread of --engine-lib.
+
+priv fn library_status(o: EngineOptions, g: Generator) -> HostStatus needs { TextEngine } {
+    let t = TextEngine.stats(g.engine)
+    HostStatus {
+        ready: true,
+        weight_bytes: t.weight_bytes,
+        steps: g.steps,
+        prefill_tokens: g.prefill_tokens,
+        decode_tokens: g.decode_tokens,
+        waiting: g.waiting.len(),
+        running: g.running(),
+        engine: .Some(EngineStatus {
+            state: "ready", load_seconds: t.load_seconds, prefill_seconds: t.prefill_seconds, decode_seconds: t.decode_seconds,
+            decode_rate: g.recent.rate(), ..EngineStatus.of(o)
+        }),
+    }
+}
+
+pub fn EngineStatus.of(o: EngineOptions) -> EngineStatus {
+    EngineStatus { library: o.library.clone(), state: "loading", gpus: o.gpus.clone(), max_seqs: o.max_seqs, max_seq_len: o.max_seq_len }
+}
+
+/// Loads the engine, then runs it until stop is set or it breaks. HTTP already answers by
+/// now, so /health can say that weights are loading. Returns why it ended, "" on request.
+priv fn library_loop(
+    o: EngineOptions, tok: dstok.Tokenizer, board: std.sync.Shared<std.sync.Mutex<Board>>, inbox: std.sync.Channel<Command>,
+    server: http.ServerHandle, stop: std.sync.Atomic<bool>,
+) -> str needs { Dl, EngineCalls, TextEngine, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let engine = EngineLib.open(o) catch { LoadError { path, why } => return "$path: $why" }
+    defer TextEngine.close(engine)
+    let g = Generator.new(engine, o)
+    let loaded = library_status(o, g)
+    std.sys.Stdio.eprintln("dshost: engine ready, ${loaded.weight_bytes} bytes of weights, ${engine.vocab} tokens")
+    board.with_mutex { b => b.status = loaded }
+    while !stop.load(.Acquire) && g.broken.is_empty() {
+        let commands: Vec<Command> = []
+        let _ = inbox.drain(mut commands)
+        if commands.is_empty() && g.is_idle() {
+            if inbox.recv_timeout(IDLE_WAIT_NS) is .Ok(cmd) { commands.push(move cmd) } else { continue }
+        }
+        for cmd in move commands {
+            match move cmd {
+                .Generate(job) => g.waiting.push(move job)
+                .Cancel { id } => g.cancel(id)
+                .Submit(_) | .Reload { .. } => {}
+            }
+        }
+        let pieces = g.step(tok)
+        let now = std.sys.Clock.now()
+        let status = library_status(o, g)
+        status.ready = g.broken.is_empty()
+        board.with_mutex { b =>
+            for p in pieces { b.post(p, now) }
+            b.status = status
+        }
+        if !pieces.is_empty() { server.wake() }
+    }
+    g.broken.clone()
 }
 
 // Startup.
@@ -475,6 +581,11 @@ priv fn close_front(move f: Front) needs { std.sys.Net, std.sys.Signals } {
     signals.close() ?? ()
 }
 
+/// Closes the front if the HTTP thread never took it.
+priv fn drop_unclaimed(move hand_off: std.sync.Channel<Front>) needs { std.sys.Net, std.sys.Signals } {
+    hand_off.close_drain() { move f => close_front(move f) }
+}
+
 priv fn run_front(move f: Front)
     needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { std.sys.IoError, http.RouteConflict } {
@@ -483,24 +594,28 @@ priv fn run_front(move f: Front)
     server.run_on_signals(signals)?
 }
 
-priv fn serve(a: Args, move st: EngineState, run_dir: str)
-    needs { Gpu, Plugins, Dl, TickCalls, std.sys.Host, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
-    let backup = checkpoint(st)
-    let config = ApiConfig { kernel_dir: a.kernel_dir.clone(), admin_token: a.admin_token.clone(), decode: st.decode, max_seq_len: a.max_seq_len }
-    let e = Engine { state: std.hot.box_new(move st), backup, tick: TickHost.new(a.tick, run_dir) }
-    e.tick.watch = Watch { acted_on: file_sig(a.tick), seen: file_sig(a.tick) }
-    e.tick.load(e.state)
-    if e.tick.entry == 0 { fail Stop { message: e.tick.error.clone() } }
+/// What runs on the main thread.
+priv enum Backend {
+    /// Kernel plugins, driven by the tick image.
+    Tick(Engine)
+    /// An engine library, still to be opened.
+    Library(EngineOptions)
+}
 
+/// Serves HTTP on a second thread while the backend runs on this one. Whichever ends
+/// first ends the other.
+priv fn serve(config: ApiConfig, port: u16, move backend: Backend, first: HostStatus)
+    needs { Gpu, Plugins, Dl, TickCalls, EngineCalls, TextEngine, std.sys.Host, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
     let board = std.sync.Shared.new_mutex(Board.new(MODEL_NAME))
     defer board.release_mutex()
+    board.with_mutex { b => b.status = first.clone() }
     let inbox = std.sync.Channel.unbounded<Command>()
     defer inbox.release()
     let stop = std.sync.Atomic.new(false)
-    let (front, handle) = open_front(a.port)?
+    let (front, handle) = open_front(port)?
     defer handle.release()
     let hand_off = std.sync.Channel.new<Front>(1)
-    defer hand_off.close_drain() { move f => close_front(move f) }
+    defer drop_unclaimed(move hand_off)
     match move hand_off.try_send(move front) {
         .Ok(_) => {}
         .Err(.Full { item }) | .Err(.Closed { item }) => close_front(move item)
@@ -520,21 +635,79 @@ priv fn serve(a: Args, move st: EngineState, run_dir: str)
                 ended
             }
         }
-        engine_loop(mut e, board, inbox, handle, stop)
-        web.join_ok()
+        let broken: str = match move backend {
+            .Tick(e) => { engine_loop(mut e, board, inbox, handle, stop); "" }
+            .Library(o) => match config.tokenizer {
+                .Some(t) => library_loop(o, t, board, inbox, handle, stop)
+                .None => "no tokenizer"
+            }
+        }
+        // Replies already written still reach their clients: the server drains first.
+        handle.shutdown()
+        let ended = web.join_ok()
+        if broken.is_empty() { ended } else { broken }
     }
     if !fault.is_empty() { fail Stop { message: fault } }
+}
+
+priv fn serve_plugins(a: Args, move st: EngineState, run_dir: str)
+    needs { Gpu, Plugins, Dl, TickCalls, EngineCalls, TextEngine, std.sys.Host, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+    let backup = checkpoint(st)
+    let config = ApiConfig {
+        kernel_dir: a.kernel_dir.clone(), admin_token: a.admin_token.clone(), decode: st.decode, max_seq_len: a.max_seq_len, tokenizer: .None,
+    }
+    let e = Engine { state: std.hot.box_new(move st), backup, tick: TickHost.new(a.tick, run_dir) }
+    e.tick.watch = Watch { acted_on: file_sig(a.tick), seen: file_sig(a.tick) }
+    e.tick.load(e.state)
+    if e.tick.entry == 0 { fail Stop { message: e.tick.error.clone() } }
+    serve(config, a.port, .Tick(move e), HostStatus {})?
+}
+
+priv fn parse_gpus(text: str) -> Vec<i32> fails { Stop } {
+    let gpus: Vec<i32> = []
+    for part in text.split(",") {
+        let g = std.num.parse_u64(part) ?? std.u64.MAX
+        if g > 7 || gpus.contains(g.to_i32()) { fail Stop { message: "--gpus must list different devices from 0 to 7, got $text" } }
+        gpus.push(g.to_i32())
+    }
+    gpus
+}
+
+/// Serves the whole model through an engine library.
+priv fn serve_library(a: Args, library: str)
+    needs { Gpu, Plugins, Dl, TickCalls, EngineCalls, TextEngine, NumaSys, std.sys.Host, std.tasks.Tasks }
+    fails { Stop, NumaError, dstok.LoadError, std.sys.IoError } {
+    let o = EngineOptions {
+        library: library.clone(), model_dir: a.model_dir.clone(), gpus: parse_gpus(a.gpus)?, max_seqs: a.max_seqs,
+        max_seq_len: a.max_seq_len, prefill_chunk: MAX_PREFILL_TOKENS, bos_expert_guard: a.bos_expert_guard,
+    }
+    if a.layers is .Some(range) { o.layers = .Some(parse_range("--layers", range, NUM_LAYERS - 1)?) }
+    // Devices 0-3 sit on NUMA node 0 and 4-7 on node 1. An engine on both stays unbound.
+    let node = o.gpus[0].to_u32() / 4
+    if !a.no_numa && !o.gpus.any({ g => g.to_u32() / 4 != node }) { provide { Numa.Linux } { let _ = bind_numa(node)? } }
+    let started = std.sys.Clock.now()
+    let tokenizer = dstok.Tokenizer.open(a.tokenizer)?
+    std.sys.Stdio.eprintln("dshost: loaded ${tokenizer.len()} tokens in ${(std.sys.Clock.now() - started) / 1_000_000} ms")
+    let config = ApiConfig {
+        kernel_dir: a.kernel_dir.clone(), admin_token: a.admin_token.clone(), decode: .Unavailable, max_seq_len: a.max_seq_len,
+        tokenizer: .Some(move tokenizer),
+    }
+    let loading = HostStatus { engine: .Some(EngineStatus.of(o)) }
+    serve(config, a.port, .Library(move o), loading)?
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let a: Args = try { cli.try_parse_env_as<Args>("dshost", "0.1.0")? } catch { u => return cli.report(u) }
     let run_dir = "/tmp/dshost.${std.sys.Process.pid()}"
     let why: str = provide { std.Unsafe } {
-        provide { std.tasks.PoolTasks, Dl, NumaSys, CudaDriver, PluginCalls, RawMem, TickCalls } {
+        provide { std.tasks.PoolTasks, Dl, NumaSys, CudaDriver, PluginCalls, RawMem, TickCalls, EngineCalls, TextEngine.Lib } {
             try {
                 check_args(a)?
                 if a.plan_only {
                     print_plan(a)?
+                } else if a.engine_lib is .Some(library) {
+                    // The library talks to CUDA itself, so no driver is opened here.
+                    provide { Gpu.Cuda(CudaTable {}), Plugins.Dl } { serve_library(a, library)? }
                 } else {
                     // First of all: threads and allocations made from here on inherit
                     // the node.
@@ -548,7 +721,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     std.sys.Fs.make_dir_all(run_dir)?
                     provide { Gpu.Cuda(cuda), Plugins.Dl } {
                         let st = bring_up(a, bound, cuda, run_dir)?
-                        serve(a, move st, run_dir)?
+                        serve_plugins(a, move st, run_dir)?
                     }
                 }
                 ""
@@ -558,6 +731,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 LoadError { path, why } => "$path: $why"
                 GpuError { call, code } => "$call returned $code"
                 EngineError { why } => why
+                dstok.LoadError.BadJson { at } => "${a.tokenizer}: not valid JSON at byte $at"
+                dstok.LoadError.Unsupported { why } => "${a.tokenizer}: $why"
                 std.sys.IoError { path, kind } => "$path: $kind"
                 e => shard_error_text(e)
             }

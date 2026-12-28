@@ -4,6 +4,7 @@
 #   ./build_hot.sh host   once: the process that keeps the weights      -> build/dshost
 #   ./build_hot.sh tick   on every edit: scheduler and dispatch image   -> build/tick.so
 #   ./build_hot.sh e2e    proves the whole reload flow on a CPU, against a fake driver
+#   ./build_hot.sh engine-e2e   proves serving through --engine-lib, against a stub engine
 #
 # A running host picks up a new build/tick.so, or a new .so in its --kernel-dir, by
 # itself. It loads a file once two looks 50 ms apart agree, so a slow linker cannot
@@ -36,5 +37,6 @@ case "${1:-}" in
 host) build_host ;;
 tick) build_tick ;;
 e2e) build_host; build_tick; BLOOD="$BLOOD" OUT="$out" exec ./e2e.sh ;;
-*) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 2 ;;
+engine-e2e) build_host; OUT="$out" exec python3 e2e_engine.py ;;
+*) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

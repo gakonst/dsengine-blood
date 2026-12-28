@@ -1,0 +1,187 @@
+/// Blood side of engine_cu/ds_engine.h: a whole-model engine in one shared library.
+///
+/// The library owns its GPUs, weights and caches; this process gives it token ids and
+/// gets logits back. fixtures/stub_engine.c implements the same header without a GPU.
+namespace dshost
+
+/// The DS_ENGINE_ABI_VERSION this file was written against.
+pub const ENGINE_LIB_ABI: u32 = 1
+/// DS_ENGINE_ERR_RUNTIME: the engine is unusable and has to be destroyed.
+pub const ENGINE_ERR_RUNTIME: i32 = -3
+
+/// ds_engine_config, 88 bytes. A zero field means the library's default.
+@repr(C) @derive(Copy)
+pub struct DsEngineConfig {
+    pub struct_size: u32 = 88
+    pub flags: u32 = 0
+    pub model_dir: u64 = 0
+    pub token_map: u64 = 0
+    pub gpus: [i32; 8] = [0; 8]
+    pub num_gpus: i32 = 0
+    pub max_seqs: i32 = 0
+    pub max_seq_len: i32 = 0
+    pub max_batch_tokens: i32 = 0
+    pub layer_begin: i32 = 0
+    pub layer_end: i32 = 0
+    pub no_engram: i32 = 0
+    pub bos_expert_guard: i32 = 0
+}
+
+/// ds_engine_stats, 48 bytes. Seconds and tokens are totals since the engine was created.
+@repr(C) @derive(Copy)
+pub struct DsEngineStats {
+    pub load_seconds: f64 = 0.0
+    pub prefill_seconds: f64 = 0.0
+    pub decode_seconds: f64 = 0.0
+    pub prefill_tokens: u64 = 0
+    pub decode_tokens: u64 = 0
+    pub weight_bytes: u64 = 0
+}
+
+/// Each op takes the address dlsym found as its first argument.
+pub shareable extern service EngineCalls {
+    @indirect priv fn abi_version(fp: u64) -> u32
+    @indirect priv fn create(fp: u64, config: DsEngineConfig, mut err: [u8]) -> u64
+    @indirect priv fn destroy(fp: u64, engine: u64)
+    @indirect priv fn vocab_size(fp: u64, engine: u64) -> i32
+    @indirect priv fn prefill(fp: u64, engine: u64, seq: i32, @ptr tokens: [i32], n: i32, mut next: i32, @ptr mut logits: [f32]) -> i32
+    /// no_logits is the NULL logits argument.
+    @indirect priv fn prefill_greedy(fp: u64, engine: u64, seq: i32, @ptr tokens: [i32], n: i32, mut next: i32, no_logits: u64) -> i32
+    @indirect priv fn decode(
+        fp: u64, engine: u64, n: i32, @ptr seqs: [i32], @ptr tokens: [i32], @ptr mut next: [i32], @ptr mut logits: [f32],
+    ) -> i32
+    @indirect priv fn decode_greedy(
+        fp: u64, engine: u64, n: i32, @ptr seqs: [i32], @ptr tokens: [i32], @ptr mut next: [i32], no_logits: u64,
+    ) -> i32
+    @indirect priv fn seq_reset(fp: u64, engine: u64, seq: i32) -> i32
+    @indirect priv fn get_stats(fp: u64, engine: u64, mut out: DsEngineStats)
+    @indirect priv fn last_error(fp: u64, engine: u64) -> Option<str>
+}
+
+@derive(Copy)
+priv struct EngineTable {
+    create: u64
+    destroy: u64
+    vocab_size: u64
+    prefill: u64
+    decode_step: u64
+    seq_reset: u64
+    get_stats: u64
+    last_error: u64
+}
+
+/// What to ask of the library. Empty gpus and .None layers leave the choice to it.
+pub struct EngineOptions {
+    pub library: str
+    pub model_dir: str
+    pub gpus: Vec<i32> = []
+    pub max_seqs: u32
+    pub max_seq_len: u32
+    pub prefill_chunk: u32
+    /// First and last layer to load. Anything but the whole model is for tests.
+    pub layers: Option<(u32, u32)> = .None
+    pub bos_expert_guard: bool = false
+}
+
+/// An open engine: the library's functions and the handle they take.
+@derive(Copy)
+pub struct EngineLib { priv fns: EngineTable, priv handle: u64, pub vocab: u32 }
+
+/// A call the library refused. dead means no later call can succeed either.
+@derive(Show)
+pub struct EngineFault { pub why: str, pub dead: bool }
+
+/// Opens the library and creates its engine, which loads the weights. Takes minutes for
+/// a whole model on a cold page cache.
+pub fn EngineLib.open(o: EngineOptions) -> EngineLib needs { Dl, EngineCalls } fails { LoadError } {
+    let so = open_library(o.library)?
+    let version = EngineCalls.abi_version(find_symbol(so, o.library, "ds_engine_abi_version")?)
+    if version != ENGINE_LIB_ABI {
+        fail LoadError { path: o.library.clone(), why: "engine ABI version $version, the host has $ENGINE_LIB_ABI" }
+    }
+    let fns = EngineTable {
+        create: find_symbol(so, o.library, "ds_engine_create")?,
+        destroy: find_symbol(so, o.library, "ds_engine_destroy")?,
+        vocab_size: find_symbol(so, o.library, "ds_engine_vocab_size")?,
+        prefill: find_symbol(so, o.library, "ds_engine_prefill")?,
+        decode_step: find_symbol(so, o.library, "ds_engine_decode_step")?,
+        seq_reset: find_symbol(so, o.library, "ds_engine_seq_reset")?,
+        get_stats: find_symbol(so, o.library, "ds_engine_get_stats")?,
+        last_error: find_symbol(so, o.library, "ds_engine_last_error")?,
+    }
+    let config = DsEngineConfig {
+        num_gpus: o.gpus.len().to_i32(),
+        max_seqs: o.max_seqs.to_i32(),
+        max_seq_len: o.max_seq_len.to_i32(),
+        max_batch_tokens: o.prefill_chunk.to_i32(),
+        bos_expert_guard: if o.bos_expert_guard { 1 } else { 0 },
+    }
+    for i in 0..o.gpus.len() { config.gpus[i] = o.gpus[i] }
+    if o.layers is .Some((first, last)) {
+        config.layer_begin = first.to_i32()
+        config.layer_end = last.to_i32() + 1
+    }
+    let err: [u8; 512] = [0; 512]
+    let handle = provide { std.mem.Arena } {
+        config.model_dir = (std.ffi.CStr.from_str(o.model_dir) ?? c"").as_ptr()
+        EngineCalls.create(fns.create, config, mut err)
+    }
+    if handle == 0 {
+        let len: u64 = 0
+        while len < err.len() && err[len] != 0 { len += 1 }
+        fail LoadError { path: o.library.clone(), why: std.text.from_utf8_lossy(err[0..len]) }
+    }
+    EngineLib { fns, handle, vocab: EngineCalls.vocab_size(fns.vocab_size, handle).to_u32() }
+}
+
+/// The engine as the generation loop sees it. Calls must not overlap.
+pub service TextEngine {
+    /// Appends tokens to seq and returns the most likely next one. Fills logits, the
+    /// scores after the last token, unless it is empty.
+    fn prefill(e: EngineLib, seq: i32, tokens: [i32], mut logits: [f32]) -> i32 fails { EngineFault }
+    /// Appends one token to each of seqs. logits is empty or holds one row per sequence.
+    fn decode(e: EngineLib, seqs: [i32], tokens: [i32], mut next: [i32], mut logits: [f32]) fails { EngineFault }
+    fn reset(e: EngineLib, seq: i32)
+    fn stats(e: EngineLib) -> DsEngineStats
+    fn close(e: EngineLib)
+}
+
+priv fn checked(e: EngineLib, call: str, code: i32) needs { EngineCalls } fails { EngineFault } {
+    if code == 0 { return }
+    let why = EngineCalls.last_error(e.fns.last_error, e.handle) ?? "no reason given"
+    fail EngineFault { why: "$call returned $code: $why", dead: code == ENGINE_ERR_RUNTIME }
+}
+
+pub layer TextEngine.Lib: TextEngine needs { EngineCalls } {
+    fn prefill(e: EngineLib, seq: i32, tokens: [i32], mut logits: [f32]) -> i32 fails { EngineFault } {
+        let next: i32 = 0
+        let n = tokens.len().to_i32()
+        let code = if logits.len() == 0 {
+            EngineCalls.prefill_greedy(e.fns.prefill, e.handle, seq, tokens, n, mut next, 0)
+        } else {
+            EngineCalls.prefill(e.fns.prefill, e.handle, seq, tokens, n, mut next, mut logits)
+        }
+        checked(e, "ds_engine_prefill", code)?
+        next
+    }
+
+    fn decode(e: EngineLib, seqs: [i32], tokens: [i32], mut next: [i32], mut logits: [f32]) fails { EngineFault } {
+        let n = seqs.len().to_i32()
+        let code = if logits.len() == 0 {
+            EngineCalls.decode_greedy(e.fns.decode_step, e.handle, n, seqs, tokens, mut next, 0)
+        } else {
+            EngineCalls.decode(e.fns.decode_step, e.handle, n, seqs, tokens, mut next, mut logits)
+        }
+        checked(e, "ds_engine_decode_step", code)?
+    }
+
+    fn reset(e: EngineLib, seq: i32) { let _ = EngineCalls.seq_reset(e.fns.seq_reset, e.handle, seq) }
+
+    fn stats(e: EngineLib) -> DsEngineStats {
+        let out = DsEngineStats {}
+        EngineCalls.get_stats(e.fns.get_stats, e.handle, mut out)
+        out
+    }
+
+    fn close(e: EngineLib) { EngineCalls.destroy(e.fns.destroy, e.handle) }
+}

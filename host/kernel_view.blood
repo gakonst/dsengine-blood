@@ -1,0 +1,258 @@
+/// Turns a plan of the dscore scheduler into the plan each kernel plugin reads.
+///
+/// dscore and the kernels agree on what a plan names (blocks, rings, positions) but not on
+/// where that lies in memory:
+///
+///   | | dscore, core/ds_slab_layout.h | kernels, kernels/include/ds_kernel_io.h |
+///   |---|---|---|
+///   | KV and index rows | one arena; a block interleaves all four sources and their keys | row = block * kv_block_size + offset, one pool per source, the same row number for KV and key |
+///   | rows per block | 128 tokens | 64 where two tokens share a row (layers 2, 8, 14) |
+///   | cu_seqlens_k | tokens | compressed rows |
+///   | ring of a sequence | slab number anywhere in the arena | batch row s owns rows s * R to s * R + R |
+///   | resuming from the prefix cache | replay the last tokens | rebuild the ring from saved pages; page 0 means empty |
+///
+/// So the block numbers of dscore are kept and its byte layout is not used. Compressed rows
+/// go to one dense pool per source. Every sequence slot owns the ring of the same number,
+/// and batch rows are sorted by it, with empty rows where a slot has no work. Nothing is
+/// copied on the device: this is index arithmetic over the plan's arrays.
+///
+/// fixtures/kernel_rows.cpp checks the result with the address code of the kernels
+/// themselves, on plans of the real scheduler.
+namespace dshost
+
+pub const NUM_RINGS: u32 = NUM_LAYERS + NUM_DRAFT_LAYERS
+
+/// Sizes the pools have in common.
+@derive(Copy)
+pub struct KernelShape {
+    /// dscore CachePool.num_blocks.
+    pub num_blocks: u32
+    pub block_tokens: u32 = PAGE_TOKENS
+    pub max_seqs: u32
+    /// Rows per ring.
+    pub ring_tokens: u32
+}
+
+/// Device addresses of the pools. Sizes come from KernelShape.
+@derive(Copy)
+pub struct KernelPools {
+    /// Per KV source layer (2, 8, 14, 20).
+    pub kv: [u64; 4]
+    pub index: [u64; 4]
+    /// Rings of all layers, layer after layer.
+    pub swa: u64
+    /// i32 position held by each ring row, in the same order. Fill with -1 at start.
+    pub swa_pos: u64
+}
+
+/// Tokens a compressed row of the i-th KV source covers.
+priv fn tokens_per_row(source: u64) -> u32 { if KV_SOURCES[source] < LAST_KV_SOURCE { 2 } else { 1 } }
+
+/// Index of a layer's KV source, .None for layers that only read their window.
+priv fn source_of(layer: u32) -> Option<u64> {
+    let found: Option<u64> = .None
+    if layer >= NUM_LAYERS { return found }
+    for i in 0..KV_SOURCES.len() { if KV_SOURCES[i] <= layer { found = .Some(i) } }
+    found
+}
+
+priv fn KernelShape.rows_in(s: KernelShape, source: u64) -> u64 {
+    s.num_blocks.to_u64() * (s.block_tokens / tokens_per_row(source)).to_u64()
+}
+pub fn KernelShape.kv_bytes(s: KernelShape, source: u64) -> u64 { s.rows_in(source) * FP4_KV_BYTES_PER_TOK }
+pub fn KernelShape.index_bytes(s: KernelShape, source: u64) -> u64 { s.rows_in(source) * FP4_INDEXER_BYTES_PER_TOK }
+
+/// Ring rows of one layer. The ring past max_seqs belongs to padding.
+pub fn KernelShape.ring_rows(s: KernelShape) -> u64 { (s.max_seqs + 1).to_u64() * s.ring_tokens.to_u64() }
+pub fn KernelShape.swa_bytes(s: KernelShape) -> u64 { s.ring_rows() * NUM_RINGS.to_u64() * FP8_SWA_BYTES_PER_TOK }
+pub fn KernelShape.swa_pos_bytes(s: KernelShape) -> u64 { s.ring_rows() * NUM_RINGS.to_u64() * 4 }
+
+/// Word offsets of the arrays in KernelStep.words. The pairs are indexed by tokens per
+/// compressed row, minus one.
+@derive(Copy)
+priv struct StepOffsets {
+    tokens: u64, positions: u64, slots: [u64; 2], swa_slots: u64, cu_q: u64, cu_k: [u64; 2], reinit: u64, table: u64,
+    first: u64, pages: u64, used: u64,
+}
+
+/// One step in the kernels' terms. Upload words, then run each layer with layer_plan and
+/// the handles from layer_inputs.
+pub struct KernelStep {
+    /// The scheduler's header, with row and token counts of this step.
+    priv plan: DsBatchPlan
+    priv shape: KernelShape
+    priv at: StepOffsets
+    pub words: Vec<i32>
+    /// Ring of the first batch row.
+    priv first_ring: u32
+    /// Blocks per row of the block table.
+    priv width: u32
+    /// Batch row of each scheduler row: where its sampled token is found.
+    pub row_of: Vec<u32>
+    /// Scheduler token that each token came from, NO_SLOT for padding. The inputs of the
+    /// first layer follow this order, and so does everything after it.
+    pub token_of: Vec<i32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewFault {
+    /// Two rows name the same slot, or one past max_seqs.
+    BadRing
+    /// The plan was built for other pools.
+    BadShape
+    /// More tokens than the padded size.
+    TooManyTokens
+}
+
+priv fn word_aligned(n: u64) -> u64 { (n + 63) / 64 * 64 }
+
+/// words and base are the plan's arrays and the address they were bound to. rings holds the
+/// sequence slot of each scheduler row. before is row_of of the previous step, which
+/// feedback tokens refer to.
+///
+/// padded = 0 makes the step just large enough. Any other value fixes its shape for graph
+/// capture: that many tokens, and one row for every slot and one for the padding.
+pub fn KernelStep.build(
+    p: DsBatchPlan, words: [i32], base: u64, rings: [u32], before: [u32], shape: KernelShape, padded: u32,
+) -> KernelStep fails { ViewFault } {
+    if p.kv_block_size != shape.block_tokens || p.num_kv_blocks != shape.num_blocks || rings.len() < p.num_seqs {
+        fail .BadShape
+    }
+    let source_row: Vec<i32> = Vec.filled(shape.max_seqs.to_u64() + 1, -1)
+    let low = shape.max_seqs
+    let high: u32 = 0
+    for r in 0..p.num_seqs {
+        let ring = rings[r]
+        if ring >= shape.max_seqs || source_row[ring] >= 0 { fail .BadRing }
+        source_row[ring] = r.to_i32()
+        low = std.num.min(low, ring)
+        high = std.num.max(high, ring)
+    }
+    if padded > 0 {
+        if p.num_tokens > padded { fail .TooManyTokens }
+        low = 0
+        high = shape.max_seqs
+    }
+    let rows = (high + 1 - low).to_u64()
+    let tokens = std.num.max(p.num_tokens, padded).to_u64()
+    let width = p.max_kv_len / p.kv_block_size
+
+    let t = word_aligned(tokens)
+    let s = word_aligned(rows + 1)
+    let table = t * 5 + s * 5 + word_aligned((rows + 3) / 4)
+    let at = StepOffsets {
+        tokens: 0, positions: t, slots: [t * 2, t * 3], swa_slots: t * 4, cu_q: t * 5, cu_k: [t * 5 + s, t * 5 + s * 2],
+        first: t * 5 + s * 3, pages: t * 5 + s * 4, reinit: t * 5 + s * 5, table, used: table + word_aligned(rows * width.to_u64()),
+    }
+    let out: Vec<i32> = Vec.filled(at.used, 0)
+    for i in at.slots[0]..at.cu_q { out[i] = NO_SLOT }
+    let row_of: Vec<u32> = Vec.filled(p.num_seqs.to_u64(), 0)
+    let token_of: Vec<i32> = Vec.filled(tokens, NO_SLOT)
+
+    // Array i of the scheduler's plan starts at word (pointer - base) / 4.
+    let token_ids = (p.token_ids_ptr - base) / 4
+    let positions = (p.positions_ptr - base) / 4
+    let slots = (p.slot_mapping_ptr - base) / 4
+    let swa_slots = (p.swa_slot_mapping_ptr - base) / 4
+    let cu_q = (p.cu_seqlens_q_ptr - base) / 4
+    let cu_k = (p.cu_seqlens_k_ptr - base) / 4
+    let mask = (p.swa_reinit_mask_ptr - base) / 4
+    let blocks = (p.block_table_ptr - base) / 4
+    let n: u64 = 0
+    for row in 0..rows {
+        let from = source_row[low.to_u64() + row]
+        let cached: i32 = 0
+        if from >= 0 {
+            let r = from.to_u64()
+            row_of[r] = row.to_u32()
+            cached = words[cu_k + r + 1] - words[cu_k + r]
+            out[at.first + row] = words[positions + words[cu_q + r].to_u64()]
+            let bit = (words[mask + r / 4] >> (r % 4 * 8).to_i32()) & 1
+            out[at.reinit + row / 4] |= bit << (row % 4 * 8).to_i32()
+            for b in 0..width.to_u64() { out[at.table + row * width.to_u64() + b] = words[blocks + r * width.to_u64() + b] }
+            for i in words[cu_q + r].to_u64()..words[cu_q + r + 1].to_u64() {
+                let token = words[token_ids + i]
+                let position = words[positions + i]
+                // -1 - r names row r of the step before, whose rows were sorted as well.
+                let feedback = token < 0 && (-1 - token).to_u64() < before.len()
+                out[at.tokens + n] = if feedback { -1 - before[(-1 - token).to_u64()].to_i32() } else { token }
+                out[at.positions + n] = position
+                let slot = words[slots + i]
+                out[at.slots[0] + n] = slot
+                // Two tokens share a row, and the second one completes it.
+                if slot >= 0 && position % 2 == 1 { out[at.slots[1] + n] = slot / 2 }
+                if words[swa_slots + i] >= 0 {
+                    out[at.swa_slots + n] = row.to_i32() * shape.ring_tokens.to_i32() + position % shape.ring_tokens.to_i32()
+                }
+                token_of[n] = i.to_i32()
+                n += 1
+            }
+        } else if padded > 0 && row + 1 == rows {
+            n = tokens
+        }
+        out[at.cu_q + row + 1] = n.to_i32()
+        out[at.cu_k[0] + row + 1] = out[at.cu_k[0] + row] + cached
+        out[at.cu_k[1] + row + 1] = out[at.cu_k[1] + row] + cached / 2
+    }
+    let plan = p
+    plan.num_tokens = tokens.to_u32()
+    plan.num_seqs = rows.to_u32()
+    // Rows without work count towards the phase the step is in.
+    if p.num_prefill_seqs > 0 { plan.num_prefill_seqs = plan.num_seqs } else { plan.num_decode_seqs = plan.num_seqs }
+    if padded == 0 { plan.flags &= 0xffff_ffff ^ FLAG_CAPTURE_GRAPH }
+    KernelStep { plan, shape, at, words: out, first_ring: low, width, row_of, token_of }
+}
+
+/// First ring row of this step in the pools of all layers.
+priv fn KernelStep.ring_at(k: KernelStep, layer: u32) -> u64 {
+    layer.to_u64() * k.shape.ring_rows() + k.first_ring.to_u64() * k.shape.ring_tokens.to_u64()
+}
+
+/// The plan for one layer. arena is where words were uploaded.
+pub fn KernelStep.layer_plan(k: KernelStep, layer: u32, arena: u64, pools: KernelPools) -> DsBatchPlan {
+    let source = source_of(layer)
+    let per_row = if source is .Some(i) { tokens_per_row(i) } else { 1 }
+    let pick = (per_row - 1).to_u64()
+    let p = k.plan
+    p.kv_block_size = k.shape.block_tokens / per_row
+    p.max_kv_len = k.width * p.kv_block_size
+    p.token_ids_ptr = arena + k.at.tokens * 4
+    p.positions_ptr = arena + k.at.positions * 4
+    p.slot_mapping_ptr = arena + k.at.slots[pick] * 4
+    p.swa_slot_mapping_ptr = arena + k.at.swa_slots * 4
+    p.cu_seqlens_q_ptr = arena + k.at.cu_q * 4
+    p.cu_seqlens_k_ptr = arena + k.at.cu_k[pick] * 4
+    p.swa_reinit_mask_ptr = arena + k.at.reinit * 4
+    p.block_table_ptr = arena + k.at.table * 4
+    p.kv_pool_base_ptr = if source is .Some(i) { pools.kv[i] } else { 0 }
+    p.indexer_pool_base_ptr = if source is .Some(i) { pools.index[i] } else { 0 }
+    p.swa_pool_base_ptr = pools.swa + k.ring_at(layer) * FP8_SWA_BYTES_PER_TOK
+    p
+}
+
+const IO_KV_CHUNK_POS: u32 = 0x105
+const IO_SWA_POS: u32 = 0x10B
+const IO_SWA_CKPT: u32 = 0x10C
+const IO_SWA_CKPT_PAGE: u32 = 0x10D
+const IO_PREFIX_LEN: u32 = 0x10E
+const DTYPE_FP8: u32 = 3
+const DTYPE_I32: u32 = 6
+
+/// The cache tensors that travel beside the plan. The activations are the caller's.
+pub fn KernelStep.layer_inputs(k: KernelStep, layer: u32, arena: u64, pools: KernelPools) -> Vec<DsWeightHandle> {
+    let rows = k.plan.num_seqs.to_u64()
+    let list: Vec<DsWeightHandle> = []
+    let add = [
+        (IO_KV_CHUNK_POS, arena + k.at.first * 4, rows * 4, DTYPE_I32),
+        (IO_SWA_POS, pools.swa_pos + k.ring_at(layer) * 4, rows * k.shape.ring_tokens.to_u64() * 4, DTYPE_I32),
+        // Every page is 0, so a resumed ring starts out empty and the replayed tokens
+        // refill it. The checkpoint itself is then never read, only required.
+        (IO_SWA_CKPT_PAGE, arena + k.at.pages * 4, rows * 4, DTYPE_I32),
+        (IO_PREFIX_LEN, arena + k.at.first * 4, rows * 4, DTYPE_I32),
+        (IO_SWA_CKPT, pools.swa, FP8_SWA_BYTES_PER_TOK, DTYPE_FP8),
+    ]
+    for (kind, device_ptr, byte_size, dtype) in add {
+        list.push(DsWeightHandle { device_ptr, byte_size, dtype, layer_idx: layer.to_i32(), kind, row_bytes: 0 })
+    }
+    list
+}

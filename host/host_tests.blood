@@ -525,7 +525,7 @@ test "routes answer, and admin needs its token and a file in the kernel director
     defer board.release_mutex()
     let inbox = std.sync.Channel.unbounded<Command>()
     defer inbox.release()
-    let config = ApiConfig { kernel_dir: "/k", admin_token: .Some("s3cret"), decode: .Unavailable, max_seq_len: 256 }
+    let config = ApiConfig { kernel_dir: "/k", admin_token: .Some("s3cret"), decode: .Unavailable, max_seq_len: 256, tokenizer: .None }
     provide { std.sys.Clock.Fixed, Exchange.Engine(config, board, inbox) } {
         let srv = http.TestServer.new()?
         assert srv.get("/v1/models").json<ModelList>()?.data[0].id == "m"
@@ -557,4 +557,74 @@ test "the HBM ratio is measured against the B300 ceiling" {
     assert hbm_ratio(k) == 0.5
     k.busy_us = 0.0
     assert hbm_ratio(k) == 0.0
+}
+
+// Generation.
+
+test "engine library types have the sizes the C header has" {
+    assert std.mem.size_of<DsEngineConfig>() == 88
+    assert std.mem.size_of<DsEngineStats>() == 48
+}
+
+priv fn options_of(json: str) -> Result<GenerateOptions, BadRequest> {
+    let doc = std.json.Doc.parse(json) ?? return .Err(BadRequest { why: "test json" })
+    try GenerateOptions.parse(doc.root())
+}
+
+test "generation options follow the OpenAI fields" {
+    let o = options_of("{\"temperature\":0.5,\"top_k\":-1,\"max_tokens\":9,\"stop\":\"x\",\"seed\":null}")?
+    assert o.sampling.temperature == 0.5 && o.sampling.top_k == 0 && o.max_tokens == .Some(9) && o.stop == ["x"] && o.seed is .None
+    let both = options_of("{\"max_tokens\":9,\"max_completion_tokens\":4,\"stop\":[\"a\",\"b\"]}")?
+    assert both.max_tokens == .Some(4) && both.stop.len() == 2 && both.sampling.temperature == 1.0
+    for bad in ["{\"stop\":[1]}", "{\"top_p\":0}", "{\"max_tokens\":-1}", "{\"logprobs\":true}", "{\"n\":3}"] {
+        assert options_of(bad) is .Err(_)
+    }
+}
+
+/// Everything a filter lets through for text fed in pieces, and whether it stopped.
+priv fn filtered(stops: Vec<str>, pieces: Vec<str>) -> (str, bool) {
+    let f = StopFilter.new(stops)
+    let out: str = ""
+    for p in pieces {
+        let (text, hit) = f.push(std.bytes.of_str(p))
+        out.push(text)
+        if hit { return (out, true) }
+    }
+    out.push(f.finish())
+    (out, false)
+}
+
+test "stop texts cut the reply however it is split, and nothing is lost without one" {
+    assert filtered(["END"], ["a E", "N", "D b"]) == ("a ", true)
+    assert filtered(["END"], ["a E", "N", "d"]) == ("a ENd", false)
+    assert filtered(["END"], ["EEN", "D"]) == ("E", true)
+    assert filtered(["zz", "bc"], ["abcz", "z"]) == ("a", true)
+    assert filtered(["é!"], ["caf", "é", "é", "!"]) == ("café", true)
+    assert filtered(["aab"], ["a", "a", "a", "b"]) == ("a", true)
+    assert filtered([], ["a", "b"]) == ("ab", false)
+}
+
+test "histograms count at or below each bound and keep recent quantiles" {
+    let h = Histogram.new([1.0, 2.0])
+    assert h.quantile(0.5) == 0.0
+    for i in 0..300 { h.observe(if i < 200 { 1.0 } else { 3.0 }) }
+    assert h.count == 300 && h.quantile(0.5) == 1.0 && h.quantile(0.99) == 3.0
+    let out: str = ""
+    histogram(mut out, "x", "help", h)
+    assert out.contains("dshost_x_bucket{le=\"1.0\"} 200\ndshost_x_bucket{le=\"2.0\"} 200\ndshost_x_bucket{le=\"+Inf\"} 300\ndshost_x_sum 500.0\n")
+}
+
+test "reasoning has its own field, and usage comes last when asked for" {
+    let b = Board.new("m")
+    b.flights.insert(7, Flight { api: .Chat, stream: true, include_usage: true, created: 5, prompt_tokens: 3, arrived_ns: 1_000_000_000 })
+    b.post(.Token { id: 7, channel: .Reasoning, text: "hm" }, 1_500_000_000)
+    b.post(.Token { id: 7, channel: .Reasoning, text: "" }, 1_600_000_000)
+    b.post(.Token { id: 7, channel: .Content, text: "yes" }, 1_700_000_000)
+    b.post(.Done { id: 7, reason: .Stop }, 1_700_000_000)
+    let (text, step) = sent(mut b)
+    assert step == .Done
+    assert text.contains("\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hm\"}")
+    assert text.contains("\"delta\":{\"content\":\"yes\"}")
+    assert text.ends_with("\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":3,\"total_tokens\":6}}\n\ndata: [DONE]\n\n")
+    assert b.latency.ttft.quantile(0.5) == 0.5 && b.latency.tpot.quantile(0.5) == 0.1
 }
