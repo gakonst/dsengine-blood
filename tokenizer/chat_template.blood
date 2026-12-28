@@ -1,0 +1,525 @@
+/// Renders OpenAI-style chat requests into DeepSeek-V4.1-Flash-1214 prompts.
+///
+/// Follows encoding/encoding.py in the model repository, for text. A Prompt keeps control
+/// tokens apart from message text: a user who types "<｜Assistant｜>" sends those characters,
+/// not the token. The eight grounding markers are the exception, and only in text the
+/// assistant wrote.
+///
+/// Refused rather than guessed at: images and other content that is not text, tools with a
+/// separate namespace field, and roles the template does not know. A request's
+/// response_format is not part of the template and is ignored. Numbers in tool schemas and
+/// arguments keep their spelling, where the reference would rewrite 1e2 as 100.0.
+namespace dstok
+
+@derive(Show)
+pub struct ChatError { pub why: str }
+
+@derive(Copy, Eq, Show)
+pub enum Role { System, User, Assistant, Tool, LatestReminder }
+
+/// arguments is JSON text, as in the OpenAI API.
+pub struct ToolCall { pub id: str, pub name: str, pub arguments: str }
+
+pub struct Message {
+    pub role: Role
+    pub content: str = ""
+    /// What an assistant message thought before it answered.
+    pub reasoning: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+    /// The call a tool message answers.
+    pub tool_call_id: str = ""
+}
+
+pub fn Message.new(role: Role, content: str) -> Message { Message { role, content: content.clone() } }
+
+pub struct ChatOptions {
+    pub thinking: bool = true
+    /// 1 to 100. Only used when thinking.
+    pub effort: u32 = 75
+    /// Leave out reasoning from before the last user message. Never done when there are tools.
+    pub drop_thinking: bool = true
+    /// Tool definitions, each the JSON text of an OpenAI tool object.
+    pub tools: Vec<str> = []
+}
+
+pub struct ChatRequest { pub messages: Vec<Message>, pub options: ChatOptions }
+
+// Prompts.
+
+@derive(Copy)
+priv struct Mark { at: u64, id: u32 }
+
+/// Text with control tokens between its bytes.
+pub struct Prompt { priv text: std.bytes.Bytes, priv marks: Vec<Mark> }
+
+priv fn Prompt.put(mut p: Prompt, text: str) { p.text.push_str(text) }
+
+priv fn Prompt.mark(mut p: Prompt, id: u32) { p.marks.push(Mark { at: p.text.len(), id }) }
+
+pub fn Prompt.encode(p: Prompt, t: Tokenizer) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(p.text.len() / 3 + p.marks.len() + 8)
+    let from: u64 = 0
+    let d = p.text.view_of()
+    for m in p.marks {
+        t.encode_plain_into(d[from..m.at], mut out)
+        out.push(m.id)
+        from = m.at
+    }
+    t.encode_plain_into(d[from..], mut out)
+    out
+}
+
+/// The prompt with control tokens spelled out.
+pub fn Prompt.show(p: Prompt, t: Tokenizer) -> str {
+    let out = std.bytes.Bytes.with_capacity(p.text.len() + p.marks.len() * 24)
+    let from: u64 = 0
+    let d = p.text.view_of()
+    for m in p.marks {
+        out.push_bytes(d[from..m.at])
+        out.push_bytes(t.bytes_of(m.id))
+        from = m.at
+    }
+    out.push_bytes(d[from..])
+    out.into_str_lossy()
+}
+
+/// Markers for places in an image, which the assistant may write and get back.
+priv struct Grounding { text: str, id: u32 }
+
+const GROUNDING: [Grounding; 8] = [
+    Grounding { text: "<｜/polygon｜>", id: 129271 },
+    Grounding { text: "<｜polygon｜>", id: 129272 },
+    Grounding { text: "<｜/point｜>", id: 129273 },
+    Grounding { text: "<｜point｜>", id: 129274 },
+    Grounding { text: "<｜/box｜>", id: 129275 },
+    Grounding { text: "<｜box｜>", id: 129276 },
+    Grounding { text: "<｜/ref｜>", id: 129277 },
+    Grounding { text: "<｜ref｜>", id: 129278 },
+]
+
+/// Adds text the assistant wrote.
+priv fn Prompt.put_own(mut p: Prompt, text: str) {
+    let from: u64 = 0
+    let at = text.find("<｜") ?? text.len()
+    while at < text.len() {
+        let skip: u64 = 1
+        for g in GROUNDING {
+            if text[at..].starts_with(g.text) {
+                p.text.push_str(text[from..at])
+                p.mark(g.id)
+                skip = g.text.len()
+                from = at + skip
+                break
+            }
+        }
+        at = text.find_from("<｜", at + skip) ?? text.len()
+    }
+    p.text.push_str(text[from..])
+}
+
+// Rendering.
+
+/// Token ids of a chat prompt that is ready for the model to answer.
+pub fn render_chat(t: Tokenizer, messages: Vec<Message>, options: ChatOptions) -> Vec<u32> fails { ChatError } {
+    render(messages, options)?.encode(t)
+}
+
+pub fn ChatRequest.render(r: ChatRequest) -> Prompt fails { ChatError } { render(r.messages, r.options)? }
+
+/// A run of user and tool messages, which the model sees as one user turn, or any other
+/// single message.
+priv struct Turn {
+    role: Role
+    /// Indexes into the messages.
+    parts: Vec<u64>
+}
+
+priv fn turns_of(messages: Vec<Message>) -> Vec<Turn> {
+    let turns: Vec<Turn> = []
+    for i in 0..messages.len() {
+        let role: Role = if messages[i].role is .Tool { .User } else { messages[i].role }
+        let last = turns.len()
+        if role is .User && last > 0 && turns[last - 1].role is .User {
+            turns[last - 1].parts.push(i)
+        } else {
+            turns.push(Turn { role, parts: [i] })
+        }
+    }
+    turns
+}
+
+/// Puts the tool results of each turn in the order of the calls they answer. Results that
+/// answer no known call go first.
+priv fn sort_results(messages: Vec<Message>, mut turns: Vec<Turn>) {
+    let calls: Vec<str> = []
+    for i in 0..turns.len() {
+        if turns[i].role is .Assistant {
+            let made = messages[turns[i].parts[0]].tool_calls
+            if !made.is_empty() { calls = made.map { c => c.id.clone() } }
+        } else if turns[i].role is .User {
+            let results = turns[i].parts.filter { m => messages[m].role is .Tool }
+            if results.len() < 2 { continue }
+            results.sort_by_key { m => call_order(calls, messages[m].tool_call_id) }
+            let next: u64 = 0
+            for k in 0..turns[i].parts.len() {
+                if messages[turns[i].parts[k]].role is .Tool { turns[i].parts[k] = results[next]; next += 1 }
+            }
+        }
+    }
+}
+
+priv fn call_order(calls: Vec<str>, id: str) -> u64 {
+    let order: u64 = 0
+    if id.is_empty() { return order }
+    for i in 0..calls.len() { if calls[i] == id { order = i } }
+    order
+}
+
+const IMAGE: str = "<｜deepseek_image｜>"
+
+pub fn render(messages: Vec<Message>, options: ChatOptions) -> Prompt fails { ChatError } {
+    if messages.is_empty() { fail ChatError { why: "messages is empty" } }
+    if options.effort < 1 || options.effort > 100 { fail ChatError { why: "reasoning effort must be 1 to 100, got ${options.effort}" } }
+    for m in messages {
+        if m.content.contains(IMAGE) || m.reasoning.contains(IMAGE) { fail ChatError { why: "message text contains $IMAGE" } }
+    }
+    let turns = turns_of(messages)
+    // Tools go into the system message, so make one if the chat does not start with it.
+    let made_system = !options.tools.is_empty() && !(turns[0].role is .System)
+    if made_system { turns.insert(0, Turn { role: .System, parts: [] }) ?? () }
+    sort_results(messages, mut turns)
+
+    // Later system messages start a turn like user text does. Tool results alone do not.
+    let last_user: Option<u64> = .None
+    for i in 0..turns.len() {
+        let starts = match turns[i].role {
+            .User => turns[i].parts.any { k => messages[k].role is .User }
+            .System => i > 0
+            _ => false
+        }
+        if starts { last_user = .Some(i) }
+    }
+    let drop = options.drop_thinking && options.tools.is_empty()
+
+    let p = Prompt { text: std.bytes.Bytes.new(), marks: [] }
+    p.mark(BOS)
+    for i in 0..turns.len() {
+        let turn = turns[i]
+        let current = if last_user is .Some(u) { i >= u } else { true }
+        if i == 0 && (options.thinking || turn.role is .System) { p.mark(SYSTEM) }
+        if i == 0 && options.thinking {
+            p.put("Reasoning Effort: ${options.effort} (range 1-100, the higher the value, the more thorough the reasoning)\n\n")
+        }
+        match turn.role {
+            .System => {
+                if i > 0 { p.mark(SYSTEM) }
+                for k in turn.parts { p.put(messages[k].content) }
+                if i == 0 && !options.tools.is_empty() { put_tools(mut p, options.tools)? }
+            }
+            .User | .Tool => {
+                p.mark(USER)
+                for k in 0..turn.parts.len() {
+                    if k > 0 { p.put("\n\n") }
+                    let m = messages[turn.parts[k]]
+                    if m.role is .Tool { p.put("<tool_result>"); p.put(m.content); p.put("</tool_result>") } else { p.put(m.content) }
+                }
+            }
+            .LatestReminder => {
+                p.mark(LATEST_REMINDER)
+                p.put(messages[turn.parts[0]].content)
+            }
+            .Assistant => {
+                let m = messages[turn.parts[0]]
+                if options.thinking && (!drop || current) {
+                    p.put_own(m.reasoning)
+                    p.mark(END_THINK)
+                }
+                p.put_own(m.content)
+                if !m.tool_calls.is_empty() { put_calls(mut p, m.tool_calls)? }
+                p.mark(EOS)
+            }
+        }
+        // Hand over to the assistant.
+        let answered = i + 1 == turns.len() || turns[i + 1].role is .Assistant | .LatestReminder
+        if answered && (turn.role is .User || turn.role is .System && i > 0) {
+            p.mark(ASSISTANT)
+            p.mark(if options.thinking && (!drop || current) { THINK } else { END_THINK })
+        }
+    }
+    p
+}
+
+/// Starts or ends a DSML tag. rest is everything after the marker.
+priv fn Prompt.tag(mut p: Prompt, open: str, rest: str) {
+    p.put(open)
+    p.mark(DSML)
+    p.put(rest)
+}
+
+priv fn put_tools(mut p: Prompt, tools: Vec<str>) fails { ChatError } {
+    p.put("\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"")
+    p.tag("<", " calls>\" block like the following:\n\n")
+    p.tag("<", " calls>\n")
+    p.tag("<", " invoke name=\"$$TOOL_NAME\">\n")
+    p.tag("<", " parameter name=\"$$PARAMETER_NAME\" string=\"true|false\">$$PARAMETER_VALUE")
+    p.tag("</", " parameter>\n...\n")
+    p.tag("</", " invoke>\n")
+    p.tag("<", " invoke name=\"$$TOOL_NAME2\">\n...\n")
+    p.tag("</", " invoke>\n")
+    p.tag("</", " calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by ")
+    p.mark(THINK)
+    p.put("), you MUST output your complete reasoning inside ")
+    p.mark(THINK)
+    p.put("...")
+    p.mark(END_THINK)
+    p.put(" BEFORE any tool calls or final response.\n\nOtherwise, output directly after ")
+    p.mark(END_THINK)
+    p.put(" with tool calls or final response.\n\n### Available Tool Schemas\n\n")
+    for i in 0..tools.len() {
+        if i > 0 { p.put("\n") }
+        put_schema(mut p, tools[i])?
+    }
+    p.put("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n")
+}
+
+priv fn put_schema(mut p: Prompt, tool: str) fails { ChatError } {
+    let doc = std.json.Doc.parse(tool) catch { std.json.Bad { at, .. } => fail ChatError { why: "tool is not JSON at byte $at" } }
+    let root = doc.root()
+    let f = root.get("function") ?? root
+    if !f.is_object() { fail ChatError { why: "tool has no function" } }
+    for holder in [root, f] {
+        if holder.get("namespace") is .Some(ns) && !ns.is_null() { fail ChatError { why: "tool namespaces must be part of the name" } }
+    }
+    let name = text_field(f, "name")
+    if name.is_empty() { fail ChatError { why: "tool has no name" } }
+    check_name(name)?
+    p.text.push_byte('{')
+    let first = true
+    let it = f.fields()
+    while it.next(f) is .Some(field) {
+        if field.key_eq("namespace") { continue }
+        if !first { p.put(", ") }
+        first = false
+        push_quoted(field.key_str(), mut p.text)
+        p.put(": ")
+        push_json(field.value, mut p.text)
+    }
+    p.text.push_byte('}')
+}
+
+/// A name may carry one namespace, as in "files::read".
+priv fn check_name(name: str) fails { ChatError } {
+    if name.split("::").len() > 2 { fail ChatError { why: "tool name $name has more than one namespace" } }
+}
+
+priv fn put_calls(mut p: Prompt, calls: Vec<ToolCall>) fails { ChatError } {
+    p.put("\n\n")
+    p.tag("<", " calls>\n")
+    for c in calls {
+        check_name(c.name)?
+        p.tag("<", " invoke name=\"")
+        p.put(c.name)
+        p.put("\">\n")
+        put_arguments(mut p, c.arguments)
+        p.put("\n")
+        p.tag("</", " invoke>\n")
+    }
+    p.tag("</", " calls>")
+}
+
+/// One parameter per argument. Text that is not a JSON object, even after unwrapping a
+/// JSON string once, becomes a single parameter named arguments.
+priv fn put_arguments(mut p: Prompt, arguments: str) {
+    let text = arguments.clone()
+    for _ in 0..2 {
+        let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => break }
+        let root = doc.root()
+        if root.is_object() {
+            let first = true
+            let it = root.fields()
+            while it.next(root) is .Some(field) {
+                if !first { p.put("\n") }
+                first = false
+                if field.value.as_str() is .Some(s) { put_parameter(mut p, field.key_str(), true, s) } else {
+                    let json = std.bytes.Bytes.new()
+                    push_json(field.value, mut json)
+                    put_parameter(mut p, field.key_str(), false, json.into_str_lossy())
+                }
+            }
+            return
+        }
+        text = root.as_str() ?? break
+    }
+    put_parameter(mut p, "arguments", true, arguments)
+}
+
+priv fn put_parameter(mut p: Prompt, name: str, is_text: bool, value: str) {
+    p.tag("<", " parameter name=\"")
+    p.put_own(name)
+    p.put(if is_text { "\" string=\"true\">" } else { "\" string=\"false\">" })
+    p.put_own(value)
+    p.tag("</", " parameter>")
+}
+
+// JSON spelled like Python's json.dumps(ensure_ascii=False), which the model was trained on.
+
+priv fn push_json(n: std.json.DocNode, mut out: std.bytes.Bytes) {
+    match n.kind() {
+        .Null => out.push_str("null")
+        .Bool => out.push_str(if n.as_bool() ?? false { "true" } else { "false" })
+        .Number => out.push_bytes(n.raw_bytes())
+        .Str => push_quoted(n.as_str() ?? "", mut out)
+        .Array => {
+            out.push_byte('[')
+            let first = true
+            let it = n.elems()
+            while it.next(n) is .Some(x) {
+                if !first { out.push_str(", ") }
+                first = false
+                push_json(x, mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object => {
+            out.push_byte('{')
+            let first = true
+            let it = n.fields()
+            while it.next(n) is .Some(field) {
+                if !first { out.push_str(", ") }
+                first = false
+                push_quoted(field.key_str(), mut out)
+                out.push_str(": ")
+                push_json(field.value, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn push_quoted(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let d: [u8] = s
+    for b in d {
+        if b == '"' { out.push_str("\\\"") } else if b == '\\' { out.push_str("\\\\") } else if b >= 0x20 { out.push_byte(b) } else {
+            match b {
+                8 => out.push_str("\\b")
+                9 => out.push_str("\\t")
+                10 => out.push_str("\\n")
+                12 => out.push_str("\\f")
+                13 => out.push_str("\\r")
+                _ => { out.push_str("\\u"); out.push_hex(b.to_u64(), 4, .Lower) }
+            }
+        }
+    }
+    out.push_byte('"')
+}
+
+// Requests.
+
+/// Reads the body of a /v1/chat/completions request. Fields this package has no use for
+/// are ignored.
+///
+/// reasoning_effort is 1 to 100 or a name, and "none" turns thinking off. As in other
+/// servers, chat_template_kwargs may hold thinking (or enable_thinking), drop_thinking and
+/// reasoning_effort, which win over the top level.
+pub fn ChatRequest.parse(body: [u8]) -> ChatRequest fails { ChatError } {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { at, .. } => fail ChatError { why: "body is not JSON at byte $at" } }
+    let root = doc.root()
+    let list = root.get("messages") ?? fail ChatError { why: "messages is missing" }
+    if !list.is_array() { fail ChatError { why: "messages is not a list" } }
+    let messages: Vec<Message> = []
+    let it = list.elems()
+    while it.next(list) is .Some(m) { messages.push(read_message(m)?) }
+
+    let options = ChatOptions {}
+    if root.get("tools") is .Some(tools) && !tools.is_null() {
+        if !tools.is_array() { fail ChatError { why: "tools is not a list" } }
+        let each = tools.elems()
+        while each.next(tools) is .Some(tool) { options.tools.push(std.text.from_utf8_lossy(tool.raw_bytes())) }
+    }
+    if root.get("reasoning_effort") is .Some(e) { read_effort(e, mut options)? }
+    if root.get("chat_template_kwargs") is .Some(k) {
+        if k.get("reasoning_effort") is .Some(e) { read_effort(e, mut options)? }
+        options.drop_thinking = flag(k, "drop_thinking") ?? options.drop_thinking
+        options.thinking = flag(k, "enable_thinking") ?? options.thinking
+        options.thinking = flag(k, "thinking") ?? options.thinking
+    }
+    ChatRequest { messages, options }
+}
+
+priv fn flag(n: std.json.DocNode, key: str) -> Option<bool> {
+    let v = n.get(key) ?? return .None
+    v.as_bool()
+}
+
+priv fn text_field(n: std.json.DocNode, key: str) -> str {
+    let v = n.get(key) ?? return ""
+    v.as_str() ?? ""
+}
+
+priv fn read_effort(e: std.json.DocNode, mut o: ChatOptions) fails { ChatError } {
+    if e.is_null() { return }
+    if e.as_u64() is .Some(n) {
+        if n < 1 || n > 100 { fail ChatError { why: "reasoning effort must be 1 to 100, got $n" } }
+        o.effort = n.to_u32()
+        return
+    }
+    let name = e.as_str() ?? ""
+    o.effort = match name {
+        "none" | "medium" | "high" | "xhigh" => 75
+        "minimal" | "low" => 50
+        "max" => 100
+        _ => fail ChatError { why: "unknown reasoning effort $name" }
+    }
+    if name == "none" { o.thinking = false }
+}
+
+priv fn read_message(m: std.json.DocNode) -> Message fails { ChatError } {
+    let name = text_field(m, "role")
+    let role: Role = match name {
+        "system" => .System
+        "user" => .User
+        "assistant" => .Assistant
+        "tool" => .Tool
+        "latest_reminder" => .LatestReminder
+        _ => fail ChatError { why: "unknown role \"$name\"" }
+    }
+    let out = Message.new(role, if m.get("content") is .Some(c) { read_content(c)? } else { "" })
+    if role is .Assistant {
+        out.reasoning = text_field(m, "reasoning_content")
+        if out.reasoning.is_empty() { out.reasoning = text_field(m, "thinking") }
+        if m.get("tool_calls") is .Some(calls) && !calls.is_null() {
+            let it = calls.elems()
+            while it.next(calls) is .Some(c) { out.tool_calls.push(read_call(c)?) }
+        }
+    }
+    if role is .Tool { out.tool_call_id = text_field(m, "tool_call_id") }
+    out
+}
+
+/// Text, or a list of text parts, which are joined by blank lines.
+priv fn read_content(c: std.json.DocNode) -> str fails { ChatError } {
+    if c.is_null() { return "" }
+    if c.as_str() is .Some(s) { return s }
+    if !c.is_array() { fail ChatError { why: "content is neither text nor a list" } }
+    let texts: Vec<str> = []
+    let it = c.elems()
+    while it.next(c) is .Some(part) {
+        let kind = text_field(part, "type")
+        if kind != "text" { fail ChatError { why: "content of type \"$kind\" is not supported" } }
+        texts.push(text_field(part, "text"))
+    }
+    std.text.join(texts, "\n\n")
+}
+
+priv fn read_call(c: std.json.DocNode) -> ToolCall fails { ChatError } {
+    let f = c.get("function") ?? fail ChatError { why: "tool call has no function" }
+    for holder in [c, f] {
+        if holder.get("namespace") is .Some(ns) && !ns.is_null() { fail ChatError { why: "tool namespaces must be part of the name" } }
+    }
+    let arguments = f.get("arguments") ?? fail ChatError { why: "tool call has no arguments" }
+    ToolCall {
+        id: text_field(c, "id"), name: text_field(f, "name"),
+        arguments: arguments.as_str() ?? std.text.from_utf8_lossy(arguments.raw_bytes()),
+    }
+}

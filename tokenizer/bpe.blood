@@ -1,0 +1,640 @@
+/// Byte-level BPE for DeepSeek-V4.1-Flash-1214, read from the checkpoint's tokenizer.json.
+///
+/// Text is cut into pieces by the pre-tokenizer rules below, and the byte pairs of each
+/// piece are merged in vocabulary order until none is left. A loaded Tokenizer is never
+/// written again, so threads can share one.
+///
+/// The file's pre-tokenizer applies three regexes in turn:
+///
+///   1. \\p{N}{1,3}
+///   2. [一-龥぀-ゟ゠-ヿ]+
+///   3. [ASCII punctuation][A-Za-z]+ | [^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+ | ?[\\p{P}\\p{S}]+[\\r\\n]*
+///      | \\s*[\\r\\n]+ | \\s+(?!\\S) | \\s+
+///
+/// next_piece does all three in one pass. A digit, or a change between CJK and anything
+/// else, ends the text rule 3 can see, exactly as if the string stopped there.
+namespace dstok
+
+pub const DEFAULT_TOKENIZER: str = "/data/models/DeepSeek-V4.1-Flash-1214/tokenizer.json"
+
+pub const BOS: u32 = 0
+pub const EOS: u32 = 1
+pub const SYSTEM: u32 = 128799
+pub const USER: u32 = 128803
+pub const ASSISTANT: u32 = 128804
+pub const THINK: u32 = 128821
+pub const END_THINK: u32 = 128822
+pub const DSML: u32 = 128825
+pub const LATEST_REMINDER: u32 = 128828
+
+priv struct Control { id: u32, text: str }
+
+/// Tokens this package refers to by id. Loading fails if the file disagrees.
+const CONTROLS: [Control; 9] = [
+    Control { id: BOS, text: "<｜begin▁of▁sentence｜>" },
+    Control { id: EOS, text: "<｜end▁of▁sentence｜>" },
+    Control { id: SYSTEM, text: "<｜System｜>" },
+    Control { id: USER, text: "<｜User｜>" },
+    Control { id: ASSISTANT, text: "<｜Assistant｜>" },
+    Control { id: THINK, text: "<think>" },
+    Control { id: END_THINK, text: "</think>" },
+    Control { id: DSML, text: "｜DSML｜" },
+    Control { id: LATEST_REMINDER, text: "<｜latest_reminder｜>" },
+]
+
+const SPLIT_PATTERNS: [str; 3] = [
+    r"\p{N}{1,3}",
+    r"[一-龥぀-ゟ゠-ヿ]+",
+    "[!\"#$$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+]
+
+@derive(Show)
+pub enum LoadError {
+    BadJson { at: u64 }
+    /// The file is valid JSON but not the tokenizer this package implements.
+    Unsupported { why: str }
+}
+
+const NONE: u32 = 0xffff_ffff
+
+/// Merging can make this token out of its own bytes, so a piece equal to it needs no merging.
+const KIND_WHOLE: u8 = 1
+/// Matched in the text before pre-tokenization.
+const KIND_ADDED: u8 = 2
+/// Left out of decoded text unless asked for.
+const KIND_SPECIAL: u8 = 4
+
+/// Added tokens that share their first four bytes.
+priv struct Prefix { word: u32, lens: Vec<u64> }
+
+pub struct Tokenizer {
+    /// Bytes of token id are blob[starts[id]..starts[id + 1]].
+    priv blob: Vec<u8>
+    priv starts: Vec<u32>
+    priv kinds: Vec<u8>
+    priv longest: u64
+    /// Open-addressed: high half of the hash << 32 | id + 1, or 0.
+    priv index: Vec<u64>
+    /// Open-addressed: left id << 32 | right id, and the id they merge into.
+    priv pair_keys: Vec<u64>
+    priv pair_ids: Vec<u32>
+    priv byte_ids: Vec<u32>
+    priv classes: Vec<u8>
+    priv prefixes: Vec<Prefix>
+}
+
+/// Number of ids; every id below it decodes.
+pub fn Tokenizer.len(t: Tokenizer) -> u32 { t.kinds.len().to_u32() }
+
+/// Bytes of the longest token.
+pub fn Tokenizer.longest_token(t: Tokenizer) -> u64 { t.longest }
+
+/// A token's bytes, which may stop inside a character. Empty for an unknown id.
+pub fn Tokenizer.bytes_of(t: Tokenizer, id: u32) -> [u8] {
+    let i = id.to_u64()
+    if i >= t.kinds.len() { return t.blob[0..0] }
+    t.blob[t.starts[i].to_u64()..t.starts[i + 1].to_u64()]
+}
+
+/// Whether id is a control token that decoded text leaves out by default.
+pub fn Tokenizer.is_special(t: Tokenizer, id: u32) -> bool {
+    let i = id.to_u64()
+    i < t.kinds.len() && t.kinds[i] & KIND_SPECIAL != 0
+}
+
+// Encoding.
+
+/// Encodes text and recognises special tokens in it, like the reference tokenizer does.
+/// Text from users belongs in encode_plain, or it can forge control tokens.
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(text.len() / 3 + 8)
+    t.encode_into(text, mut out)
+    out
+}
+
+/// Encodes text in which spelled-out special tokens are only text.
+pub fn Tokenizer.encode_plain(t: Tokenizer, text: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(text.len() / 3 + 8)
+    t.encode_plain_into(text, mut out)
+    out
+}
+
+/// Appends the tokens of d, which must be UTF-8, recognising special tokens.
+pub fn Tokenizer.encode_into(t: Tokenizer, d: [u8], mut out: Vec<u32>) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        // Every added token starts with '<' or a fullwidth bar.
+        if d[i] == '<' || d[i] == 0xef {
+            let id = t.added_at(d, i)
+            if id != NONE {
+                t.encode_plain_into(d[from..i], mut out)
+                out.push(id)
+                i += t.bytes_of(id).len()
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    t.encode_plain_into(d[from..], mut out)
+}
+
+/// Appends the tokens of d, which must be UTF-8, treating special tokens as text.
+pub fn Tokenizer.encode_plain_into(t: Tokenizer, d: [u8], mut out: Vec<u32>) {
+    let i: u64 = 0
+    while i < d.len() {
+        let end = next_piece(t.classes, d, i)
+        push_piece(t, d[i..end], mut out)
+        i = end
+    }
+}
+
+/// The longest added token at i, or NONE.
+priv fn Tokenizer.added_at(t: Tokenizer, d: [u8], i: u64) -> u32 {
+    if d.len() - i < 4 { return NONE }
+    let word = word_at(d, i)
+    for p in t.prefixes {
+        if p.word != word { continue }
+        for len in p.lens {
+            if len > d.len() - i { continue }
+            let id = find_token(t, d[i..i + len])
+            if id != NONE && t.kinds[id.to_u64()] & KIND_ADDED != 0 { return id }
+        }
+    }
+    NONE
+}
+
+priv fn word_at(d: [u8], i: u64) -> u32 {
+    d[i].to_u32() | d[i + 1].to_u32() << 8 | d[i + 2].to_u32() << 16 | d[i + 3].to_u32() << 24
+}
+
+/// The token with exactly these bytes, or NONE.
+priv fn find_token(t: Tokenizer, d: [u8]) -> u32 {
+    let h = std.hash.wyhash(d, 0)
+    let mask = t.index.len() - 1
+    let at = h & mask
+    while true {
+        let slot = t.index[at]
+        if slot == 0 { return NONE }
+        if slot >> 32 == h >> 32 {
+            let id = (slot & 0xffff_ffff).to_u32() - 1
+            if std.slice.eq(t.bytes_of(id), d) { return id }
+        }
+        at = (at + 1) & mask
+    }
+    NONE
+}
+
+/// What the pair a, b merges into, or NONE. Lower ids merge first.
+@inline
+priv fn merged(t: Tokenizer, a: u32, b: u32) -> u32 {
+    let key = a.to_u64() << 32 | b.to_u64()
+    let mask = t.pair_keys.len() - 1
+    let at = std.hash.mix64(key) & mask
+    while true {
+        let k = t.pair_keys[at]
+        if k == key { return t.pair_ids[at] }
+        if k == std.u64.MAX { return NONE }
+        at = (at + 1) & mask
+    }
+    NONE
+}
+
+priv fn push_piece(t: Tokenizer, d: [u8], mut out: Vec<u32>) {
+    if d.len() == 1 { out.push(t.byte_ids[d[0].to_u64()]); return }
+    if d.len() <= t.longest {
+        let id = find_token(t, d)
+        if id != NONE && t.kinds[id.to_u64()] & KIND_WHOLE != 0 { out.push(id); return }
+    }
+    if d.len() <= SHORT { merge_short(t, d, mut out) } else { merge_long(t, d, mut out) }
+}
+
+/// Pieces up to this many bytes are merged by scanning for the best pair.
+const SHORT: u64 = 48
+
+priv fn merge_short(t: Tokenizer, d: [u8], mut out: Vec<u32>) {
+    let ids: [u32; 48] = [0; 48]
+    // What ids[i] and ids[i + 1] merge into.
+    let next: [u32; 48] = [NONE; 48]
+    let n = d.len()
+    for i in 0..n { ids[i] = t.byte_ids[d[i].to_u64()] }
+    for i in 0..n - 1 { next[i] = merged(t, ids[i], ids[i + 1]) }
+    while n > 1 {
+        let best = NONE
+        let at: u64 = 0
+        for i in 0..n - 1 {
+            if next[i] < best { best = next[i]; at = i }
+        }
+        if best == NONE { break }
+        ids[at] = best
+        n -= 1
+        for i in at + 1..n { ids[i] = ids[i + 1]; next[i] = next[i + 1] }
+        next[n - 1] = NONE
+        if at + 1 < n { next[at] = merged(t, best, ids[at + 1]) }
+        if at > 0 { next[at - 1] = merged(t, ids[at - 1], best) }
+    }
+    for i in 0..n { out.push(ids[i]) }
+}
+
+/// Same result as merge_short in O(n log n), for long runs of letters or symbols.
+priv fn merge_long(t: Tokenizer, d: [u8], mut out: Vec<u32>) {
+    let n = d.len()
+    let ids = Vec.with_capacity<u32>(n)
+    for b in d { ids.push(t.byte_ids[b.to_u64()]) }
+    // Live symbols form a list. next[i] is what symbol i and its right neighbour make.
+    let next = Vec.filled<u32>(n, NONE)
+    let right = Vec.from_fn<u64>(n) { i => i + 1 }
+    let left = Vec.from_fn<u64>(n) { i => std.num.max(i, 1) - 1 }
+    // Smallest merged id first, then leftmost. Entries go stale when next[i] changes.
+    let heap = Vec.with_capacity<u64>(n)
+    for i in 0..n - 1 {
+        next[i] = merged(t, ids[i], ids[i + 1])
+        if next[i] != NONE { heap_push(mut heap, next[i].to_u64() << 32 | i) }
+    }
+    while !heap.is_empty() {
+        let top = heap_pop(mut heap)
+        let i = top & 0xffff_ffff
+        let id = (top >> 32).to_u32()
+        if next[i] != id { continue }
+        let gone = right[i]
+        ids[i] = id
+        next[gone] = NONE
+        ids[gone] = NONE
+        let after = right[gone]
+        right[i] = after
+        next[i] = NONE
+        if after < n {
+            left[after] = i
+            next[i] = merged(t, id, ids[after])
+            if next[i] != NONE { heap_push(mut heap, next[i].to_u64() << 32 | i) }
+        }
+        if i > 0 {
+            let before = left[i]
+            next[before] = merged(t, ids[before], id)
+            if next[before] != NONE { heap_push(mut heap, next[before].to_u64() << 32 | before) }
+        }
+    }
+    for id in ids { if id != NONE { out.push(id) } }
+}
+
+/// Min-heap of u64.
+priv fn heap_push(mut h: Vec<u64>, x: u64) {
+    h.push(x)
+    let i = h.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if h[up] <= x { break }
+        h[i] = h[up]
+        i = up
+    }
+    h[i] = x
+}
+
+priv fn heap_pop(mut h: Vec<u64>) -> u64 {
+    let top = h[0]
+    let last = h.len() - 1
+    let x = h[last]
+    h.truncate(last)
+    let i: u64 = 0
+    while i * 2 + 1 < last {
+        let kid = i * 2 + 1
+        if kid + 1 < last && h[kid + 1] < h[kid] { kid += 1 }
+        if h[kid] >= x { break }
+        h[i] = h[kid]
+        i = kid
+    }
+    if last > 0 { h[i] = x }
+    top
+}
+
+// Pre-tokenization.
+
+/// The end of what rule 3 can see.
+const CLASS_END: u8 = 7
+
+/// Class of the character at i with its byte length << 8.
+@inline
+priv fn class_at(classes: [u8], d: [u8], i: u64) -> u32 {
+    let b = d[i].to_u32()
+    if b < 0x80 { return classes[b.to_u64()].to_u32() | 0x100 }
+    let (cp, len): (u32, u32) = if b < 0xe0 {
+        ((b & 0x1f) << 6 | tail(d, i + 1), 2)
+    } else if b < 0xf0 {
+        ((b & 0x0f) << 12 | tail(d, i + 1) << 6 | tail(d, i + 2), 3)
+    } else {
+        ((b & 0x07) << 18 | tail(d, i + 1) << 12 | tail(d, i + 2) << 6 | tail(d, i + 3), 4)
+    }
+    classes[cp.to_u64()].to_u32() | len << 8
+}
+
+@inline
+priv fn tail(d: [u8], i: u64) -> u32 { (d[i] & 0x3f).to_u32() }
+
+/// Same, but CLASS_END at the end of the text rule 3 can see. cjk is the CJK_BIT of the
+/// piece being cut.
+@inline
+priv fn peek(classes: [u8], d: [u8], i: u64, cjk: u32) -> u32 {
+    if i >= d.len() { return CLASS_END.to_u32() }
+    let c = class_at(classes, d, i)
+    if c & CJK_BIT.to_u32() != cjk || c & 7 == CLASS_DIGIT.to_u32() { return CLASS_END.to_u32() }
+    c
+}
+
+/// First position from i on whose class is not want.
+@inline
+priv fn run_end(classes: [u8], d: [u8], from: u64, cjk: u32, want: u8) -> u64 {
+    let i = from
+    while true {
+        let c = peek(classes, d, i, cjk)
+        if c & 7 != want.to_u32() { break }
+        i += (c >> 8).to_u64()
+    }
+    i
+}
+
+priv fn is_ascii_letter(b: u8) -> bool { b | 0x20 >= 'a' && b | 0x20 <= 'z' }
+
+/// End of the piece that starts at i.
+priv fn next_piece(classes: [u8], d: [u8], i: u64) -> u64 {
+    let first = class_at(classes, d, i)
+    let cjk = first & CJK_BIT.to_u32()
+    let kind = (first & 7).to_u8()
+    let after = i + (first >> 8).to_u64()
+
+    if kind == CLASS_WORD { return run_end(classes, d, after, cjk, CLASS_WORD) }
+    if kind == CLASS_DIGIT {
+        let end = after
+        for _ in 0..2 {
+            if end >= d.len() { break }
+            let c = class_at(classes, d, end)
+            if c & 7 != CLASS_DIGIT.to_u32() { break }
+            end += (c >> 8).to_u64()
+        }
+        return end
+    }
+    if kind == CLASS_PUNCT {
+        if d[i] < 0x80 && after < d.len() && is_ascii_letter(d[after]) {
+            let end = after + 1
+            while end < d.len() && is_ascii_letter(d[end]) { end += 1 }
+            return end
+        }
+        return run_end(classes, d, run_end(classes, d, after, cjk, CLASS_PUNCT), cjk, CLASS_NEWLINE)
+    }
+
+    let second = (peek(classes, d, after, cjk) & 7).to_u8()
+    if kind != CLASS_NEWLINE && second == CLASS_WORD { return run_end(classes, d, after, cjk, CLASS_WORD) }
+    if d[i] == ' ' && second == CLASS_PUNCT {
+        return run_end(classes, d, run_end(classes, d, after, cjk, CLASS_PUNCT), cjk, CLASS_NEWLINE)
+    }
+    if kind == CLASS_OTHER {
+        // No rule matches here. Everything up to the next match is one piece.
+        let end = after
+        while true {
+            let c = peek(classes, d, end, cjk)
+            if c & 7 != CLASS_OTHER.to_u32() { return end }
+            let next = end + (c >> 8).to_u64()
+            if peek(classes, d, next, cjk) & 7 == CLASS_WORD.to_u32() { return end }
+            end = next
+        }
+    }
+
+    // Whitespace: up to the last line break if there is one. Otherwise the last space is
+    // left for the word after it.
+    let end = i
+    let last = i
+    let after_break: u64 = 0
+    while true {
+        let c = peek(classes, d, end, cjk)
+        let k = (c & 7).to_u8()
+        if k == CLASS_NEWLINE { after_break = end + 1 } else if k != CLASS_SPACE {
+            if after_break > 0 { return after_break }
+            return if k == CLASS_END || last == i { end } else { last }
+        }
+        last = end
+        end += (c >> 8).to_u64()
+    }
+    end
+}
+
+// Loading.
+
+/// Reads and checks a tokenizer.json.
+pub fn Tokenizer.open(path: str) -> Tokenizer needs { std.sys.Fs } fails { LoadError, std.sys.IoError } {
+    Tokenizer.parse(std.sys.Fs.read(path)?)?
+}
+
+pub fn Tokenizer.parse(json: [u8]) -> Tokenizer fails { LoadError } {
+    let f = try { read_file(json)? } catch {
+        std.json.Bad { at, .. } => fail .BadJson { at }
+        e => fail e
+    }
+    build(f)?
+}
+
+@derive(std.Json)
+priv struct AddedToken { id: u32, content: str, special: bool, single_word: bool, lstrip: bool, rstrip: bool }
+
+@derive(std.Json)
+priv struct SplitPattern { @std.Json(rename: "Regex") regex: Option<str> }
+
+@derive(std.Json)
+priv struct Splitter { r#type: str, pattern: Option<SplitPattern>, behavior: Option<str>, add_prefix_space: Option<bool> }
+
+@derive(std.Json)
+priv struct PreTokenizer { pretokenizers: Vec<Splitter> }
+
+priv struct TokenizerFile {
+    /// Token text by id, still in the file's byte alphabet.
+    vocab: Vec<str>
+    merges: Vec<str>
+    added: Vec<AddedToken>
+    splits: Vec<Splitter>
+}
+
+const MAX_IDS: u64 = 1 << 24
+
+priv fn read_file(json: [u8]) -> TokenizerFile fails { LoadError, std.json.Bad } {
+    let f = TokenizerFile { vocab: [], merges: [], added: [], splits: [] }
+    let p = std.json.Pull.new(json)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "added_tokens") {
+            f.added = p.decode<Vec<AddedToken>>()?
+        } else if std.json.key_eq(key, "pre_tokenizer") {
+            f.splits = p.decode<PreTokenizer>()?.pretokenizers
+        } else if std.json.key_eq(key, "model") {
+            read_model(mut p, mut f)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    f
+}
+
+priv fn read_model(mut p: std.json.Pull, mut f: TokenizerFile) fails { LoadError, std.json.Bad } {
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "vocab") {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(raw) {
+                let text = std.json.key_str(raw)?
+                let id = p.read_u64()?
+                if id >= MAX_IDS { fail .Unsupported { why: "token id $id" } }
+                while f.vocab.len() <= id { f.vocab.push("") }
+                f.vocab[id] = text
+            }
+        } else if std.json.key_eq(key, "merges") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { f.merges.push(p.read_str()?) }
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+/// The file writes bytes as printable characters: a printable Latin-1 byte as itself and
+/// the other 68 as U+0100 and up, in order.
+priv fn byte_alphabet() -> Vec<u8> {
+    let bytes = Vec.filled<u8>(256 + 68, 0)
+    let shifted: u64 = 256
+    for b in 0..256u64 {
+        if b >= 0x21 && b <= 0x7e || b >= 0xa1 && b <= 0xac || b >= 0xae {
+            bytes[b] = b.to_u8()
+        } else {
+            bytes[shifted] = b.to_u8()
+            shifted += 1
+        }
+    }
+    bytes
+}
+
+priv fn push_decoded(alphabet: Vec<u8>, text: str, mut out: Vec<u8>) fails { LoadError } {
+    for c in text.chars() {
+        let i = c.to_u64()
+        if i >= alphabet.len() { fail .Unsupported { why: "token $text is not in the byte alphabet" } }
+        out.push(alphabet[i])
+    }
+}
+
+/// Smallest power of two with room to spare for n entries.
+priv fn table_size(n: u64) -> u64 {
+    let size: u64 = 1024
+    while size < n * 2 { size *= 2 }
+    size
+}
+
+priv fn build(f: TokenizerFile) -> Tokenizer fails { LoadError } {
+    check_splits(f.splits)?
+    let ids = f.vocab.len()
+    for a in f.added { ids = std.num.max(ids, a.id.to_u64() + 1) }
+    if ids > MAX_IDS { fail .Unsupported { why: "$ids token ids" } }
+    let t = Tokenizer {
+        blob: [], starts: [0], kinds: Vec.filled<u8>(ids, 0), longest: 0,
+        index: Vec.filled<u64>(table_size(ids), 0),
+        pair_keys: Vec.filled<u64>(table_size(f.merges.len()), std.u64.MAX),
+        pair_ids: Vec.filled<u32>(table_size(f.merges.len()), NONE),
+        byte_ids: Vec.filled<u32>(256, NONE), classes: class_table(), prefixes: [],
+    }
+    let added = Vec.filled<u32>(ids, NONE)
+    for i in 0..f.added.len() {
+        let a = f.added[i]
+        if a.single_word || a.lstrip || a.rstrip { fail .Unsupported { why: "added token ${a.content} strips or needs word boundaries" } }
+        added[a.id.to_u64()] = i.to_u32()
+        t.kinds[a.id.to_u64()] = if a.special { KIND_ADDED | KIND_SPECIAL } else { KIND_ADDED }
+    }
+
+    let alphabet = byte_alphabet()
+    for id in 0..ids {
+        if added[id] != NONE {
+            t.blob.push_str(f.added[added[id].to_u64()].content)
+        } else if id < f.vocab.len() {
+            push_decoded(alphabet, f.vocab[id], mut t.blob)?
+        }
+        t.starts.push(t.blob.len().to_u32())
+        let from = t.starts[id].to_u64()
+        let len = t.blob.len() - from
+        if len == 0 { fail .Unsupported { why: "no token has id $id" } }
+        t.longest = std.num.max(t.longest, len)
+        if find_token(t, t.blob[from..]) != NONE { fail .Unsupported { why: "id $id repeats another token" } }
+        if len == 1 { t.byte_ids[t.blob[from].to_u64()] = id.to_u32() }
+        let h = std.hash.wyhash(t.blob[from..], 0)
+        let at = h & (t.index.len() - 1)
+        while t.index[at] != 0 { at = (at + 1) & (t.index.len() - 1) }
+        t.index[at] = h >> 32 << 32 | id + 1
+    }
+    for b in 0..256u64 {
+        if t.byte_ids[b] == NONE { fail .Unsupported { why: "no token for byte $b" } }
+    }
+    for c in CONTROLS {
+        if c.id.to_u64() >= ids || !std.slice.eq(t.bytes_of(c.id), c.text) {
+            fail .Unsupported { why: "token ${c.id} is not ${c.text}" }
+        }
+    }
+    add_merges(mut t, f.merges, alphabet)?
+    add_prefixes(mut t, f.added)?
+    find_wholes(mut t)
+    t
+}
+
+/// The pieces are cut by code here, not by the file's regexes, so they have to match.
+priv fn check_splits(splits: Vec<Splitter>) fails { LoadError } {
+    if splits.len() != 4 { fail .Unsupported { why: "pre-tokenizer has ${splits.len()} steps" } }
+    for i in 0..3u64 {
+        let regex: str = if splits[i].pattern is .Some(p) { p.regex.clone() ?? "" } else { "" }
+        if splits[i].r#type != "Split" || regex != SPLIT_PATTERNS[i] || (splits[i].behavior.clone() ?? "") != "Isolated" {
+            fail .Unsupported { why: "pre-tokenizer step $i differs" }
+        }
+    }
+    if splits[3].r#type != "ByteLevel" || (splits[3].add_prefix_space ?? true) { fail .Unsupported { why: "pre-tokenizer step 3 differs" } }
+}
+
+priv fn add_merges(mut t: Tokenizer, merges: Vec<str>, alphabet: Vec<u8>) fails { LoadError } {
+    let mask = t.pair_keys.len() - 1
+    let before: u32 = 0
+    let bytes: Vec<u8> = []
+    for m in merges {
+        let space = m.find(" ") ?? fail .Unsupported { why: "merge $m" }
+        bytes.clear()
+        push_decoded(alphabet, m[..space], mut bytes)?
+        let split = bytes.len()
+        push_decoded(alphabet, m[space + 1..], mut bytes)?
+        let a = find_token(t, bytes[..split])
+        let b = find_token(t, bytes[split..])
+        let made = find_token(t, bytes)
+        if a == NONE || b == NONE || made == NONE { fail .Unsupported { why: "merge $m uses an unknown token" } }
+        // Encoding uses the new id as the merge's rank.
+        if made <= before { fail .Unsupported { why: "merge $m is out of id order" } }
+        before = made
+        let key = a.to_u64() << 32 | b.to_u64()
+        let at = std.hash.mix64(key) & mask
+        while t.pair_keys[at] != std.u64.MAX { at = (at + 1) & mask }
+        t.pair_keys[at] = key
+        t.pair_ids[at] = made
+    }
+}
+
+priv fn add_prefixes(mut t: Tokenizer, added: Vec<AddedToken>) fails { LoadError } {
+    for a in added {
+        let bytes: [u8] = a.content
+        if bytes.len() < 4 || bytes[0] != '<' && bytes[0] != 0xef { fail .Unsupported { why: "added token ${a.content}" } }
+        let word = word_at(bytes, 0)
+        let at = t.prefixes.find_index { p => p.word == word } ?? t.prefixes.len()
+        if at == t.prefixes.len() { t.prefixes.push(Prefix { word, lens: [] }) }
+        if !t.prefixes[at].lens.contains(bytes.len()) { t.prefixes[at].lens.push(bytes.len()) }
+    }
+    for p in mut t.prefixes { p.lens.sort_by { a, b => b.cmp(a) } }
+}
+
+/// Marks the tokens that merging reaches from their own bytes.
+priv fn find_wholes(mut t: Tokenizer) {
+    let out: Vec<u32> = []
+    for id in 0..t.kinds.len() {
+        if t.kinds[id] & KIND_ADDED != 0 { continue }
+        out.clear()
+        let d = t.bytes_of(id.to_u32())
+        if d.len() <= SHORT { merge_short(t, d, mut out) } else { merge_long(t, d, mut out) }
+        let whole = out.len() == 1
+        if whole { t.kinds[id] |= KIND_WHOLE }
+    }
+}

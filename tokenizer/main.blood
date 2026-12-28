@@ -1,0 +1,123 @@
+/// Command-line access to the tokenizer, for checks and measurements.
+namespace dstok
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(default: "/data/models/DeepSeek-V4.1-Flash-1214/tokenizer.json", value_name: "FILE", help: "tokenizer.json to use") tokenizer: str,
+    @cli.Command(value_name: "TEXT", help: "print the token ids of TEXT") encode: Option<str>,
+    @cli.Command(value_name: "FILE", help: "print the prompt and token ids of a chat request body") chat: Option<str>,
+    @cli.Command(value_name: "FILE", help: "check encoding against reference vectors") verify: Option<str>,
+    @cli.Command(value_name: "FILE", help: "check decoding against reference vectors") verify_decode: Option<str>,
+    @cli.Command(value_name: "FILE", help: "measure speed on a text file, on one thread") bench: Option<str>,
+}
+
+/// One text with its ids as the reference tokenizer encodes it: with special tokens
+/// recognised, and with them taken as text.
+@derive(std.Json)
+pub struct EncodeCase { pub text: str, pub ids: Vec<u32>, pub plain: Vec<u32> }
+
+@derive(std.Json)
+pub struct DecodeCase { pub ids: Vec<u32>, pub text: str }
+
+/// Text of ids decoded one at a time.
+pub fn stream_all(t: Tokenizer, ids: Vec<u32>) -> str {
+    let s = StreamDecoder.raw(t)
+    let out = std.bytes.Bytes.new()
+    for id in ids {
+        s.push(t, id)
+        out.push_bytes(s.text())
+    }
+    s.finish()
+    out.push_bytes(s.text())
+    out.into_str() ?? "a push returned part of a character"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        run(cli.parse<Args>(std.os.args())?)?
+    } catch {
+        std.sys.IoError { .. } => failed("cannot read or write a file")
+        std.json.Bad { at, .. } => failed("vectors are not valid at byte $at")
+        ChatError { why } => failed(why)
+        LoadError.BadJson { at } => failed("tokenizer is not valid at byte $at")
+        LoadError.Unsupported { why } => failed("tokenizer is not supported: $why")
+        u => cli.report(u)
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("dstok: $why")
+    1
+}
+
+priv fn run(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, ChatError, LoadError } {
+    let started = std.perf.now_ns()
+    let t = Tokenizer.open(a.tokenizer)?
+    let load_ms = (std.perf.now_ns() - started) / 1_000_000
+    if a.encode is .Some(text) { std.sys.Stdio.write_out("${t.encode(text)}\n")? }
+    if a.chat is .Some(path) {
+        let prompt = ChatRequest.parse(std.sys.Fs.read(path)?)?.render()?
+        std.sys.Stdio.write_out("${prompt.show(t)}\n${prompt.encode(t)}\n")?
+    }
+    let wrong: u64 = 0
+    if a.verify is .Some(path) {
+        let cases = std.json.decode_bytes<Vec<EncodeCase>>(std.sys.Fs.read(path)?)?
+        for c in cases {
+            if t.encode(c.text) != c.ids || t.encode_plain(c.text) != c.plain || t.decode(c.ids, false) != c.text || stream_all(t, c.ids) != c.text {
+                wrong += 1
+                if wrong <= 5 { std.sys.Stdio.write_out("differs: ${std.json.encode(c)}\n     got: ${t.encode(c.text)} ${t.encode_plain(c.text)}\n")? }
+            }
+        }
+        std.sys.Stdio.write_out("encode: ${cases.len()} cases, $wrong wrong\n")?
+    }
+    if a.verify_decode is .Some(path) {
+        let cases = std.json.decode_bytes<Vec<DecodeCase>>(std.sys.Fs.read(path)?)?
+        let bad: u64 = 0
+        for c in cases {
+            if t.decode(c.ids, false) != c.text || stream_all(t, c.ids) != c.text {
+                bad += 1
+                if bad <= 5 { std.sys.Stdio.write_out("differs: ${std.json.encode(c)}\n     got: ${t.decode(c.ids, false)}\n")? }
+            }
+        }
+        std.sys.Stdio.write_out("decode: ${cases.len()} cases, $bad wrong\n")?
+        wrong += bad
+    }
+    if a.bench is .Some(path) { bench(t, std.sys.Fs.read(path)?, load_ms)? }
+    if wrong > 0 { 1 } else { 0 }
+}
+
+/// Fastest of several runs of f, in nanoseconds.
+priv fn fastest(f: () -> ()) -> u64 {
+    let best = std.u64.MAX
+    for _ in 0..7 {
+        let from = std.perf.now_ns()
+        f()
+        best = std.num.min(best, std.perf.now_ns() - from)
+    }
+    std.num.max(best, 1)
+}
+
+priv fn per_second(n: u64, ns: u64) -> u64 { n * 1_000_000_000 / ns }
+
+priv fn bench(t: Tokenizer, text: Vec<u8>, load_ms: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ids: Vec<u32> = []
+    let encode_ns = fastest() { ids.clear(); t.encode_plain_into(text, mut ids) }
+    let n = ids.len()
+    let s = StreamDecoder.raw(t)
+    let bytes: u64 = 0
+    let decode_ns = fastest() {
+        bytes = 0
+        for id in ids { s.push(t, id); bytes += s.text().len() }
+    }
+    let vocab = t.len()
+    // A few likely tokens over a broad tail, the usual shape of a model's output.
+    let logits = Vec.from_fn<f32>(vocab.to_u64()) { i => (std.hash.mix64(i) % 20000).to_f32() / 1000.0 - 15.0 }
+    for i in 0..20u64 { logits[777 * (i + 1)] = 20.0 - i.to_f32() / 2.0 }
+    let picked: u64 = 0
+    let greedy_ns = fastest() { for _ in 0..200 { picked += (argmax(logits) ?? 0).to_u64() } } / 200
+    let full = Sampler.new(SamplingParams { temperature: 0.7, top_p: 0.95, top_k: 0 }, 1, vocab) ?? return
+    let top_p_ns = fastest() { for _ in 0..200 { picked += (full.sample(logits) ?? 0).to_u64() } } / 200
+    picked.black_box()
+    std.sys.Stdio.write_out("load         $load_ms ms\nencode       ${per_second(n, encode_ns)} tok/s, ${per_second(text.len(), encode_ns) / 1_000_000} MB/s ($n tokens, ${text.len()} bytes)\nstream       ${per_second(n, decode_ns)} tok/s ($bytes bytes)\ngreedy       ${greedy_ns / 1000} us per token\ntop-p sample ${top_p_ns / 1000} us per token\n")?
+}

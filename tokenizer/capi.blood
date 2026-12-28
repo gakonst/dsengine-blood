@@ -1,0 +1,117 @@
+/// C ABI, for hosts that are not written in Blood. A Blood host should call the functions
+/// in the other files directly.
+///
+///     blood build . --emit cdylib --emit-header build/dstok.h -o build/libdstok.so
+///
+/// Handles are opaque numbers and 0 is never valid. A handle serves one call at a time and
+/// a call that finds it busy fails with DSTOK_BAD_HANDLE, so open one tokenizer per thread.
+/// Functions that fill a buffer return how many entries the result has. If that is more
+/// than the buffer holds, nothing was written and the call can be repeated with more room.
+namespace dstok
+
+pub const DSTOK_BAD_HANDLE: i64 = -1
+pub const DSTOK_BAD_INPUT: i64 = -2
+
+/// The kinds of StreamEvent as dstok_stream_push reports them.
+pub const DSTOK_TEXT: u32 = 0
+pub const DSTOK_THINK_START: u32 = 1
+pub const DSTOK_THINK_END: u32 = 2
+pub const DSTOK_STOP: u32 = 3
+
+/// Loads the tokenizer.json at path. 0 if it cannot be read or is not supported.
+@export("dstok_open")
+pub fn dstok_open(path: [u8]) -> u64 {
+    let name = std.text.from_utf8_slice(path) ?? return 0
+    provide { std.sys.Host } {
+        let t = Tokenizer.open(name) ?? return 0
+        match std.hot.try_box_new_shared(move t) { .Ok(h) => h, .Err(_) => 0 }
+    }
+}
+
+@export("dstok_close")
+pub fn dstok_close(tokenizer: u64) -> bool { std.hot.try_box_drop<Tokenizer>(tokenizer) }
+
+priv fn give<T: Copy>(from: [T], mut to: [T]) -> i64 {
+    if from.len() <= to.len() { for i in 0..from.len() { to[i] = from[i] } }
+    from.len().to_i64()
+}
+
+/// Token ids of UTF-8 text. special recognises control tokens spelled out in it, which is
+/// only safe for text you wrote yourself.
+@export("dstok_encode")
+pub fn dstok_encode(tokenizer: u64, text: [u8], special: bool, mut ids: [u32]) -> i64 {
+    std.bytes.validate_utf8(text) ?? return DSTOK_BAD_INPUT
+    let made: Vec<u32> = []
+    let done = std.hot.try_with_box<Tokenizer, ()>(tokenizer) { t =>
+        if special { t.encode_into(text, mut made) } else { t.encode_plain_into(text, mut made) }
+    }
+    if done is .None { return DSTOK_BAD_HANDLE }
+    give(made, mut ids)
+}
+
+/// Prompt ids for the JSON body of a /v1/chat/completions request.
+@export("dstok_render_chat")
+pub fn dstok_render_chat(tokenizer: u64, body: [u8], mut ids: [u32]) -> i64 {
+    let prompt = render_body(body) ?? return DSTOK_BAD_INPUT
+    let made = std.hot.try_with_box<Tokenizer, Vec<u32>>(tokenizer) { t => prompt.encode(t) } ?? return DSTOK_BAD_HANDLE
+    give(made, mut ids)
+}
+
+priv fn render_body(body: [u8]) -> Prompt fails { ChatError } { ChatRequest.parse(body)?.render()? }
+
+/// Starts decoding the reply to a prompt, or every token as text when raw. 0 on failure.
+@export("dstok_stream_open")
+pub fn dstok_stream_open(tokenizer: u64, prompt: [u32], raw: bool) -> u64 {
+    let s = std.hot.try_with_box<Tokenizer, StreamDecoder>(tokenizer) { t =>
+        if raw { StreamDecoder.raw(t) } else { StreamDecoder.chat(t, prompt) }
+    } ?? return 0
+    match std.hot.try_box_new_shared(move s) { .Ok(h) => h, .Err(_) => 0 }
+}
+
+/// Decodes one token and returns the bytes of text it completed, always whole characters.
+/// text needs room for 3 bytes per byte of the longest token, plus 3; 512 is enough. With
+/// less, the text of this token is lost.
+@export("dstok_stream_push")
+pub fn dstok_stream_push(tokenizer: u64, stream: u64, id: u32, mut text: [u8], mut event: u32) -> i64 {
+    let s = std.hot.try_box_take<StreamDecoder>(stream) ?? return DSTOK_BAD_HANDLE
+    let seen = std.hot.try_with_box<Tokenizer, StreamEvent>(tokenizer) { t => s.push(t, id) }
+    let n = if seen is .Some(_) { give(s.text(), mut text) } else { DSTOK_BAD_HANDLE }
+    event = match seen {
+        .Some(.ThinkStart) => DSTOK_THINK_START
+        .Some(.ThinkEnd) => DSTOK_THINK_END
+        .Some(.Stop) => DSTOK_STOP
+        _ => DSTOK_TEXT
+    }
+    let _ = std.hot.try_box_put(stream, move s)
+    n
+}
+
+/// Ends the stream and returns what was left of an unfinished character, at most 3 bytes.
+@export("dstok_stream_finish")
+pub fn dstok_stream_finish(stream: u64, mut text: [u8]) -> i64 {
+    let s = std.hot.try_box_take<StreamDecoder>(stream) ?? return DSTOK_BAD_HANDLE
+    s.finish()
+    let n = give(s.text(), mut text)
+    let _ = std.hot.try_box_put(stream, move s)
+    n
+}
+
+@export("dstok_stream_close")
+pub fn dstok_stream_close(stream: u64) -> bool { std.hot.try_box_drop<StreamDecoder>(stream) }
+
+/// A sampler for vocab logits. 0 if a parameter is out of range.
+@export("dstok_sampler_open")
+pub fn dstok_sampler_open(temperature: f32, top_p: f32, top_k: u32, seed: u64, vocab: u32) -> u64 {
+    let s = Sampler.new(SamplingParams { temperature, top_p, top_k }, seed, vocab) ?? return 0
+    match std.hot.try_box_new_shared(move s) { .Ok(h) => h, .Err(_) => 0 }
+}
+
+/// The next token id, or DSTOK_BAD_INPUT if no logit can be picked.
+@export("dstok_sample")
+pub fn dstok_sample(sampler: u64, logits: [f32]) -> i64 {
+    let id = std.hot.try_with_box_mut<Sampler, Option<u32>>(sampler) { mut s => s.sample(logits) } ?? return DSTOK_BAD_HANDLE
+    if id is .Some(x) { x.to_i64() } else { DSTOK_BAD_INPUT }
+}
+
+@export("dstok_sampler_close")
+pub fn dstok_sampler_close(sampler: u64) -> bool { std.hot.try_box_drop<Sampler>(sampler) }

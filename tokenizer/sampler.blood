@@ -1,0 +1,277 @@
+/// Picks the next token from logits. Nothing here allocates once a Sampler exists.
+namespace dstok
+
+@derive(Copy, Eq, Show)
+pub struct SamplingParams {
+    /// 0 always takes the most likely token.
+    pub temperature: f32 = 1.0
+    /// Keep the most likely tokens until their probabilities add up to this.
+    pub top_p: f32 = 1.0
+    /// Keep this many of the most likely tokens. 0 keeps all.
+    pub top_k: u32 = 0
+}
+
+@derive(Show)
+pub struct BadSampling { pub why: str }
+
+/// Below this the most likely token practically always wins, so it is just taken.
+const MIN_TEMPERATURE: f32 = 0.0001
+
+pub struct Sampler {
+    priv params: SamplingParams
+    priv rng: u64
+    priv weights: Vec<f32>
+    /// Max-heap of weight bits << 32 | ~id, so equal weights order by id.
+    priv heap: Vec<u64>
+}
+
+/// A sampler for logits of up to vocab entries. Equal seeds give equal choices.
+pub fn Sampler.new(params: SamplingParams, seed: u64, vocab: u32) -> Sampler fails { BadSampling } {
+    if !(params.temperature >= 0.0) || params.temperature.is_infinite() {
+        fail BadSampling { why: "temperature must be 0 or more" }
+    }
+    if !(params.top_p > 0.0 && params.top_p <= 1.0) { fail BadSampling { why: "top_p must be above 0 and at most 1" } }
+    Sampler {
+        params, rng: seed, weights: Vec.filled<f32>(vocab.to_u64(), 0.0), heap: Vec.with_capacity<u64>(vocab.to_u64()),
+    }
+}
+
+/// The next token, or .None if no logit is a number above -inf or there are more logits
+/// than the sampler was made for. A logit of -inf or NaN is never picked.
+///
+/// top_k applies first; top_p then counts only the probability top_k left.
+@budget(max_heap_allocs: 0)
+pub fn Sampler.sample(mut s: Sampler, logits: [f32]) -> Option<u32> {
+    if logits.len() > s.weights.len() { return .None }
+    let best = argmax(logits) ?? return .None
+    let top = logits[best.to_u64()]
+    let p = s.params
+    if p.temperature < MIN_TEMPERATURE || p.top_k == 1 || top.is_infinite() { return .Some(best) }
+    let n = logits.len()
+    let total = softmax_weights(logits, top, 1.0 / p.temperature, mut s.weights)
+    let draw = next_unit(mut s.rng)
+    let keep = if p.top_k == 0 { n } else { std.num.min(p.top_k.to_u64(), n) }
+    if keep == n && p.top_p >= 1.0 { return .Some(pick(s.weights, n, draw * total) ?? best) }
+
+    // Gather a superset of the kept tokens, then pop it in order until enough is kept.
+    let enough = if keep == n { p.top_p.to_f64() * total } else { std.f64.INFINITY }
+    gather(s.weights, n, keep, enough, mut s.heap)
+    let size = s.heap.len()
+    let i = size / 2
+    while i > 0 { i -= 1; sift_down(mut s.heap, i, size) }
+    // Popped entries collect at the end of the heap's buffer, largest last.
+    let kept: u64 = 0
+    let mass: f64 = 0.0
+    while kept < keep && size > 0 && mass < enough {
+        size -= 1
+        s.heap.swap(0, size)
+        sift_down(mut s.heap, 0, size)
+        mass += weight_of(s.heap[size])
+        kept += 1
+    }
+    // With top_k, top_p is a share of what top_k kept.
+    let target = draw * (if keep == n { mass } else { nucleus(s.heap, kept, p.top_p.to_f64() * mass) })
+    let sum: f64 = 0.0
+    for k in 0..kept {
+        let entry = s.heap[s.heap.len() - 1 - k]
+        sum += weight_of(entry)
+        if sum > target { return .Some(id_of(entry)) }
+    }
+    .Some(best)
+}
+
+/// Mass of the fewest leading entries that reach want.
+priv fn nucleus(heap: [u64], kept: u64, want: f64) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0..kept {
+        sum += weight_of(heap[heap.len() - 1 - k])
+        if sum >= want { break }
+    }
+    sum
+}
+
+priv fn weight_of(entry: u64) -> f64 { std.f32.from_bits((entry >> 32).to_u32()).to_f64() }
+
+priv fn id_of(entry: u64) -> u32 { 0xffff_ffff - (entry & 0xffff_ffff).to_u32() }
+
+/// Fills heap with every weight at or above a cut, lowering the cut until there are count
+/// of them or they add up to mass.
+priv fn gather(w: [f32], n: u64, count: u64, mass: f64, mut heap: Vec<u64>) {
+    let cut: f32 = 0.015625
+    while true {
+        heap.clear()
+        let sum: f64 = 0.0
+        let i: u64 = 0
+        let cuts = std.simd.f32x8.splat(cut)
+        while i < n {
+            // Skip eight at a time where nothing qualifies, which is nearly everywhere.
+            if i + 8 <= n && !std.simd.boolx8.any(std.simd.f32x8.load_slice(w, i) >= cuts) { i += 8; continue }
+            let end = std.num.min(i + 8, n)
+            while i < end {
+                if w[i] >= cut {
+                    heap.push(w[i].to_bits().to_u64() << 32 | 0xffff_ffff - i)
+                    sum += w[i].to_f64()
+                }
+                i += 1
+            }
+        }
+        let lowest = cut == std.f32.MIN_POSITIVE
+        if lowest || sum >= mass || heap.len() >= count { return }
+        cut = std.f32.max(cut / 64.0, std.f32.MIN_POSITIVE)
+    }
+}
+
+priv fn sift_down(mut h: Vec<u64>, from: u64, len: u64) {
+    if from >= len { return }
+    let x = h[from]
+    let i = from
+    while i * 2 + 1 < len {
+        let kid = i * 2 + 1
+        if kid + 1 < len && h[kid + 1] > h[kid] { kid += 1 }
+        if h[kid] <= x { break }
+        h[i] = h[kid]
+        i = kid
+    }
+    h[i] = x
+}
+
+/// First id at which the running sum passes target.
+priv fn pick(w: [f32], n: u64, target: f64) -> Option<u32> {
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i + 8 <= n {
+        let next = sum + std.simd.f32x8.reduce_add(std.simd.f32x8.load_slice(w, i)).to_f64()
+        if next > target { break }
+        sum = next
+        i += 8
+    }
+    let last: Option<u32> = .None
+    while i < n {
+        if w[i] > 0.0 {
+            sum += w[i].to_f64()
+            last = .Some(i.to_u32())
+            if sum > target { return last }
+        }
+        i += 1
+    }
+    last
+}
+
+/// The most likely token, the lowest id on a tie, or .None if every logit is NaN or -inf.
+@budget(max_heap_allocs: 0)
+pub fn argmax(logits: [f32]) -> Option<u32> {
+    let floor = std.simd.f32x8.splat(-std.f32.INFINITY)
+    let best = floor
+    let i: u64 = 0
+    while i + 8 <= logits.len() {
+        let v = std.simd.f32x8.load_slice(logits, i)
+        // False for NaN, so NaN never gets in.
+        best = std.simd.f32x8.select(v > best, v, best)
+        i += 8
+    }
+    let top = -std.f32.INFINITY
+    for x in best.to_array() { if x > top { top = x } }
+    while i < logits.len() {
+        if logits[i] > top { top = logits[i] }
+        i += 1
+    }
+    if top == -std.f32.INFINITY { return .None }
+    let want = std.simd.f32x8.splat(top)
+    i = 0
+    while i + 8 <= logits.len() && !std.simd.boolx8.any(std.simd.f32x8.load_slice(logits, i) == want) { i += 8 }
+    while i < logits.len() {
+        if logits[i] == top { return .Some(i.to_u32()) }
+        i += 1
+    }
+    .None
+}
+
+/// Writes exp((x - top) * scale) and returns the sum. Weights below about 1e-38 become 0.
+priv fn softmax_weights(logits: [f32], top: f32, scale: f32, mut w: Vec<f32>) -> f64 {
+    let total: f64 = 0.0
+    let tops = std.simd.f32x8.splat(top)
+    let scales = std.simd.f32x8.splat(scale)
+    let i: u64 = 0
+    while i + 8 <= logits.len() {
+        let e = exp8((std.simd.f32x8.load_slice(logits, i) - tops) * scales)
+        std.simd.f32x8.store_slice(e, mut w, i)
+        total += e.reduce_add().to_f64()
+        i += 8
+    }
+    while i < logits.len() {
+        let e = exp8(std.simd.f32x8.splat((logits[i] - top) * scale)).lane(0)
+        w[i] = e
+        total += e.to_f64()
+        i += 1
+    }
+    total
+}
+
+/// exp of values at or below 0, to about 2e-7. 0 for NaN and below -87.
+@inline @overflow(wrap)
+priv fn exp8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let low = std.simd.f32x8.splat(-87.0)
+    let in_range = x > low
+    let y = std.simd.f32x8.select(in_range, x, low)
+    // y = n ln 2 + r with |r| <= ln 2 / 2.
+    let k = std.simd.f32x8.fma(y, std.simd.f32x8.splat(1.442695), std.simd.f32x8.splat(-0.5)).to_i32()
+    let n = k.to_f32()
+    let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-0.693359375), y)
+    r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(0.00021219444), r)
+    let p = std.simd.f32x8.splat(0.00019875691)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0013981999))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.008333452))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041665796))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.16666666))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.5))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0))
+    let ks = k.to_array()
+    let powers: [f32; 8] = [0.0; 8]
+    for i in 0..8u64 { powers[i] = std.f32.from_bits((ks[i] + 127).to_u32() << 23) }
+    std.simd.f32x8.select(in_range, p * std.simd.f32x8.from_array(powers), std.simd.f32x8.splat(0.0))
+}
+
+/// Uniform in [0, 1), from a splitmix64 stream.
+@overflow(wrap)
+priv fn next_unit(mut state: u64) -> f64 {
+    state += 0x9e37_79b9_7f4a_7c15
+    let z = state
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    ((z ^ z >> 31) >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Spots a reply stuck in a loop: the same run of up to MAX_PERIOD tokens over and over.
+pub struct RepetitionGuard {
+    priv recent: [u32; 64] = [0; 64]
+    /// matches[p - 1] counts the latest tokens in a row that equal the one p before them.
+    priv matches: [u32; 64] = [0; 64]
+    priv seen: u64 = 0
+    /// How many repeated tokens make a loop.
+    priv limit: u32
+}
+
+pub const MAX_PERIOD: u64 = 64
+
+/// limit is how many tokens in a row may repeat earlier ones. A period counts only once it
+/// has also come round four times.
+pub fn RepetitionGuard.new(limit: u32) -> RepetitionGuard { RepetitionGuard { limit } }
+
+/// Records a token. True once the reply is looping.
+@budget(max_heap_allocs: 0)
+pub fn RepetitionGuard.push(mut g: RepetitionGuard, id: u32) -> bool {
+    let looping = false
+    for p in 1..=MAX_PERIOD {
+        if p > g.seen { break }
+        if g.recent[(g.seen - p) % MAX_PERIOD] == id {
+            g.matches[p - 1] = g.matches[p - 1].saturating_add(1)
+            if g.matches[p - 1] >= std.num.max(g.limit, (p * 3).to_u32()) { looping = true }
+        } else {
+            g.matches[p - 1] = 0
+        }
+    }
+    g.recent[g.seen % MAX_PERIOD] = id
+    g.seen += 1
+    looping
+}
