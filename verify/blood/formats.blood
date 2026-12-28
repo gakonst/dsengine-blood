@@ -1,0 +1,59 @@
+namespace dsverify.formats
+
+/// 2^e, exact for the range the formats use.
+pub fn pow2(e: i64) -> f64 { std.f64.exp2(e.to_f64()) }
+
+/// Value of an E4M3 code. The two NaN codes return 0: no valid tensor holds them.
+pub fn e4m3(code: u8) -> f64 {
+    let e = (code >> 3 & 15).to_i64()
+    let m = (code & 7).to_f64()
+    let v = if code & 127 == 127 { 0.0 } else if e == 0 { m * pow2(-9) } else { (8.0 + m) * pow2(e - 10) }
+    if code >= 128 { -v } else { v }
+}
+
+/// Value of an E2M1 nibble: 0 .5 1 1.5 2 3 4 6 and their negatives.
+pub fn e2m1(code: u8) -> f64 {
+    let e = (code >> 1 & 3).to_i64()
+    let m = (code & 1).to_f64()
+    let v = if e == 0 { m * 0.5 } else { (2.0 + m) * pow2(e - 2) }
+    if code >= 8 { -v } else { v }
+}
+
+/// Value of an E8M0 scale. Code 0 is 2^-127, not zero.
+pub fn e8m0(code: u8) -> f64 { pow2(code.to_i64() - 127) }
+
+/// Nearest E4M3 code of |x| <= 448, ties to the even code, by search over all codes.
+pub fn encode_e4m3(x: f64) -> u8 {
+    let a = if x < 0.0 { -x } else { x }
+    let best: u8 = 0
+    let gap = a
+    for c in 1u8..127 {
+        let d = e4m3(c) - a
+        let far = if d < 0.0 { -d } else { d }
+        if far < gap || (far == gap && c % 2 == 0) {
+            best = c
+            gap = far
+        }
+    }
+    if x < 0.0 { best + 128 } else { best }
+}
+
+/// Codes of one row and one scale per 32 values.
+pub struct Quantized { pub codes: Vec<u8>, pub scales: Vec<u8> }
+
+/// The activation quantizer: E4M3 with power-of-two scales, the block maximum floored at 1e-4.
+pub fn act_quant(x: Vec<f64>) -> Quantized {
+    let out = Quantized { codes: [], scales: [] }
+    for b in 0..x.len() / 32 {
+        let top: f64 = 1e-4
+        for i in b * 32..b * 32 + 32 {
+            let a = if x[i] < 0.0 { -x[i] } else { x[i] }
+            if a > top { top = a }
+        }
+        let scale: u8 = 1
+        while e8m0(scale) * 448.0 < top { scale += 1 }
+        out.scales.push(scale)
+        for i in b * 32..b * 32 + 32 { out.codes.push(encode_e4m3(x[i] / e8m0(scale))) }
+    }
+    out
+}

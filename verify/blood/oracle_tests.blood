@@ -1,0 +1,78 @@
+namespace dsverify
+
+priv fn f(bits: u32) -> f64 { std.f32.from_bits(bits).to_f64() }
+priv fn all(bits: [u32]) -> Vec<f64> { [f(b) for b in bits] }
+priv fn close(a: f64, b: f64, tol: f64) -> bool { a - b <= tol && b - a <= tol }
+
+test "every E4M3 and E2M1 code has the oracle's value" {
+    for c in 0u64..256 { assert dsverify.formats.e4m3(c.to_u8()) == f(dsverify.vectors.E4M3_BITS[c]) }
+    for c in 0u64..16 { assert dsverify.formats.e2m1(c.to_u8()) == f(dsverify.vectors.E2M1_BITS[c]) }
+    assert dsverify.formats.e8m0(127) == 1.0
+    assert dsverify.formats.e8m0(0) > 0.0
+}
+
+test "E4M3 encoding inverts decoding" {
+    for c in 0u8..127 {
+        assert dsverify.formats.encode_e4m3(dsverify.formats.e4m3(c)) == c
+        if c > 0 { assert dsverify.formats.encode_e4m3(-dsverify.formats.e4m3(c)) == c + 128 }
+    }
+}
+
+test "act_quant writes the oracle's bytes" {
+    let q = dsverify.formats.act_quant(all(dsverify.vectors.ACT_X_BITS))
+    for i in 0..q.scales.len() { assert q.scales[i] == dsverify.vectors.ACT_SCALES[i] }
+    // Minus zero and zero are the same value.
+    for i in 0..q.codes.len() { assert dsverify.formats.e4m3(q.codes[i]) == dsverify.formats.e4m3(dsverify.vectors.ACT_CODES[i]) }
+}
+
+test "routing picks the oracle's experts and weights" {
+    let r = dsverify.layer.route(all(dsverify.vectors.GATE_LOGIT_BITS), all(dsverify.vectors.GATE_BIAS_BITS), 6, 1.5)
+    for i in 0u64..6 {
+        assert r.ids[i] == dsverify.vectors.GATE_IDS[i]
+        assert close(r.weights[i], f(dsverify.vectors.GATE_WEIGHT_BITS[i]), 1e-6)
+    }
+}
+
+test "attention with a sink and an empty slot matches the oracle" {
+    let kv = all(dsverify.vectors.ATTN_KV_BITS)
+    let rows: Vec<Vec<f64>> = []
+    for r in 0u64..5 { if r != 2 { rows.push(kv.slice(r * 16, r * 16 + 16)) } }
+    let out = dsverify.layer.attend(all(dsverify.vectors.ATTN_Q_BITS), rows, f(dsverify.vectors.ATTN_SINK_BITS[0]))
+    for i in 0u64..16 { assert close(out[i], f(dsverify.vectors.ATTN_OUT_BITS[i]), 1e-6) }
+    assert dsverify.layer.attend([1.0, 2.0], [], 0.0) == [0.0, 0.0]
+}
+
+/// Request 1 runs to `old_len` in a slot; request 2 then resumes there from a prefix of `hit` tokens and decodes.
+priv fn resumes_cleanly(len: u64, old_len: u64, hit: u64, rebuild: bool) -> bool {
+    let r = dsverify.ring.Ring.new(len)
+    for p in 0..old_len { r.store(1, p) }
+    if rebuild { r.rebuild(2, hit) }
+    for p in hit..hit + 200 {
+        r.store(2, p)
+        if !dsverify.ring.is_exact(r.window(p), 2, p) { return false }
+    }
+    true
+}
+
+test "a rebuilt ring reads only its own request, around every window and page edge" {
+    for len in [128u64, 133, 160, 1152] {
+        for hit in [1u64, 100, 127, 128, 129, 130, 255, 256, 257, 640] {
+            assert resumes_cleanly(len, hit + 64, hit, true)
+            assert resumes_cleanly(len, 0, hit, true)
+        }
+    }
+}
+
+test "skipping the rebuild is always visible" {
+    for len in [128u64, 160] {
+        for hit in [100u64, 127, 128, 129, 256, 257] { assert !resumes_cleanly(len, hit + 64, hit, false) }
+    }
+}
+
+test "a cold sequence needs no rebuild" {
+    let r = dsverify.ring.Ring.new(128)
+    for p in 0u64..400 {
+        r.store(7, p)
+        assert dsverify.ring.is_exact(r.window(p), 7, p)
+    }
+}

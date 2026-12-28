@@ -1,0 +1,6 @@
+/// A second implementation of the DS1214 number formats, routing, attention and ring rules, tested against vectors
+/// written by the C++ oracle. Two independent readings of the same math have to agree.
+Package {
+    name: "dsverify"
+    toolchain: "0.0.26"
+}

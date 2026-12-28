@@ -1,0 +1,41 @@
+namespace dsverify.layer
+
+pub struct Routed { pub ids: Vec<u32>, pub weights: Vec<f64> }
+
+/// noaux_tc routing: scores are sqrt(softplus(logit)), the bias only takes part in the choice, and the chosen scores are
+/// renormalized to `scale`. Ties go to the lower expert.
+pub fn route(logits: Vec<f64>, bias: Vec<f64>, k: u64, scale: f64) -> Routed {
+    let scores = [std.f64.sqrt(std.f64.log1p(std.f64.exp(l))) for l in logits]
+    let taken: Vec<bool> = Vec.filled(scores.len(), false)
+    let out = Routed { ids: [], weights: [] }
+    let sum: f64 = 0.0
+    for _ in 0..k {
+        let best = scores.len()
+        for e in 0..scores.len() {
+            if !taken[e] && (best == scores.len() || scores[e] + bias[e] > scores[best] + bias[best]) { best = e }
+        }
+        taken[best] = true
+        sum += scores[best]
+        out.ids.push(best.to_u32())
+        out.weights.push(scores[best])
+    }
+    for w in mut out.weights { w = w / sum * scale }
+    out
+}
+
+/// One head over the rows that exist. Each row is key and value; the sink only adds to the denominator.
+pub fn attend(q: Vec<f64>, rows: Vec<Vec<f64>>, sink: f64) -> Vec<f64> {
+    let d = q.len()
+    let out: Vec<f64> = Vec.filled(d, 0.0)
+    if rows.is_empty() { return out }
+    let den = std.f64.exp(sink)
+    for row in rows {
+        let s: f64 = 0.0
+        for i in 0..d { s += q[i] * row[i] }
+        let p = std.f64.exp(s / std.f64.sqrt(d.to_f64()))
+        den += p
+        for i in 0..d { out[i] += p * row[i] }
+    }
+    for v in mut out { v = v / den }
+    out
+}

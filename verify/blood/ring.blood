@@ -1,0 +1,43 @@
+/// The sliding-window ring of one sequence slot, reduced to what matters for correctness: which position each row holds
+/// and whose request wrote it.
+namespace dsverify.ring
+
+pub const WINDOW: u64 = 128
+
+@derive(Copy, Eq, Show)
+pub struct Row { pub request: u32 = 0, pub position: u64 = 0, pub live: bool = false }
+
+pub struct Ring { pub rows: Vec<Row> }
+
+pub fn Ring.new(len: u64) -> Ring { Ring { rows: Vec.filled(len, Row {}) } }
+
+pub fn Ring.store(mut r: Ring, request: u32, position: u64) {
+    r.rows[position % r.rows.len()] = Row { request, position, live: true }
+}
+
+/// After a prefix-cache hit of `len` tokens: the last 128 positions come back from the checkpoint, every other row is
+/// emptied. Without this the ring still holds the previous request at positions the new one asks for.
+pub fn Ring.rebuild(mut r: Ring, request: u32, len: u64) {
+    for row in mut r.rows { row = Row {} }
+    for p in len.saturating_sub(WINDOW)..len { r.store(request, p) }
+}
+
+/// Rows the query at `position` reads: 128 positions, itself included, that the ring really holds.
+pub fn Ring.window(r: Ring, position: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for p in (position + 1).saturating_sub(WINDOW)..position + 1 {
+        let row = r.rows[p % r.rows.len()]
+        if row.live && row.position == p { out.push(row) }
+    }
+    out
+}
+
+/// What the window must contain: the same request's own rows, without gaps.
+pub fn is_exact(rows: Vec<Row>, request: u32, position: u64) -> bool {
+    let first = (position + 1).saturating_sub(WINDOW)
+    if rows.len() != position + 1 - first { return false }
+    for i in 0..rows.len() {
+        if rows[i] != (Row { request, position: first + i, live: true }) { return false }
+    }
+    true
+}
