@@ -1,0 +1,27 @@
+namespace dscore.c_header
+
+/// Wraps `abi.C` declarations into a header that compiles as C11, C++ and CUDA.
+pub fn render(guard: str, about: str, macros: str, decls: Vec<str>) -> str {
+    let out: str = "/* GENERATED from the core package by dscore.gen_header.main. Do not edit.\n *\n"
+    for line in about.lines() {
+        out.push(if line.is_empty() { " *" } else { " * " })
+        out.push(line)
+        out.push("\n")
+    }
+    out.push(" */\n#ifndef $guard\n#define $guard\n\n#include <stddef.h>\n#include <stdint.h>\n\n")
+    out.push("#if defined(__cplusplus) && !defined(_Static_assert)\n#define _Static_assert static_assert\n#define DS_UNDEF_STATIC_ASSERT\n#endif\n")
+    out.push("#if defined(__cplusplus) && !defined(_Alignof)\n#define _Alignof alignof\n#define DS_UNDEF_ALIGNOF\n#endif\n\n")
+    out.push(macros)
+    for d in decls {
+        out.push(d.trim())
+        out.push("\n\n")
+    }
+    out.push("#ifdef DS_UNDEF_STATIC_ASSERT\n#undef _Static_assert\n#undef DS_UNDEF_STATIC_ASSERT\n#endif\n")
+    out.push("#ifdef DS_UNDEF_ALIGNOF\n#undef _Alignof\n#undef DS_UNDEF_ALIGNOF\n#endif\n\n#endif /* $guard */\n")
+    out
+}
+
+/// `#define NAME valueu`
+pub fn define(mut out: str, name: str, value: u32) {
+    out.push("#define $name ${value}u\n")
+}

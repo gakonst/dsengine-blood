@@ -1,0 +1,600 @@
+namespace dscore.dst
+
+// Deterministic simulation. `SimGpu` has real KV and ring memory, and each token it
+// samples hashes everything the row reads through its plan. A stale ring, a wrong
+// slot or a block freed too early therefore changes the output, which must equal
+// `oracle`: the same model over an ideal, private cache.
+
+/// What the world decides: draft luck, and how CPU and GPU interleave.
+service World {
+    /// How many of `k` drafts after `position` match the model.
+    fn accepts(req_id: u64, position: u32, k: u32) -> u32;
+    /// True: the CPU reads the oldest step back before planning another.
+    fn cpu_is_slow(step: u64) -> bool;
+}
+
+/// Full overlap, every draft right.
+layer World.Smooth: World {
+    fn accepts(_req_id: u64, _position: u32, k: u32) -> u32 { k }
+    fn cpu_is_slow(_step: u64) -> bool { false }
+}
+
+/// No overlap, every draft wrong.
+layer World.Hostile: World {
+    fn accepts(_req_id: u64, _position: u32, _k: u32) -> u32 { 0 }
+    fn cpu_is_slow(_step: u64) -> bool { true }
+}
+
+/// Everything varies, reproducibly from `seed`.
+layer World.Seeded(seed: u64): World {
+    fn accepts(req_id: u64, position: u32, k: u32) -> u32 {
+        (mix(seed ^ req_id, position.to_u64()) % (k.to_u64() + 1)).to_u32()
+    }
+    fn cpu_is_slow(step: u64) -> bool { mix(seed, step) % 3 == 0 }
+}
+
+@overflow(wrap)
+priv fn mix(a: u64, b: u64) -> u64 {
+    let h = (a ^ b * 0x9e37_79b9_7f4a_7c15) * 0xff51_afd7_ed55_8ccd
+    h ^ h >> 33
+}
+
+const KV_SEED: u64 = 11
+const SWA_SEED: u64 = 13
+
+/// What layer state one token leaves behind.
+priv fn cell(token: i32, position: u32) -> u64 { mix(token.to_u32().to_u64() + 7, position.to_u64()) }
+
+/// The model's next token from its full history and its window. Token 1 is EOS.
+priv fn sample(history: u64, window: u64) -> i32 {
+    let h = mix(history, window)
+    if h % 97 == 0 { 1 } else { 2 + (h / 97 % 1000).to_i32() }
+}
+
+/// The right output for `prompt`, computed without any cache.
+priv fn oracle(prompt: Vec<i32>, max_new: u32) -> Vec<i32> { oracle_until(prompt, max_new, 1) }
+
+priv fn oracle_until(prompt: Vec<i32>, max_new: u32, eos: i32) -> Vec<i32> {
+    let out = prompt.clone()
+    let history = KV_SEED
+    for p in 0..prompt.len() { history = mix(history, cell(prompt[p], p.to_u32())) }
+    for _ in 0..max_new {
+        let window = SWA_SEED
+        let end = out.len()
+        for p in end.saturating_sub(129)..end { window = mix(window, cell(out[p], p.to_u32())) }
+        let token = sample(history, window)
+        history = mix(history, cell(token, end.to_u32()))
+        out.push(token)
+        if token == eos { break }
+    }
+    out
+}
+
+/// A write that reached the cache, in logical terms.
+@derive(Copy, Eq, Show)
+struct Touch {
+    req_id: u64
+    position: u32
+    block_offset: u32
+    ring_offset: u32
+}
+
+struct SimGpu {
+    kv: Vec<u64>
+    swa: Vec<u64>
+    /// Output of the latest step, which feedback tokens refer to.
+    last: Vec<i32>
+    /// Output per plan buffer, until the CPU reads it back.
+    sampled: Vec<Vec<i32>>
+    accepted: Vec<Vec<u32>>
+    launched: Vec<bool>
+    touches: Vec<Touch>
+    steps: u64
+    reinit_rows: u32
+    spec_steps: u32
+}
+
+fn SimGpu.new(r: dscore.sched.Rank) -> SimGpu {
+    SimGpu {
+        kv: Vec.filled(r.pool.num_blocks().to_u64() * r.cfg.pool.block_tokens.to_u64(), 0),
+        swa: Vec.filled(r.cfg.pool.num_slabs.to_u64() * r.cfg.pool.ring_tokens.to_u64(), 0),
+        last: [],
+        sampled: [[], []],
+        accepted: [[], []],
+        launched: [false, false],
+        touches: [],
+        steps: 0,
+        reinit_rows: 0,
+        spec_steps: 0,
+    }
+}
+
+/// Runs plan `i` the way the kernels must: address memory only through the plan.
+fn SimGpu.launch(mut g: SimGpu, r: dscore.sched.Rank, i: u32) needs { World } {
+    let b = r.bufs[i]
+    assert b.ready
+    assert b.fault() == .None
+    let k = b.plan.draft_k
+    let block = b.plan.kv_block_size
+    let ring_tokens = r.cfg.pool.ring_tokens
+    let sampled: Vec<i32> = []
+    let accepted: Vec<u32> = []
+    for n in 0..b.plan.num_seqs {
+        let row = b.rows[n]
+        if row.dead {
+            for _ in 0..=k { sampled.push(0) }
+            accepted.push(0)
+            continue
+        }
+        let from = b.seqlen_q(n).to_u32()
+        let to = b.seqlen_q(n + 1).to_u32()
+        let first = b.position(from).to_u32()
+        let ring = b.swa_slot(from).to_u32() / ring_tokens
+        if b.reinit(n) { g.reinit_rows += 1 }
+        let good = if k > 0 { World.accepts(row.req_id, first, k) } else { 0 }
+        let history = KV_SEED
+        for p in 0..first { history = mix(history, g.kv[b.block(n, p / block).to_u32() * block + p % block]) }
+        let next: i32 = 0
+        for at in from..to {
+            let p = b.position(at).to_u32()
+            let j = at - from
+            let given = b.token(at)
+            let token = if given >= 0 {
+                given
+            } else if given >= -1048576 {
+                g.last[(-1 - given).to_u32()]
+            } else if j <= good {
+                next
+            } else {
+                // A wrong draft still writes its garbage before it is rejected.
+                next + 5000
+            }
+            if b.slot(at) >= 0 {
+                g.kv[b.slot(at).to_u32()] = cell(token, p)
+                g.touches.push(Touch {
+                    req_id: row.req_id,
+                    position: p,
+                    block_offset: b.slot(at).to_u32() % block,
+                    ring_offset: b.swa_slot(at).to_u32() % ring_tokens,
+                })
+            }
+            g.swa[b.swa_slot(at).to_u32()] = cell(token, p)
+            history = mix(history, g.kv[b.block(n, p / block).to_u32() * block + p % block])
+            let window = SWA_SEED
+            for q in p.saturating_sub(128)..=p {
+                // A reinit hides whatever the ring held before this row.
+                let hidden = b.reinit(n) && q < first
+                window = mix(window, if hidden { 0 } else { g.swa[ring * ring_tokens + q % ring_tokens] })
+            }
+            next = sample(history, window)
+            if k > 0 || at + 1 == to { sampled.push(next) }
+        }
+        accepted.push(good)
+    }
+    if k > 0 { g.spec_steps += 1 }
+    g.last = sampled.clone()
+    g.sampled[i] = sampled
+    g.accepted[i] = accepted
+    g.launched[i] = true
+    g.steps += 1
+}
+
+/// Reads the oldest step back, then launches a plan that waited for it.
+fn harvest(mut r: dscore.sched.Rank, mut g: SimGpu) -> bool needs { World } {
+    for i in 0u32..2 {
+        // The oldest launched plan is the one whose partner is newer or not launched.
+        if !g.launched[i] { continue }
+        let other = 1 - i
+        if g.launched[other] && r.bufs[other].plan.step_id < r.bufs[i].plan.step_id { continue }
+        g.launched[i] = false
+        r.complete(i, g.sampled[i], g.accepted[i])
+        if r.bufs[other].in_flight && !g.launched[other] { g.launch(r, other) }
+        return true
+    }
+    false
+}
+
+/// One turn of one GPU. False when it had nothing to do.
+fn turn(mut r: dscore.sched.Rank, mut g: SimGpu) -> bool needs { World } {
+    if World.cpu_is_slow(g.steps) && harvest(mut r, mut g) { return true }
+    if r.prepare() is .Some(i) {
+        if r.bufs[i].ready { g.launch(r, i) }
+        return true
+    }
+    harvest(mut r, mut g)
+}
+
+fn drain(mut r: dscore.sched.Rank, mut g: SimGpu) needs { World } {
+    let turns: u64 = 0
+    while turn(mut r, mut g) {
+        turns += 1
+        assert turns < 100000
+    }
+}
+
+/// A small pool: one-layer rings keep slabs at 11 blocks.
+fn small(slabs: u32) -> dscore.sched.SchedConfig {
+    .{
+        max_rows: 8,
+        max_batch_tokens: 512,
+        prefill_chunk: 512,
+        speculate: false,
+        pool: .{ num_slabs: slabs, max_seqs: 16, max_blocks_per_seq: 16, ring_tokens: 640, swa_layers: 1 },
+    }
+}
+
+fn words(seed: u64, n: u64) -> Vec<i32> { [2 + (mix(seed, i) % 5000).to_i32() for i in 0..n] }
+
+/// `shared` tokens every caller has in common, then `own` private ones.
+fn prompt_with(shared: u64, own: u64, seed: u64) -> Vec<i32> {
+    let out = words(1, shared)
+    out.append_move(words(seed, own))
+    out
+}
+
+fn submit_ok(mut r: dscore.sched.Rank, req_id: u64, prompt: Vec<i32>, max_new: u32) -> u32 {
+    let .Some(slot) = r.submit(req_id, prompt, max_new) else {
+        assert false
+        return 0
+    }
+    slot
+}
+
+/// Runs one request alone and returns its output.
+fn solo(mut r: dscore.sched.Rank, mut g: SimGpu, req_id: u64, prompt: Vec<i32>, max_new: u32) -> Vec<i32> needs { World } {
+    let slot = submit_ok(mut r, req_id, prompt, max_new)
+    drain(mut r, mut g)
+    r.take(slot)
+}
+
+/// Nothing runs any more: every ring is back and no block has a holder.
+fn assert_no_leaks(r: dscore.sched.Rank) {
+    let s = r.pool.stats()
+    assert r.pool.is_consistent()
+    assert s.ring_slabs == 0
+    assert s.live_blocks == 0
+}
+
+// DS1214 day-one regressions.
+
+test "a two-token prompt prefills, decodes past its window, and is reused" {
+    provide { World.Smooth } {
+        let r = dscore.sched.Rank.new(small(12))
+        let g = SimGpu.new(r)
+        // Shorter than a block and than the window: nothing to cache yet.
+        let hi: Vec<i32> = [17, 42]
+        let first = solo(mut r, mut g, 1, hi, 1)
+        assert first == oracle(hi, 1)
+        assert r.pool.probe(hi) == 0
+        // A chat turn continues from the reply. Its first block is now cached.
+        let turn2 = prompt_with(0, 200, 5)
+        turn2[0] = 17
+        turn2[1] = 42
+        assert solo(mut r, mut g, 2, turn2, 40) == oracle(turn2, 40)
+        assert g.reinit_rows == 0
+        assert r.pool.probe(turn2) == 128
+        assert solo(mut r, mut g, 3, turn2, 40) == oracle(turn2, 40)
+        assert g.reinit_rows == 1
+        // The short prompt itself still matches no full block.
+        assert solo(mut r, mut g, 4, hi, 200) == oracle(hi, 200)
+        assert g.reinit_rows == 1
+        assert_no_leaks(r)
+    }
+}
+
+test "a 384-token prefix hit reinits the ring once, replays its last 128 tokens, then decodes clean" {
+    provide { World.Hostile } {
+        let r = dscore.sched.Rank.new(small(12))
+        let g = SimGpu.new(r)
+        let a = prompt_with(384, 128, 8)
+        assert solo(mut r, mut g, 1, a, 8) == oracle(a, 8)
+        assert g.reinit_rows == 0
+
+        let b = prompt_with(384, 116, 9)
+        let slot = submit_ok(mut r, 2, b, 24)
+        let .Some(i) = r.prepare() else {
+            assert false
+            return
+        }
+        assert r.pool.seqs[slot].prefix_hit_len == 384
+        assert r.bufs[i].reinit(0)
+        assert r.bufs[i].plan.flags & dscore.batch_plan.FLAG_HAS_SWA_REINIT != 0
+        // Positions 256..384 refill the ring and leave the shared blocks alone.
+        assert r.bufs[i].position(0) == 256
+        for t in 0u32..128 {
+            assert r.bufs[i].slot(t) == dscore.batch_plan.NO_SLOT
+            assert r.bufs[i].swa_slot(t) >= 0
+        }
+        assert r.bufs[i].slot(128) >= 0
+        g.launch(r, i)
+        let decodes: u32 = 0
+        while harvest(mut r, mut g) {
+            if r.prepare() is .Some(n) {
+                assert !r.bufs[n].reinit(0)
+                assert r.bufs[n].plan.flags & dscore.batch_plan.FLAG_HAS_SWA_REINIT == 0
+                decodes += 1
+                g.launch(r, n)
+            }
+        }
+        assert decodes > 0
+        assert g.reinit_rows == 1
+        assert r.take(slot) == oracle(b, 24)
+        assert_no_leaks(r)
+    }
+}
+
+test "a prompt cached in full still recomputes enough to sample" {
+    provide { World.Smooth } {
+        let r = dscore.sched.Rank.new(small(12))
+        let g = SimGpu.new(r)
+        let p = prompt_with(384, 0, 0)
+        assert solo(mut r, mut g, 1, p, 30) == oracle(p, 30)
+        let steps = g.steps
+        assert solo(mut r, mut g, 2, p, 30) == oracle(p, 30)
+        assert g.reinit_rows == 1
+        assert g.steps > steps
+        assert_no_leaks(r)
+    }
+}
+
+test "skipping the reinit corrupts output, so this simulation would catch the bug" {
+    provide { World.Smooth } {
+        let r = dscore.sched.Rank.new(small(12))
+        let g = SimGpu.new(r)
+        let a = prompt_with(384, 128, 8)
+        let _ = solo(mut r, mut g, 1, a, 8)
+        // Overwrite the ring slab the next request will get.
+        let other = prompt_with(0, 500, 77)
+        let _ = solo(mut r, mut g, 2, other, 8)
+        let b = prompt_with(384, 60, 9)
+        let slot = submit_ok(mut r, 3, b, 24)
+        let filler = submit_ok(mut r, 4, prompt_with(0, 40, 3), 1)
+        // Admit both, then claim the ring is fresh: the DS1214 bug.
+        r.pool.seqs[slot].swa_synced_pos = 384
+        assert r.pool.open(slot, b)
+        r.pool.mark_swa_synced(slot, 384)
+        r.seqs[slot].stage = .Prefill
+        r.seqs[slot].planned = 384
+        drain(mut r, mut g)
+        assert g.reinit_rows == 0
+        assert r.take(slot) != oracle(b, 24)
+        let _ = r.take(filler)
+    }
+}
+
+// Batch invariance.
+
+/// Cache writes of one request below `len`. Overlap may compute one token past EOS,
+/// whose result nobody reads.
+fn touches_of(g: SimGpu, req_id: u64, len: u64) -> Vec<Touch> {
+    [t for t in g.touches if t.req_id == req_id && t.position + 1 < len]
+}
+
+test "a request touches the same logical cache alone and in a crowd" (seed: u64) {
+    provide { World.Seeded(seed) } {
+        let p = prompt_with(0, 300, 50 + seed)
+        let r = dscore.sched.Rank.new(small(12))
+        let g = SimGpu.new(r)
+        let alone = solo(mut r, mut g, 9, p, 60)
+
+        let r2 = dscore.sched.Rank.new(small(24))
+        let g2 = SimGpu.new(r2)
+        let slots: Vec<u32> = []
+        for q in 0u64..5 { slots.push(submit_ok(mut r2, q, prompt_with(128 * (q % 3), 20 + 37 * q, 90 + q), 50)) }
+        let slot = submit_ok(mut r2, 9, p, 60)
+        for q in 5u64..8 { slots.push(submit_ok(mut r2, q, prompt_with(128, 11 * q, 90 + q), 50)) }
+        drain(mut r2, mut g2)
+
+        assert r2.take(slot) == alone
+        assert alone == oracle(p, 60)
+        assert touches_of(g, 9, alone.len()) == touches_of(g2, 9, alone.len())
+        for s in slots { let _ = r2.take(s) }
+        assert_no_leaks(r2)
+    }
+}
+
+// Random workloads on one GPU.
+
+@derive(Copy)
+struct Load {
+    seed: u64
+    slabs: u32
+    requests: u64
+    speculate: bool
+    block: u32
+}
+
+/// Runs a random workload; true when every output is right and nothing leaks.
+fn survives(load: Load) -> bool {
+    let cfg = small(load.slabs)
+    cfg.speculate = load.speculate
+    cfg.pool.block_tokens = load.block
+    cfg.pool.max_blocks_per_seq = 2048 / load.block
+    let r = dscore.sched.Rank.new(cfg)
+    let g = SimGpu.new(r)
+    let slots: Vec<(u32, Vec<i32>)> = []
+    provide { World.Seeded(load.seed) } {
+        for q in 0..load.requests {
+            let h = mix(load.seed, 1000 + q)
+            let p = prompt_with(64 * (h % 9), 1 + h / 9 % 200, h)
+            let max_new = 1 + (h / 2000 % 90).to_u32()
+            slots.push((submit_ok(mut r, q, p, max_new), oracle(p, max_new)))
+            for _ in 0..h % 7 { let _ = turn(mut r, mut g) }
+            if !r.pool.is_consistent() { return false }
+        }
+        drain(mut r, mut g)
+    }
+    for (slot, want) in slots {
+        if r.seqs[slot].stage != .Done || r.take(slot) != want { return false }
+    }
+    let s = r.pool.stats()
+    r.pool.is_consistent() && s.ring_slabs == 0 && s.live_blocks == 0
+}
+
+test "random workloads keep every output right under overlap, speculation, eviction and retraction" {
+    verify.property(name: "rank_workloads", seed: 1214, trials: 60) { mut t =>
+        survives(Load {
+            seed: t.pick(1000000),
+            slabs: t.uint_span(5, 14).to_u32(),
+            requests: t.uint_span(1, 14),
+            speculate: t.bool(),
+            block: if t.bool() { 128 } else { 64 },
+        })
+    }
+}
+
+test "memory pressure retracts and recovers" {
+    let cfg = small(8)
+    // Nothing stops early, so together the outputs outgrow the pool.
+    cfg.eos = -1
+    let r = dscore.sched.Rank.new(cfg)
+    let g = SimGpu.new(r)
+    provide { World.Smooth } {
+        let runs: Vec<(u32, Vec<i32>)> = []
+        for q in 0u64..5 {
+            let p = prompt_with(0, 120, 300 + q)
+            runs.push((submit_ok(mut r, q, p, 1500), oracle_until(p, 1500, -1)))
+        }
+        drain(mut r, mut g)
+        assert r.retractions > 0
+        // A retracted sequence resumes from its own cached prefix.
+        assert g.reinit_rows > 0
+        for (slot, want) in runs { assert r.take(slot) == want }
+        assert_no_leaks(r)
+    }
+}
+
+test "speculation accepts, rolls back and still matches plain decoding" {
+    let cfg = small(12)
+    cfg.speculate = true
+    let p = prompt_with(0, 150, 4)
+    let want = oracle(p, 300)
+    provide { World.Smooth } {
+        let r = dscore.sched.Rank.new(cfg)
+        let g = SimGpu.new(r)
+        assert solo(mut r, mut g, 1, p, 300) == want
+        assert g.spec_steps > 0
+        assert g.steps < want.len() - p.len()
+    }
+    provide { World.Hostile } {
+        let r = dscore.sched.Rank.new(cfg)
+        let g = SimGpu.new(r)
+        assert solo(mut r, mut g, 1, p, 300) == want
+        assert g.spec_steps > 0
+        // Every draft failed, so the policy gave up on drafting.
+        assert r.policy.accept < 0.7
+    }
+}
+
+// Disaggregated prefill and decode.
+
+/// Copies a handoff between two simulated GPUs, block by block plus the ring.
+fn transfer(c: dscore.sched.Cluster, mut gpus: Vec<SimGpu>, h: dscore.sched.Handoff) {
+    let block = c.ranks[0].cfg.pool.block_tokens
+    for i in h.first_block..h.end_block {
+        let (src, dst) = c.block_copy(h, i)
+        assert src != 0 && dst != 0
+        for t in 0..block {
+            let v = gpus[h.src_rank].kv[src * block + t]
+            gpus[h.dst_rank].kv[dst * block + t] = v
+        }
+    }
+    let ring_tokens = c.ranks[0].cfg.pool.ring_tokens
+    let (src, dst) = c.ring_copy(h)
+    for t in 0..ring_tokens {
+        let v = gpus[h.src_rank].swa[src * ring_tokens + t]
+        gpus[h.dst_rank].swa[dst * ring_tokens + t] = v
+    }
+}
+
+/// Slabs across the node, by use. The total never changes.
+fn slab_total(c: dscore.sched.Cluster) -> u32 {
+    let n: u32 = 0
+    for r in c.ranks {
+        let s = r.pool.stats()
+        n += s.free_slabs + s.ring_slabs + s.history_slabs
+    }
+    n
+}
+
+fn run_cluster(topology: dscore.sched.Topology, seed: u64, slabs: u32, requests: u64) -> bool {
+    let cfg = small(slabs)
+    cfg.speculate = true
+    let c = dscore.sched.Cluster.new(topology, cfg)
+    let gpus = [SimGpu.new(r) for r in c.ranks]
+    let want: Vec<Vec<i32>> = []
+    let got: Vec<Option<Vec<i32>>> = []
+    let total = slab_total(c)
+    let sent: u32 = 0
+    let received: u32 = 0
+    provide { World.Seeded(seed) } {
+        let next: u64 = 0
+        let quiet: u32 = 0
+        let round: u64 = 0
+        while next < requests || quiet < 3 {
+            round += 1
+            if round > 20000 { return false }
+            if next < requests && mix(seed, round) % 2 == 0 {
+                let h = mix(seed, 7000 + next)
+                let p = prompt_with(128 * (h % 5), 1 + h / 5 % 150, h)
+                let max_new = 1 + (h / 1000 % 60).to_u32()
+                if c.submit(next, p, max_new).is_some() {
+                    want.push(oracle(p, max_new))
+                    got.push(.None)
+                    next += 1
+                }
+            }
+            let busy = false
+            for i in 0..c.ranks.len() {
+                if turn(mut c.ranks[i], mut gpus[i]) { busy = true }
+                for slot in 0..cfg.pool.max_seqs {
+                    if c.ranks[i].seqs[slot].stage == .Done {
+                        let id = c.ranks[i].seqs[slot].req_id
+                        got[id] = .Some(c.ranks[i].take(slot))
+                    }
+                }
+            }
+            sent += c.balance()
+            for i in 0..c.handoffs.len().to_u32() {
+                let h = c.handoffs[i]
+                // Links take a random time; both sides must hold on until then.
+                if h.active {
+                    busy = true
+                    if mix(seed ^ round, h.req_id) % 3 == 0 {
+                        transfer(c, mut gpus, h)
+                        c.finish_handoff(i)
+                        received += 1
+                    }
+                }
+            }
+            if slab_total(c) != total { return false }
+            quiet = if busy { 0 } else { quiet + 1 }
+        }
+    }
+    for i in 0..want.len() {
+        let .Some(out) = got[i] else { return false }
+        if out != want[i] { return false }
+    }
+    for r in c.ranks {
+        let s = r.pool.stats()
+        if !r.pool.is_consistent() || s.ring_slabs != 0 || s.live_blocks != 0 { return false }
+    }
+    sent == received && (topology == .Unified || sent > 0)
+}
+
+test "4P:4D hands KV over without leaks or wrong tokens" {
+    for seed in 0u64..4 { assert run_cluster(.P4D4, seed, 8, 24) }
+}
+
+test "6P:2D hands KV over without leaks or wrong tokens" {
+    for seed in 0u64..4 { assert run_cluster(.P6D2, seed, 8, 24) }
+}
+
+test "a unified node needs no handoffs" { assert run_cluster(.Unified, 3, 8, 24) }
+
+test "random disaggregated workloads conserve every slab" {
+    verify.property(name: "cluster_workloads", seed: 44, trials: 12) { mut t =>
+        let topology: dscore.sched.Topology = if t.bool() { .P4D4 } else { .P6D2 }
+        run_cluster(topology, t.pick(1000000), t.uint_span(5, 9).to_u32(), t.uint_span(4, 30))
+    }
+}

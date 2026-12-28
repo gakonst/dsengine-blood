@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.blood linguist-language=Rust
+*.cuh linguist-language=CUDA
+*.cu linguist-language=CUDA
+*.so binary
+*.dylib binary
+*.cubin binary
+*.a binary
+*.o binary
+*.bin binary
+*.wasm binary
+*.png binary

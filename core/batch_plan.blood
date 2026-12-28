@@ -1,0 +1,479 @@
+namespace dscore.batch_plan
+
+// The frozen C ABI of one engine step, and the staging buffer it points into.
+// Layout and names match abi/ds_batch_plan.h; `emit_c11_header` prints the C side.
+
+pub const PLAN_MAGIC: u32 = 0x44533132
+pub const ABI_VERSION: u32 = 1
+pub const PLAN_BYTES: u64 = 216
+
+pub const PHASE_PREFILL: u32 = 0
+pub const PHASE_DECODE: u32 = 1
+/// Reserved by the ABI. The scheduler never mixes phases, so it never emits this.
+pub const PHASE_MIXED: u32 = 2
+pub const PHASE_DSPARK_VERIFY: u32 = 3
+
+pub const ROLE_UNIFIED: u32 = 0
+pub const ROLE_PREFILL_ONLY: u32 = 1
+pub const ROLE_DECODE_ONLY: u32 = 2
+
+pub const FLAG_CAPTURE_GRAPH: u32 = 1
+pub const FLAG_USE_FP4_KV: u32 = 2
+pub const FLAG_ENGRAM_ACTIVE: u32 = 4
+pub const FLAG_DISAGG_SEND_KV: u32 = 8
+pub const FLAG_DISAGG_RECV_KV: u32 = 16
+pub const FLAG_HAS_SWA_REINIT: u32 = 32
+
+/// Token `-1 - r` means: use the token that row `r` of the previous plan sampled.
+/// It lets step N+1 launch before the CPU has read step N back.
+pub fn feedback_token(prev_row: u32) -> i32 { -1 - prev_row.to_i32() }
+/// Rows a feedback token can name; everything below is a draft placeholder.
+pub const MAX_FEEDBACK_ROWS: u32 = 1048576
+/// Token of draft position `j` (1-based): the device drafter fills it in.
+pub fn draft_token(j: u32) -> i32 { std.i32.MIN + j.to_i32() }
+
+/// Slot of a token that must not write that cache.
+pub const NO_SLOT: i32 = -1
+
+@repr(C) @derive(abi.C, Copy)
+pub struct DsBatchPlan {
+    pub magic: u32 = PLAN_MAGIC
+    pub abi_version: u32 = ABI_VERSION
+    pub batch_id: u64 = 0
+    pub step_id: u64 = 0
+    pub phase: u32 = 0
+    pub num_tokens: u32 = 0
+    pub num_seqs: u32 = 0
+    pub num_prefill_seqs: u32 = 0
+    pub num_decode_seqs: u32 = 0
+    pub max_seq_len: u32 = 0
+    pub max_kv_len: u32 = 0
+    pub draft_k: u32 = 0
+    pub swa_window: u32 = dscore.config.SWA_WINDOW
+    pub kv_block_size: u32 = dscore.config.PAGE_TOKENS
+    pub num_kv_blocks: u32 = 0
+    pub numa_node: u32 = 0
+    pub role: u32 = 0
+    pub flags: u32 = 0
+    pub cuda_graph_key: u64 = 0
+    pub token_ids_ptr: u64 = 0
+    pub positions_ptr: u64 = 0
+    pub cu_seqlens_q_ptr: u64 = 0
+    pub cu_seqlens_k_ptr: u64 = 0
+    pub block_table_ptr: u64 = 0
+    pub slot_mapping_ptr: u64 = 0
+    pub swa_slot_mapping_ptr: u64 = 0
+    pub swa_reinit_mask_ptr: u64 = 0
+    pub indexer_topk_ptr: u64 = 0
+    pub moe_expert_ids_ptr: u64 = 0
+    pub moe_expert_weights_ptr: u64 = 0
+    pub kv_pool_base_ptr: u64 = 0
+    pub swa_pool_base_ptr: u64 = 0
+    pub indexer_pool_base_ptr: u64 = 0
+    pub stream_handle: u64 = 0
+    pub reserved: u64 = 0
+}
+
+pub const YOCO_NONE: u32 = 0
+pub const YOCO_PRODUCER: u32 = 1
+pub const YOCO_CONSUMER: u32 = 2
+
+/// Static description of one layer. Same 72 bytes as abi/ds_batch_plan.h.
+@repr(C) @derive(abi.C, Copy)
+pub struct DsLayerSpec {
+    pub layer_idx: u32
+    pub kv_source_layer: i32
+    pub index_source_layer: i32
+    pub is_engram: u32
+    pub hidden_size: u32 = dscore.config.HIDDEN_SIZE
+    pub q_heads: u32 = dscore.config.NUM_Q_HEADS
+    pub head_dim: u32 = dscore.config.HEAD_DIM
+    pub qk_rope_dim: u32 = dscore.config.QK_ROPE_HEAD_DIM
+    pub q_lora: u32 = dscore.config.Q_LORA_RANK
+    pub o_lora: u32 = dscore.config.O_LORA_RANK
+    pub o_groups: u32 = dscore.config.O_GROUPS
+    pub experts: u32 = dscore.config.NUM_ROUTED_EXPERTS
+    pub topk: u32 = dscore.config.NUM_EXPERTS_PER_TOK
+    pub moe_inter: u32 = dscore.config.MOE_INTERMEDIATE_SIZE
+    pub swa_window: u32 = dscore.config.SWA_WINDOW
+    pub yoco_role: u32
+    /// 1 = PREFILL may drop query rows from this layer on. The layer itself still
+    /// writes KV for every row.
+    pub yoco_compact_rows: u32
+    /// First expert resident on this GPU.
+    pub expert_base: u32
+}
+
+priv fn layer_or_none(x: Option<u32>) -> i32 {
+    match x { .Some(l) => l.to_i32(), .None => -1 }
+}
+
+pub fn DsLayerSpec.for_layer(layer: u32, expert_base: u32) -> DsLayerSpec {
+    let source = dscore.config.is_kv_source_layer(layer)
+    DsLayerSpec {
+        layer_idx: layer,
+        kv_source_layer: layer_or_none(dscore.config.kv_source_for_layer(layer)),
+        index_source_layer: layer_or_none(dscore.config.index_source_for_layer(layer)),
+        is_engram: if dscore.config.is_engram_layer(layer) { 1 } else { 0 },
+        yoco_role: if source { YOCO_PRODUCER } else if layer < 2 { YOCO_NONE } else { YOCO_CONSUMER },
+        yoco_compact_rows: if layer == dscore.config.YOCO_BOUNDARY_LAYER { 1 } else { 0 },
+        expert_base,
+    }
+}
+
+// CUDA graph buckets.
+
+/// Decode batch buckets: powers of two, their 1.5x steps, 640 and 896.
+pub const DECODE_BUCKETS: [u32; 22] = [
+    1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 640, 768, 896, 1024,
+]
+
+/// Prefill token buckets for the stateless MLP/MoE regions. Below 1024 they are
+/// dense, because a cached prompt leaves a short suffix to compute.
+pub const PREFILL_BUCKETS: [u32; 22] = [
+    1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 2048, 4096,
+]
+
+/// Smallest bucket holding `n`. `.None` = nothing captured fits: run eagerly.
+pub fn bucket_for(buckets: [u32], n: u32) -> Option<u32> {
+    for b in buckets {
+        if b >= n { return .Some(b) }
+    }
+    .None
+}
+
+/// Smallest power of two at or above `n`.
+pub fn ceil_pow2(n: u32) -> u32 {
+    let p: u32 = 1
+    while p < n { p *= 2 }
+    p
+}
+
+/// Bits 0-23 padded tokens, 24-31 draft_k, 32-55 block-table width, 56-63 phase.
+pub fn graph_key(phase: u32, padded_tokens: u32, draft_k: u32, kv_bucket: u32) -> u64 {
+    padded_tokens.to_u64()
+        | draft_k.to_u64() << 24
+        | kv_bucket.to_u64() << 32
+        | phase.to_u64() << 56
+}
+
+@derive(Copy, Eq, Show)
+pub struct GraphKey {
+    pub phase: u32
+    pub padded_tokens: u32
+    pub draft_k: u32
+    pub kv_bucket: u32
+}
+
+pub fn GraphKey.unpack(key: u64) -> GraphKey {
+    GraphKey {
+        phase: (key >> 56).to_u32(),
+        padded_tokens: (key & 0xff_ffff).to_u32(),
+        draft_k: (key >> 24 & 0xff).to_u32(),
+        kv_bucket: (key >> 32 & 0xff_ffff).to_u32(),
+    }
+}
+
+// Staging buffer.
+
+/// Per-row facts the host needs but the ABI does not carry.
+@derive(Copy)
+pub struct PlanRow {
+    pub slot: u32 = 0
+    pub req_id: u64 = 0
+    pub start: u32 = 0
+    pub count: u32 = 0
+    /// Consumer layers may drop tokens of this row below this position.
+    pub yoco_start: u32 = 0
+    /// The last token of this row produces an output token.
+    pub samples: bool = false
+    /// The row finished while this plan was in flight: ignore its output.
+    pub dead: bool = false
+}
+
+/// Word offsets of each array in `PlanBuffer.words`, packed per step so one copy
+/// of `used` words uploads the plan.
+@derive(Copy)
+pub struct PlanOffsets {
+    pub token_ids: u64 = 0
+    pub positions: u64 = 0
+    pub cu_q: u64 = 0
+    pub cu_k: u64 = 0
+    pub block_table: u64 = 0
+    pub slots: u64 = 0
+    pub swa_slots: u64 = 0
+    pub reinit: u64 = 0
+    pub used: u64 = 0
+    pub blocks_per_row: u64 = 0
+}
+
+/// One reusable plan plus its arrays. Everything is allocated by `new`.
+pub struct PlanBuffer {
+    pub plan: DsBatchPlan
+    pub words: Vec<i32>
+    pub off: PlanOffsets
+    pub rows: Vec<PlanRow>
+    pub num_rows: u32
+    /// False while token positions still depend on the previous step's accepted
+    /// drafts. The host must not launch until `complete` has filled them in.
+    pub ready: bool
+    pub in_flight: bool
+}
+
+/// Array starts are 256-byte aligned, which every CUDA load width accepts.
+const ARRAY_ALIGN_WORDS: u64 = 64
+
+priv fn align_up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+/// Words a plan of this shape needs.
+priv fn layout_arrays(tokens: u32, rows: u32, blocks_per_row: u32) -> PlanOffsets {
+    let t = align_up(tokens.to_u64(), ARRAY_ALIGN_WORDS)
+    let r = align_up(rows.to_u64() + 1, ARRAY_ALIGN_WORDS)
+    let table = align_up(rows.to_u64() * blocks_per_row.to_u64(), ARRAY_ALIGN_WORDS)
+    let mask = align_up((rows.to_u64() + 3) / 4, ARRAY_ALIGN_WORDS)
+    PlanOffsets {
+        token_ids: 0,
+        positions: t,
+        slots: t * 2,
+        swa_slots: t * 3,
+        cu_q: t * 4,
+        cu_k: t * 4 + r,
+        reinit: t * 4 + r * 2,
+        block_table: t * 4 + r * 2 + mask,
+        used: t * 4 + r * 2 + mask + table,
+        blocks_per_row: blocks_per_row.to_u64(),
+    }
+}
+
+pub fn PlanBuffer.new(max_tokens: u32, max_rows: u32, max_table_entries: u64) -> PlanBuffer {
+    let base = layout_arrays(max_tokens, max_rows, 0)
+    let words = base.used + align_up(max_table_entries, ARRAY_ALIGN_WORDS)
+    PlanBuffer {
+        plan: DsBatchPlan {},
+        words: Vec.filled(words, 0),
+        off: PlanOffsets {},
+        rows: Vec.filled(max_rows.to_u64(), PlanRow {}),
+        num_rows: 0,
+        ready: true,
+        in_flight: false,
+    }
+}
+
+/// True when a plan of this shape fits the buffer.
+pub fn PlanBuffer.fits(b: PlanBuffer, tokens: u32, rows: u32, blocks_per_row: u32) -> bool {
+    rows <= b.rows.len() && layout_arrays(tokens, rows, blocks_per_row).used <= b.words.len()
+}
+
+/// Starts a plan: lays out its arrays and fills them with inert padding, so rows
+/// and tokens the caller never writes read the null block and write nothing.
+pub fn PlanBuffer.begin(mut b: PlanBuffer, tokens: u32, rows: u32, blocks_per_row: u32) {
+    let off = layout_arrays(tokens, rows, blocks_per_row)
+    for i in 0..off.used { b.words[i] = 0 }
+    for i in off.slots..off.cu_q { b.words[i] = NO_SLOT }
+    b.off = off
+    b.num_rows = 0
+    b.plan = DsBatchPlan {}
+}
+
+pub fn PlanBuffer.set_token(mut b: PlanBuffer, i: u32, token: i32, position: u32, slot: i32, swa_slot: i32) {
+    let at = i.to_u64()
+    b.words[b.off.token_ids + at] = token
+    b.words[b.off.positions + at] = position.to_i32()
+    b.words[b.off.slots + at] = slot
+    b.words[b.off.swa_slots + at] = swa_slot
+}
+
+/// Closes row `r`: tokens up to `end_token` are its own, over `kv_len` cached ones.
+pub fn PlanBuffer.close_row(mut b: PlanBuffer, r: u32, end_token: u32, kv_len: u32) {
+    let at = r.to_u64()
+    b.words[b.off.cu_q + at + 1] = end_token.to_i32()
+    b.words[b.off.cu_k + at + 1] = b.words[b.off.cu_k + at] + kv_len.to_i32()
+}
+
+pub fn PlanBuffer.set_block(mut b: PlanBuffer, r: u32, i: u32, block: u32) {
+    b.words[b.off.block_table + r.to_u64() * b.off.blocks_per_row + i.to_u64()] = block.to_i32()
+}
+
+/// Marks row `r` in the byte mask. Bytes pack little-endian into words.
+pub fn PlanBuffer.set_reinit(mut b: PlanBuffer, r: u32) {
+    b.words[b.off.reinit + (r / 4).to_u64()] |= 1i32 << (r % 4 * 8).to_i32()
+    b.plan.flags |= FLAG_HAS_SWA_REINIT
+}
+
+pub fn PlanBuffer.token(b: PlanBuffer, i: u32) -> i32 { b.words[b.off.token_ids + i.to_u64()] }
+pub fn PlanBuffer.position(b: PlanBuffer, i: u32) -> i32 { b.words[b.off.positions + i.to_u64()] }
+pub fn PlanBuffer.slot(b: PlanBuffer, i: u32) -> i32 { b.words[b.off.slots + i.to_u64()] }
+pub fn PlanBuffer.swa_slot(b: PlanBuffer, i: u32) -> i32 { b.words[b.off.swa_slots + i.to_u64()] }
+pub fn PlanBuffer.seqlen_q(b: PlanBuffer, r: u32) -> i32 { b.words[b.off.cu_q + r.to_u64()] }
+pub fn PlanBuffer.seqlen_k(b: PlanBuffer, r: u32) -> i32 { b.words[b.off.cu_k + r.to_u64()] }
+pub fn PlanBuffer.block(b: PlanBuffer, r: u32, i: u32) -> i32 {
+    b.words[b.off.block_table + r.to_u64() * b.off.blocks_per_row + i.to_u64()]
+}
+pub fn PlanBuffer.reinit(b: PlanBuffer, r: u32) -> bool {
+    b.words[b.off.reinit + (r / 4).to_u64()] >> (r % 4 * 8).to_i32() & 1 == 1
+}
+
+/// Device addresses that stay fixed for the life of the engine.
+@derive(Copy)
+pub struct DeviceBindings {
+    /// Where the host uploads `PlanBuffer.words`.
+    pub plan_arena: u64
+    /// Base of the one slab arena. KV, SWA and index keys all live in it.
+    pub slab_arena: u64
+    pub indexer_topk: u64
+    pub moe_expert_ids: u64
+    pub moe_expert_weights: u64
+    pub stream: u64
+}
+
+/// Turns array offsets into device addresses. The core itself holds no pointers.
+pub fn PlanBuffer.bind(mut b: PlanBuffer, dev: DeviceBindings, index_offset: u64) {
+    let base = dev.plan_arena
+    b.plan.token_ids_ptr = base + b.off.token_ids * 4
+    b.plan.positions_ptr = base + b.off.positions * 4
+    b.plan.cu_seqlens_q_ptr = base + b.off.cu_q * 4
+    b.plan.cu_seqlens_k_ptr = base + b.off.cu_k * 4
+    b.plan.block_table_ptr = base + b.off.block_table * 4
+    b.plan.slot_mapping_ptr = base + b.off.slots * 4
+    b.plan.swa_slot_mapping_ptr = base + b.off.swa_slots * 4
+    b.plan.swa_reinit_mask_ptr = base + b.off.reinit * 4
+    b.plan.indexer_topk_ptr = dev.indexer_topk
+    b.plan.moe_expert_ids_ptr = dev.moe_expert_ids
+    b.plan.moe_expert_weights_ptr = dev.moe_expert_weights
+    b.plan.kv_pool_base_ptr = dev.slab_arena
+    b.plan.swa_pool_base_ptr = dev.slab_arena
+    b.plan.indexer_pool_base_ptr = dev.slab_arena + index_offset
+    b.plan.stream_handle = dev.stream
+}
+
+// Validation.
+
+@derive(Copy, Eq, Show)
+pub enum PlanFault {
+    BadMagic
+    BadVersion
+    BadPhase
+    MixedPhase
+    BadRole
+    BadCounts
+    BadDraft
+    BadWindow
+    BadBlockSize
+    BadKvLen
+    BadNuma
+    BadGraphKey
+    BadSeqlens
+    BadPosition
+    BadSlot
+    BadReinitFlag
+    ReservedNotZero
+}
+
+/// First broken header rule, or `.None`.
+pub fn DsBatchPlan.fault(p: DsBatchPlan) -> Option<PlanFault> {
+    if p.magic != PLAN_MAGIC { return .Some(.BadMagic) }
+    if p.abi_version != ABI_VERSION { return .Some(.BadVersion) }
+    if p.phase == PHASE_MIXED { return .Some(.MixedPhase) }
+    if p.phase > PHASE_DSPARK_VERIFY { return .Some(.BadPhase) }
+    if p.role > ROLE_DECODE_ONLY { return .Some(.BadRole) }
+    if p.reserved != 0 { return .Some(.ReservedNotZero) }
+    if p.numa_node > 1 { return .Some(.BadNuma) }
+    if p.swa_window != dscore.config.SWA_WINDOW { return .Some(.BadWindow) }
+    if p.kv_block_size == 0 || p.kv_block_size % 2 != 0 { return .Some(.BadBlockSize) }
+    if p.max_kv_len % p.kv_block_size != 0 { return .Some(.BadKvLen) }
+    if p.num_prefill_seqs + p.num_decode_seqs != p.num_seqs { return .Some(.BadCounts) }
+    let prefill = p.phase == PHASE_PREFILL
+    if (if prefill { p.num_decode_seqs } else { p.num_prefill_seqs }) != 0 { return .Some(.MixedPhase) }
+    if p.role == ROLE_DECODE_ONLY && prefill || p.role == ROLE_PREFILL_ONLY && !prefill { return .Some(.BadRole) }
+    let speculates = p.phase == PHASE_DSPARK_VERIFY
+    if p.draft_k > dscore.config.MAX_DRAFT_K || (p.draft_k > 0) != speculates { return .Some(.BadDraft) }
+    if prefill {
+        if p.num_tokens < p.num_seqs { return .Some(.BadCounts) }
+    } else if p.num_tokens != p.num_seqs * (p.draft_k + 1) {
+        return .Some(.BadCounts)
+    }
+    let key = GraphKey.unpack(p.cuda_graph_key)
+    if key.phase != p.phase || key.draft_k != p.draft_k || key.padded_tokens < p.num_tokens
+        || key.kv_bucket * p.kv_block_size != p.max_kv_len {
+        return .Some(.BadGraphKey)
+    }
+    .None
+}
+
+/// Header rules plus the arrays: row bounds, positions and slot ranges.
+pub fn PlanBuffer.fault(b: PlanBuffer) -> Option<PlanFault> {
+    let p = b.plan
+    if p.fault() is .Some(f) { return .Some(f) }
+    if b.seqlen_q(0) != 0 || b.seqlen_k(0) != 0 { return .Some(.BadSeqlens) }
+    if b.seqlen_q(p.num_seqs) != p.num_tokens.to_i32() { return .Some(.BadSeqlens) }
+    let any_reinit = false
+    for r in 0..p.num_seqs {
+        let from = b.seqlen_q(r)
+        let to = b.seqlen_q(r + 1)
+        let kv_len = b.seqlen_k(r + 1) - b.seqlen_k(r)
+        if to <= from || kv_len > p.max_kv_len.to_i32() { return .Some(.BadSeqlens) }
+        any_reinit = any_reinit || b.reinit(r)
+        if b.rows[r].dead { continue }
+        // The row's last token is the newest position its KV covers.
+        if b.position((to - 1).to_u32()) + 1 != kv_len { return .Some(.BadPosition) }
+        for i in from.to_u32()..to.to_u32() {
+            if i.to_i32() > from && b.position(i) != b.position(i - 1) + 1 { return .Some(.BadPosition) }
+            let slot = b.slot(i)
+            let block = b.block(r, b.position(i).to_u32() / p.kv_block_size)
+            // Every position reads through its row's table, and writes only there.
+            if block <= 0 || block.to_u32() >= p.num_kv_blocks { return .Some(.BadSlot) }
+            let own = block * p.kv_block_size.to_i32() + b.position(i) % p.kv_block_size.to_i32()
+            if slot != NO_SLOT && slot != own { return .Some(.BadSlot) }
+            if b.swa_slot(i) < 0 { return .Some(.BadSlot) }
+        }
+    }
+    if any_reinit != (p.flags & FLAG_HAS_SWA_REINIT != 0) { return .Some(.BadReinitFlag) }
+    .None
+}
+
+/// The complete `ds_batch_plan.h`. Struct bodies and layout asserts come from the
+/// Blood types themselves, so the two sides cannot drift apart.
+pub fn emit_c11_header() -> str {
+    let defs: str = ""
+    dscore.c_header.define(mut defs, "DS_BATCH_PLAN_MAGIC", PLAN_MAGIC)
+    dscore.c_header.define(mut defs, "DS_ABI_VERSION", ABI_VERSION)
+    dscore.c_header.define(mut defs, "DS_NUM_LAYERS", dscore.config.NUM_LAYERS)
+    dscore.c_header.define(mut defs, "DS_SWA_WINDOW", dscore.config.SWA_WINDOW)
+    dscore.c_header.define(mut defs, "DS_PAGE_TOKENS", dscore.config.PAGE_TOKENS)
+    dscore.c_header.define(mut defs, "DS_FP8_SWA_BYTES_PER_TOK", dscore.config.FP8_ROW_BYTES)
+    dscore.c_header.define(mut defs, "DS_FP4_KV_BYTES_PER_TOK", dscore.config.FP4_ROW_BYTES)
+    dscore.c_header.define(mut defs, "DS_FP4_INDEXER_BYTES_PER_TOK", dscore.config.INDEX_ROW_BYTES)
+    dscore.c_header.define(mut defs, "DS_MAX_FEEDBACK_ROWS", MAX_FEEDBACK_ROWS)
+    defs.push("\ntypedef enum DsPhase {\n    DS_PHASE_PREFILL = $PHASE_PREFILL,\n    DS_PHASE_DECODE = $PHASE_DECODE,\n")
+    defs.push("    DS_PHASE_MIXED = $PHASE_MIXED,\n    DS_PHASE_DSPARK_VERIFY = $PHASE_DSPARK_VERIFY\n} DsPhase;\n")
+    defs.push("\ntypedef enum DsRole {\n    DS_ROLE_UNIFIED = $ROLE_UNIFIED,\n    DS_ROLE_PREFILL_ONLY = $ROLE_PREFILL_ONLY,\n")
+    defs.push("    DS_ROLE_DECODE_ONLY = $ROLE_DECODE_ONLY\n} DsRole;\n")
+    defs.push("\ntypedef enum DsPlanFlags {\n    DS_FLAG_CAPTURE_GRAPH = $FLAG_CAPTURE_GRAPH,\n    DS_FLAG_USE_FP4_KV = $FLAG_USE_FP4_KV,\n")
+    defs.push("    DS_FLAG_ENGRAM_ACTIVE = $FLAG_ENGRAM_ACTIVE,\n    DS_FLAG_DISAGG_SEND_KV = $FLAG_DISAGG_SEND_KV,\n")
+    defs.push("    DS_FLAG_DISAGG_RECV_KV = $FLAG_DISAGG_RECV_KV,\n    DS_FLAG_HAS_SWA_REINIT = $FLAG_HAS_SWA_REINIT\n} DsPlanFlags;\n")
+    defs.push("\ntypedef enum DsYocoRole {\n    DS_YOCO_NONE = $YOCO_NONE,\n    DS_YOCO_PRODUCER = $YOCO_PRODUCER,\n    DS_YOCO_CONSUMER = $YOCO_CONSUMER\n} DsYocoRole;\n\n")
+    dscore.c_header.render("DS_BATCH_PLAN_H", PLAN_ABOUT, defs, [
+        abi.C.c_decl(Option<DsBatchPlan>.None),
+        abi.C.c_decl(Option<DsLayerSpec>.None),
+    ])
+}
+
+const PLAN_ABOUT: str = """
+    Shared C11 ABI of one engine step. Pointers travel as uint64_t device addresses.
+
+    token_ids, positions, slot_mapping, swa_slot_mapping: int32_t[num_tokens]
+      token -1 - r: the token row r of the previous plan sampled.
+      token INT32_MIN + j: draft position j, filled in by the device drafter.
+      slot -1: do not write that cache.
+    cu_seqlens_q, cu_seqlens_k: int32_t[num_seqs + 1]; K counts end after this step.
+    block_table: int32_t[num_seqs * (max_kv_len / kv_block_size)]; 0 = null block.
+      max_kv_len is the table capacity in tokens, always a multiple of kv_block_size.
+    swa_reinit_mask: uint8_t[num_seqs]. 1 = this row resumes from the prefix cache.
+      Its ring holds stale data. Its first tokens, with slot -1 and a valid swa slot,
+      replay the tail of the cached prefix. Hide ring entries older than the row's
+      first position, and let the replayed tokens refill the ring.
+    indexer_topk: int32_t[num_tokens * 512]; moe_expert_ids, _weights: [num_tokens * 6]
+    Decode plans pad every array to the padded token count in cuda_graph_key.
+    cuda_graph_key: bits 0-23 padded tokens, 24-31 draft_k, 32-55 table width in
+      blocks, 56-63 phase.
+    """

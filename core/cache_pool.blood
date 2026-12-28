@@ -1,0 +1,684 @@
+namespace dscore.cache_pool
+
+// One pool of equal slabs per GPU. A slab holds either history blocks (compressed
+// KV and index keys, shareable) or one sequence's sliding-window ring plus its
+// compressor state (never shared, never cached). Slab 0 is the null slab, so
+// block 0 and ring 0 mean "none".
+//
+// Only prefixes of compressed KV survive a request. The ring does not, so a
+// sequence that resumes from the prefix cache starts with a stale ring: see
+// `needs_swa_reinit`.
+
+/// Physical layout of the slab arena. All offsets are bytes.
+@repr(C) @derive(abi.C, Copy)
+pub struct DsSlabLayout {
+    pub slab_bytes: u64
+    /// Block `b` starts at `b * block_stride`, across slab boundaries too.
+    pub block_stride: u64
+    /// Ring `g` starts at `g * slab_bytes`; layer `l` in it at `l * ring_layer_stride`.
+    pub ring_layer_stride: u64
+    /// Compressor state inside a ring slab.
+    pub state_offset: u64
+    /// First index-key byte in a block.
+    pub index_offset: u64
+    pub num_slabs: u32
+    pub blocks_per_slab: u32
+    pub block_tokens: u32
+    pub ring_tokens: u32
+    pub state_tokens: u32
+    pub swa_layers: u32
+    pub kv_row_bytes: u32
+    pub index_row_bytes: u32
+    /// Per KV source layer (2, 8, 14, 20): offset in a block.
+    pub kv_source_offset: [u32; 4]
+    /// Per KV source layer: offset from `index_offset`.
+    pub index_source_offset: [u32; 4]
+}
+
+/// Recent compressor rows kept per sequence: two are read, up to six are written.
+pub const STATE_TOKENS: u32 = 8
+
+@derive(Copy)
+pub struct PoolConfig {
+    /// Slabs including the null slab.
+    pub num_slabs: u32
+    pub max_seqs: u32
+    pub max_blocks_per_seq: u32
+    pub block_tokens: u32 = dscore.config.PAGE_TOKENS
+    /// Ring length. Caps a chunk at `ring_tokens - 128` tokens.
+    pub ring_tokens: u32 = 1152
+    pub swa_layers: u32 = dscore.config.NUM_SWA_LAYERS
+    pub kv_fp4: bool = true
+    /// Slabs history may not take while fewer than this many rings are live, so
+    /// that many sequences can always start. 0 = fully fungible.
+    pub min_ring_slabs: u32 = 0
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+priv fn lcm(a: u64, b: u64) -> u64 { a / gcd(a, b) * b }
+
+priv fn align_up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+/// Sizes slabs so a ring fits one slab and history blocks tile it exactly. Rows of
+/// every kind land on whole multiples of their width, as FlashMLA's views need.
+pub fn DsSlabLayout.compute(cfg: PoolConfig) -> DsSlabLayout {
+    let row = if cfg.kv_fp4 { dscore.config.FP4_ROW_BYTES } else { dscore.config.FP8_ROW_BYTES }
+    let kv_at: [u32; 4] = [0, 0, 0, 0]
+    let index_at: [u32; 4] = [0, 0, 0, 0]
+    let kv_end: u32 = 0
+    let index_end: u32 = 0
+    for i in 0..dscore.config.KV_SOURCE_LAYERS.len() {
+        let rows = cfg.block_tokens / dscore.config.compress_ratio(dscore.config.KV_SOURCE_LAYERS[i])
+        kv_at[i] = kv_end
+        index_at[i] = index_end
+        kv_end += rows * row
+        index_end += rows * dscore.config.INDEX_ROW_BYTES
+    }
+    let stride = align_up((kv_end + index_end).to_u64(), lcm(row.to_u64(), 256))
+    let window_row = dscore.config.FP8_ROW_BYTES.to_u64()
+    let layer_stride = cfg.ring_tokens.to_u64() * window_row
+    let state_at = align_up(layer_stride * cfg.swa_layers.to_u64(), 4096)
+    let state_bytes = (STATE_TOKENS * dscore.config.num_compressor_layers() * dscore.config.COMPRESSOR_ROW_BYTES).to_u64()
+    // Smallest whole number of blocks that holds a ring and is a whole number of window rows.
+    let slab = align_up(state_at + state_bytes, lcm(stride, window_row))
+    DsSlabLayout {
+        slab_bytes: slab,
+        block_stride: stride,
+        ring_layer_stride: layer_stride,
+        state_offset: state_at,
+        index_offset: kv_end.to_u64(),
+        num_slabs: cfg.num_slabs,
+        blocks_per_slab: (slab / stride).to_u32(),
+        block_tokens: cfg.block_tokens,
+        ring_tokens: cfg.ring_tokens,
+        state_tokens: STATE_TOKENS,
+        swa_layers: cfg.swa_layers,
+        kv_row_bytes: row,
+        index_row_bytes: dscore.config.INDEX_ROW_BYTES,
+        kv_source_offset: kv_at,
+        index_source_offset: index_at,
+    }
+}
+
+/// Slabs that fit in `budget` bytes, null slab included.
+pub fn DsSlabLayout.slabs_in(l: DsSlabLayout, budget: u64) -> u32 { (budget / l.slab_bytes).to_u32() }
+
+/// Longest chunk one step may write: `ring_tokens >= 129 + Q - 1`, so no write
+/// lands on a position an earlier query of the same chunk still reads.
+pub fn DsSlabLayout.max_chunk(l: DsSlabLayout) -> u32 { l.ring_tokens - dscore.config.SWA_READ_WINDOW + 1 }
+
+/// `ds_slab_layout.h`. It does not include ds_batch_plan.h, so it works beside any copy of it.
+pub fn emit_slab_header() -> str {
+    dscore.c_header.render("DS_SLAB_LAYOUT_H", SLAB_ABOUT, "", [abi.C.c_decl(Option<DsSlabLayout>.None)])
+}
+
+const SLAB_ABOUT: str = """
+    Byte layout of the slab arena that kv_pool_base_ptr and swa_pool_base_ptr address.
+    indexer_pool_base_ptr is that base plus index_offset.
+
+    slot_mapping[i] = block * block_tokens + position % block_tokens
+    swa_slot_mapping[i] = ring * ring_tokens + position % ring_tokens
+    KV row: block * block_stride + kv_source_offset[s] + (position % block_tokens) / ratio * kv_row_bytes
+    Ring row: ring * slab_bytes + layer * ring_layer_stride + position % ring_tokens * 528
+    A ring also gives the read slots: position p of the row sits at p % ring_tokens.
+    """
+
+// The pool.
+
+const SLAB_FREE: u8 = 0
+const SLAB_HISTORY: u8 = 1
+const SLAB_RING: u8 = 2
+
+@derive(Copy)
+priv struct Slab {
+    kind: u8 = 0
+    /// Allocated blocks, live or idle.
+    used: u32 = 0
+    /// Of those, blocks some sequence holds.
+    held: u32 = 0
+    /// Slots handed out at least once since the slab turned to history.
+    bump: u32 = 0
+    /// Free list of returned blocks, linked by `Block.next`.
+    free_block: u32 = 0
+    /// Ring of history slabs with room. Slab 0 is its head.
+    prev: u32 = 0
+    next: u32 = 0
+}
+
+@derive(Copy)
+priv struct Block {
+    /// Live sequences that hold this block.
+    refs: u32 = 0
+    /// Cached block of the preceding tokens, 0 at the start of a prompt.
+    parent: u32 = 0
+    bucket: u32 = 0
+    /// Next block in the hash bucket (cached) or in the slab free list (free).
+    next: u32 = 0
+    /// LRU of idle cached blocks. Block 0 is its head, oldest first.
+    older: u32 = 0
+    newer: u32 = 0
+    cached: bool = false
+}
+
+/// Cache state of one running sequence.
+@derive(Copy)
+pub struct SeqCache {
+    pub live: bool = false
+    /// Slab that holds this sequence's ring.
+    pub ring: u32 = 0
+    /// Tokens whose KV is final.
+    pub kv_len: u32 = 0
+    /// Blocks in this sequence's table.
+    pub num_blocks: u32 = 0
+    /// Leading blocks that are in the prefix index.
+    pub published: u32 = 0
+    /// Tokens found in the prefix cache when the sequence opened.
+    pub prefix_hit_len: u32 = 0
+    /// The ring is valid up to here, in device stream order.
+    pub swa_synced_pos: u32 = 0
+}
+
+pub struct CachePool {
+    pub layout: DsSlabLayout
+    pub cfg: PoolConfig
+    pub seqs: Vec<SeqCache>
+    /// `max_blocks_per_seq` entries per sequence.
+    priv table: Vec<u32>
+    priv slabs: Vec<Slab>
+    priv blocks: Vec<Block>
+    /// Tokens of each cached block, compared on lookup: a hash collision can
+    /// never hand one prompt another prompt's KV.
+    priv block_tokens: Vec<i32>
+    priv buckets: Vec<u32>
+    priv free_slabs: Vec<u32>
+    priv num_free_slabs: u32
+    priv num_rings: u32
+    /// History slabs nobody holds a block of: eviction can free them whole.
+    priv num_idle_slabs: u32
+    /// Blocks some sequence holds.
+    priv num_live: u32
+    pub evictions: u64
+}
+
+/// Smallest usable chunk: a resumed row replays up to 141 tokens at once and must
+/// still compute a new one.
+pub const MIN_CHUNK: u32 = 144
+
+@derive(Copy, Eq, Show)
+pub enum ConfigFault { Slabs, BlockTokens, RingTokens, Seqs, Chunk }
+
+/// Rejects geometry the kernels cannot address. Call before `CachePool.new`.
+pub fn PoolConfig.fault(cfg: PoolConfig) -> Option<ConfigFault> {
+    if cfg.num_slabs < 2 { return .Some(.Slabs) }
+    // Even blocks keep every 2:1 compressor window inside one block.
+    if cfg.block_tokens == 0 || cfg.block_tokens % 2 != 0 { return .Some(.BlockTokens) }
+    if cfg.ring_tokens < dscore.config.SWA_WINDOW + MIN_CHUNK || cfg.ring_tokens % 2 != 0 { return .Some(.RingTokens) }
+    if cfg.max_seqs == 0 || cfg.max_blocks_per_seq == 0 { return .Some(.Seqs) }
+    .None
+}
+
+/// Allocates every table once. No later operation allocates.
+pub fn CachePool.new(cfg: PoolConfig) -> CachePool {
+    let layout = DsSlabLayout.compute(cfg)
+    let num_blocks = cfg.num_slabs.to_u64() * layout.blocks_per_slab.to_u64()
+    let free: Vec<u32> = Vec.filled(cfg.num_slabs.to_u64(), 0)
+    // Hand out low slabs first.
+    for i in 1..cfg.num_slabs { free[i - 1] = cfg.num_slabs - i }
+    CachePool {
+        layout,
+        cfg,
+        seqs: Vec.filled(cfg.max_seqs.to_u64(), SeqCache {}),
+        table: Vec.filled(cfg.max_seqs.to_u64() * cfg.max_blocks_per_seq.to_u64(), 0),
+        slabs: Vec.filled(cfg.num_slabs.to_u64(), Slab {}),
+        blocks: Vec.filled(num_blocks, Block {}),
+        block_tokens: Vec.filled(num_blocks * cfg.block_tokens.to_u64(), 0),
+        buckets: Vec.filled(dscore.batch_plan.ceil_pow2(num_blocks.to_u32()).to_u64(), 0),
+        free_slabs: free,
+        num_free_slabs: cfg.num_slabs - 1,
+        num_rings: 0,
+        num_idle_slabs: 0,
+        num_live: 0,
+        evictions: 0,
+    }
+}
+
+pub fn CachePool.num_blocks(p: CachePool) -> u32 { p.cfg.num_slabs * p.layout.blocks_per_slab }
+
+/// Blocks `reserve` could still hand out, evicting idle prefixes if needed.
+pub fn CachePool.available_blocks(p: CachePool) -> u32 {
+    let slabs = (p.cfg.num_slabs - 1).saturating_sub(p.num_rings + slabs_kept_for_rings(p))
+    (slabs * p.layout.blocks_per_slab).saturating_sub(p.num_live)
+}
+
+/// True when one more sequence can get a ring without waiting for another to end.
+pub fn CachePool.can_open(p: CachePool) -> bool {
+    p.num_free_slabs > 0 || p.num_idle_slabs > 0
+}
+
+/// Sequences that hold cache now.
+pub fn CachePool.open_seqs(p: CachePool) -> u32 { p.num_rings }
+
+// Slab level.
+
+priv fn link_partial(mut p: CachePool, slab: u32) {
+    let first = p.slabs[0].next
+    p.slabs[slab].prev = 0
+    p.slabs[slab].next = first
+    p.slabs[first].prev = slab
+    p.slabs[0].next = slab
+}
+
+priv fn unlink_partial(mut p: CachePool, slab: u32) {
+    let prev = p.slabs[slab].prev
+    let next = p.slabs[slab].next
+    p.slabs[prev].next = next
+    p.slabs[next].prev = prev
+}
+
+priv fn pop_slab(mut p: CachePool, kind: u8) -> u32 {
+    if p.num_free_slabs == 0 { return 0 }
+    p.num_free_slabs -= 1
+    let slab = p.free_slabs[p.num_free_slabs]
+    p.slabs[slab] = Slab { kind }
+    slab
+}
+
+priv fn push_slab(mut p: CachePool, slab: u32) {
+    p.slabs[slab] = Slab {}
+    p.free_slabs[p.num_free_slabs] = slab
+    p.num_free_slabs += 1
+}
+
+/// Free slabs that history must leave for rings.
+priv fn slabs_kept_for_rings(p: CachePool) -> u32 {
+    if p.cfg.min_ring_slabs > p.num_rings { p.cfg.min_ring_slabs - p.num_rings } else { 0 }
+}
+
+/// A ring for one sequence, or 0. Evicts idle prefixes until a whole slab is free,
+/// but only when that can work: otherwise the cache would be lost for nothing.
+priv fn alloc_ring(mut p: CachePool) -> u32 {
+    if !p.can_open() { return 0 }
+    while p.num_free_slabs == 0 { evict_oldest(mut p) }
+    let slab = pop_slab(mut p, SLAB_RING)
+    if slab != 0 { p.num_rings += 1 }
+    slab
+}
+
+priv fn free_ring(mut p: CachePool, ring: u32) {
+    p.num_rings -= 1
+    push_slab(mut p, ring)
+}
+
+// Block level.
+
+/// A block with one reference, or 0 when live sequences hold everything.
+priv fn alloc_block(mut p: CachePool) -> u32 {
+    while p.slabs[0].next == 0 {
+        if p.num_free_slabs > slabs_kept_for_rings(p) {
+            let slab = pop_slab(mut p, SLAB_HISTORY)
+            p.num_idle_slabs += 1
+            link_partial(mut p, slab)
+        } else if p.blocks[0].newer != 0 {
+            // The freed block reopens its slab, or frees the slab outright.
+            evict_oldest(mut p)
+        } else {
+            return 0
+        }
+    }
+    let slab = p.slabs[0].next
+    let head = p.slabs[slab].free_block
+    let block = if head != 0 {
+        p.slabs[slab].free_block = p.blocks[head].next
+        head
+    } else {
+        p.slabs[slab].bump += 1
+        slab * p.layout.blocks_per_slab + p.slabs[slab].bump - 1
+    }
+    p.slabs[slab].used += 1
+    if p.slabs[slab].used == p.layout.blocks_per_slab { unlink_partial(mut p, slab) }
+    p.blocks[block] = Block { refs: 1 }
+    count_held(mut p, block)
+    block
+}
+
+priv fn free_block(mut p: CachePool, block: u32) {
+    let slab = block / p.layout.blocks_per_slab
+    let was_full = p.slabs[slab].used == p.layout.blocks_per_slab
+    p.slabs[slab].used -= 1
+    p.blocks[block] = Block {}
+    if p.slabs[slab].used == 0 {
+        if !was_full { unlink_partial(mut p, slab) }
+        p.num_idle_slabs -= 1
+        push_slab(mut p, slab)
+        return
+    }
+    if was_full { link_partial(mut p, slab) }
+    p.blocks[block].next = p.slabs[slab].free_block
+    p.slabs[slab].free_block = block
+}
+
+/// `block` went from idle or free to held.
+priv fn count_held(mut p: CachePool, block: u32) {
+    let slab = block / p.layout.blocks_per_slab
+    if p.slabs[slab].held == 0 { p.num_idle_slabs -= 1 }
+    p.slabs[slab].held += 1
+    p.num_live += 1
+}
+
+priv fn hold(mut p: CachePool, block: u32) {
+    if p.blocks[block].refs == 0 {
+        unlink_idle(mut p, block)
+        count_held(mut p, block)
+    }
+    p.blocks[block].refs += 1
+}
+
+priv fn drop_hold(mut p: CachePool, block: u32) {
+    p.blocks[block].refs -= 1
+    if p.blocks[block].refs > 0 { return }
+    p.num_live -= 1
+    let slab = block / p.layout.blocks_per_slab
+    p.slabs[slab].held -= 1
+    if p.slabs[slab].held == 0 { p.num_idle_slabs += 1 }
+    if p.blocks[block].cached { link_idle(mut p, block) } else { free_block(mut p, block) }
+}
+
+priv fn link_idle(mut p: CachePool, block: u32) {
+    let newest = p.blocks[0].older
+    p.blocks[block].older = newest
+    p.blocks[block].newer = 0
+    p.blocks[newest].newer = block
+    p.blocks[0].older = block
+}
+
+priv fn unlink_idle(mut p: CachePool, block: u32) {
+    let older = p.blocks[block].older
+    let newer = p.blocks[block].newer
+    p.blocks[older].newer = newer
+    p.blocks[newer].older = older
+}
+
+/// Drops the least recently used idle block. It is always a leaf: a holder of a
+/// child also holds the parent, and releases the parent last.
+priv fn evict_oldest(mut p: CachePool) {
+    let block = p.blocks[0].newer
+    unlink_idle(mut p, block)
+    let bucket = p.blocks[block].bucket
+    let after = p.blocks[block].next
+    if p.buckets[bucket] == block {
+        p.buckets[bucket] = after
+    } else {
+        let at = p.buckets[bucket]
+        while p.blocks[at].next != block { at = p.blocks[at].next }
+        p.blocks[at].next = after
+    }
+    p.evictions += 1
+    free_block(mut p, block)
+}
+
+// Prefix index: a radix tree with one block of tokens per edge, stored as a hash
+// table keyed by (parent block, tokens).
+
+@overflow(wrap)
+priv fn bucket_of(p: CachePool, parent: u32, tokens: [i32]) -> u32 {
+    let h: u64 = parent.to_u64() ^ 0x9e37_79b9_7f4a_7c15
+    for t in tokens {
+        h = (h ^ t.to_u32().to_u64()) * 0xff51_afd7_ed55_8ccd
+        h ^= h >> 32
+    }
+    (h & (p.buckets.len() - 1)).to_u32()
+}
+
+/// Cached block for `tokens` right after `parent`, or 0.
+priv fn find_child(p: CachePool, bucket: u32, parent: u32, tokens: [i32]) -> u32 {
+    let n = p.cfg.block_tokens.to_u64()
+    let at = p.buckets[bucket]
+    while at != 0 {
+        if p.blocks[at].parent == parent {
+            let from = at.to_u64() * n
+            if p.block_tokens.view_of()[from..from + n].eq(tokens) { return at }
+        }
+        at = p.blocks[at].next
+    }
+    0
+}
+
+/// Tokens of `tokens` the prefix cache already holds. Reads only: routing uses it.
+@budget(max_heap_allocs: 0)
+pub fn CachePool.probe(p: CachePool, tokens: [i32]) -> u32 {
+    let n = p.cfg.block_tokens.to_u64()
+    loop (i: u64 = 0, parent: u32 = 0) {
+        if (i + 1) * n > tokens.len() { break (i * n).to_u32() }
+        let edge = tokens[i * n..(i + 1) * n]
+        let child = find_child(p, bucket_of(p, parent, edge), parent, edge)
+        if child == 0 { break (i * n).to_u32() }
+        continue(i + 1, child)
+    }
+}
+
+// Sequence level.
+
+priv fn table_at(p: CachePool, slot: u32, i: u32) -> u64 {
+    slot.to_u64() * p.cfg.max_blocks_per_seq.to_u64() + i.to_u64()
+}
+
+/// Physical block of logical block `i`.
+pub fn CachePool.block_at(p: CachePool, slot: u32, i: u32) -> u32 { p.table[table_at(p, slot, i)] }
+
+/// Starts a sequence: shares the longest cached prefix and takes a ring.
+/// Returns false, with nothing held, when no ring can be freed.
+@budget(max_heap_allocs: 0)
+pub fn CachePool.open(mut p: CachePool, slot: u32, tokens: [i32]) -> bool {
+    let n = p.cfg.block_tokens.to_u64()
+    let hits: u32 = 0
+    let parent: u32 = 0
+    while hits < p.cfg.max_blocks_per_seq && (hits.to_u64() + 1) * n <= tokens.len() {
+        let from = hits.to_u64() * n
+        let edge = tokens[from..from + n]
+        let child = find_child(p, bucket_of(p, parent, edge), parent, edge)
+        if child == 0 { break }
+        hold(mut p, child)
+        p.table[table_at(p, slot, hits)] = child
+        parent = child
+        hits += 1
+    }
+    let ring = alloc_ring(mut p)
+    let hit_len = hits * p.cfg.block_tokens
+    p.seqs[slot] = SeqCache {
+        live: true, ring, kv_len: hit_len, num_blocks: hits, published: hits, prefix_hit_len: hit_len,
+    }
+    if ring == 0 { p.close(slot) }
+    ring != 0
+}
+
+/// Ends a sequence. Its cached blocks stay behind as idle prefixes.
+@budget(max_heap_allocs: 0)
+pub fn CachePool.close(mut p: CachePool, slot: u32) {
+    let s = p.seqs[slot]
+    // Deepest first, so eviction meets children before parents.
+    for i in 0..s.num_blocks {
+        let block = p.table[table_at(p, slot, s.num_blocks - 1 - i)]
+        drop_hold(mut p, block)
+    }
+    if s.ring != 0 { free_ring(mut p, s.ring) }
+    p.seqs[slot] = SeqCache {}
+}
+
+/// Makes sure positions below `end` have blocks. On false, whatever was added
+/// stays with the sequence and a later call continues from there.
+@budget(max_heap_allocs: 0)
+pub fn CachePool.reserve(mut p: CachePool, slot: u32, end: u32) -> bool {
+    let want = (end + p.cfg.block_tokens - 1) / p.cfg.block_tokens
+    if want > p.cfg.max_blocks_per_seq { return false }
+    while p.seqs[slot].num_blocks < want {
+        let block = alloc_block(mut p)
+        if block == 0 { return false }
+        p.table[table_at(p, slot, p.seqs[slot].num_blocks)] = block
+        p.seqs[slot].num_blocks += 1
+    }
+    true
+}
+
+/// KV of positions below `len` is final. Publishes each full block for reuse.
+/// `tokens` is the sequence so far, at least `len` long.
+@budget(max_heap_allocs: 0)
+pub fn CachePool.commit(mut p: CachePool, slot: u32, len: u32, tokens: [i32]) {
+    p.seqs[slot].kv_len = len
+    let n = p.cfg.block_tokens.to_u64()
+    for i in p.seqs[slot].published..len / p.cfg.block_tokens {
+        let at = table_at(p, slot, i)
+        let own = p.table[at]
+        let parent = if i == 0 { 0 } else { p.table[at - 1] }
+        let from = i.to_u64() * n
+        let edge = tokens[from..from + n]
+        let bucket = bucket_of(p, parent, edge)
+        let twin = find_child(p, bucket, parent, edge)
+        if twin != 0 {
+            // Another sequence computed the same prefix first. Share its block, so
+            // our deeper blocks hang off the cached chain. A step already queued may
+            // still read `own`; whoever reuses it is queued behind that step.
+            hold(mut p, twin)
+            p.table[at] = twin
+            drop_hold(mut p, own)
+        } else {
+            let to = own.to_u64() * n
+            for j in 0..n { p.block_tokens[to + j] = edge[j] }
+            p.blocks[own].cached = true
+            p.blocks[own].parent = parent
+            p.blocks[own].bucket = bucket
+            p.blocks[own].next = p.buckets[bucket]
+            p.buckets[bucket] = own
+        }
+        p.seqs[slot].published = i + 1
+    }
+}
+
+/// Write slot of `position` in history, or -1 for a cached position: replayed
+/// tokens must not touch shared blocks.
+@inline
+pub fn CachePool.kv_slot(p: CachePool, slot: u32, position: u32) -> i32 {
+    if position < p.seqs[slot].prefix_hit_len { return dscore.batch_plan.NO_SLOT }
+    let n = p.cfg.block_tokens
+    (p.table[table_at(p, slot, position / n)] * n + position % n).to_i32()
+}
+
+/// Slot of `position` in the sequence's ring.
+@inline
+pub fn CachePool.swa_slot(p: CachePool, slot: u32, position: u32) -> i32 {
+    (p.seqs[slot].ring * p.cfg.ring_tokens + position % p.cfg.ring_tokens).to_i32()
+}
+
+// Window resync after a prefix hit.
+
+/// True while the sequence resumes from cached KV but its ring has not caught up.
+/// Decoding in this state reads another request's window: the DS1214 day-one bug.
+pub fn CachePool.needs_swa_reinit(p: CachePool, slot: u32) -> bool {
+    let s = p.seqs[slot]
+    s.prefix_hit_len > 0 && s.swa_synced_pos < s.prefix_hit_len
+}
+
+/// First position the resuming chunk must recompute. It covers the window before
+/// the hit, and the tail that consumer layers keep of a `prompt_len` prompt.
+/// Even, so a 2:1 compressor pair is never split.
+pub fn CachePool.replay_start(p: CachePool, slot: u32, prompt_len: u32) -> u32 {
+    let hit = p.seqs[slot].prefix_hit_len
+    let window = hit.saturating_sub(dscore.config.SWA_WINDOW)
+    let tail = prompt_len.saturating_sub(dscore.config.YOCO_REPLAY_TOKENS)
+    std.num.min(window, tail) / 2 * 2
+}
+
+/// The plan being built writes the ring up to `end`.
+pub fn CachePool.mark_swa_synced(mut p: CachePool, slot: u32, end: u32) { p.seqs[slot].swa_synced_pos = end }
+
+// Accounting.
+
+@derive(Copy, Eq, Show)
+pub struct PoolStats {
+    pub free_slabs: u32
+    pub ring_slabs: u32
+    pub history_slabs: u32
+    /// Blocks some sequence holds.
+    pub live_blocks: u32
+    /// Cached blocks nobody holds: evictable.
+    pub idle_blocks: u32
+}
+
+pub fn CachePool.stats(p: CachePool) -> PoolStats {
+    let live: u32 = 0
+    let idle: u32 = 0
+    for b in p.blocks {
+        if b.refs > 0 { live += 1 } else if b.cached { idle += 1 }
+    }
+    PoolStats {
+        free_slabs: p.num_free_slabs,
+        ring_slabs: p.num_rings,
+        history_slabs: p.cfg.num_slabs - 1 - p.num_free_slabs - p.num_rings,
+        live_blocks: live,
+        idle_blocks: idle,
+    }
+}
+
+/// Recounts everything from scratch: each reference has a holder, each slab one
+/// owner, each cached block a reachable parent. O(pool), for tests and debugging.
+pub fn CachePool.is_consistent(p: CachePool) -> bool {
+    let refs: Vec<u32> = Vec.filled(p.blocks.len(), 0)
+    let rings: Vec<u32> = Vec.filled(p.slabs.len(), 0)
+    for slot in 0..p.cfg.max_seqs {
+        let s = p.seqs[slot]
+        if s.live != (s.ring != 0) { return false }
+        if s.live { rings[s.ring] += 1 }
+        for i in 0..s.num_blocks { refs[p.block_at(slot, i)] += 1 }
+        if s.kv_len > s.num_blocks * p.cfg.block_tokens { return false }
+    }
+    if refs[0] != 0 { return false }
+    let used: Vec<u32> = Vec.filled(p.slabs.len(), 0)
+    let held: Vec<u32> = Vec.filled(p.slabs.len(), 0)
+    let idle_slabs: u32 = 0
+    let idle: u32 = 0
+    let live: u32 = 0
+    for i in 1..p.blocks.len() {
+        let b = p.blocks[i]
+        if b.refs != refs[i] { return false }
+        if b.refs > 0 {
+            live += 1
+            held[i / p.layout.blocks_per_slab.to_u64()] += 1
+        }
+        if b.refs > 0 || b.cached { used[i / p.layout.blocks_per_slab.to_u64()] += 1 }
+        if b.cached {
+            if b.refs == 0 { idle += 1 }
+            if b.parent != 0 {
+                let up = p.blocks[b.parent]
+                if !up.cached || up.refs < b.refs { return false }
+            }
+        }
+    }
+    let rings_seen: u32 = 0
+    let free_seen: u32 = 0
+    for i in 1..p.slabs.len() {
+        let s = p.slabs[i]
+        let ok = if s.kind == SLAB_RING {
+            rings_seen += 1
+            rings[i] == 1 && used[i] == 0
+        } else if s.kind == SLAB_HISTORY {
+            if s.held == 0 { idle_slabs += 1 }
+            rings[i] == 0 && used[i] == s.used && held[i] == s.held && s.used > 0
+        } else {
+            free_seen += 1
+            rings[i] == 0 && used[i] == 0
+        }
+        if !ok { return false }
+    }
+    let lru: u32 = 0
+    let at = p.blocks[0].newer
+    while at != 0 {
+        lru += 1
+        at = p.blocks[at].newer
+    }
+    live == p.num_live && idle_slabs == p.num_idle_slabs && lru == idle && rings_seen == p.num_rings && free_seen == p.num_free_slabs
+}

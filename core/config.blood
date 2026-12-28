@@ -1,0 +1,193 @@
+namespace dscore.config
+
+// Geometry of deepseek-ai/DeepSeek-V4.1-Flash-1214, checked against the
+// published config.json (text_config) on 2026-12-28.
+
+pub const NUM_LAYERS: u32 = 40
+/// DSpark (MTP) stages. They run sliding-window attention only, so they own SWA
+/// rows but no compressed KV.
+pub const NUM_DRAFT_LAYERS: u32 = 3
+/// Every backbone and draft layer keeps its own sliding-window K/V.
+pub const NUM_SWA_LAYERS: u32 = 43
+pub const HIDDEN_SIZE: u32 = 5120
+pub const NUM_Q_HEADS: u32 = 64
+pub const NUM_KV_HEADS: u32 = 1
+pub const HEAD_DIM: u32 = 512
+pub const QK_ROPE_HEAD_DIM: u32 = 64
+pub const Q_LORA_RANK: u32 = 1280
+pub const O_LORA_RANK: u32 = 1024
+pub const O_GROUPS: u32 = 8
+pub const NUM_ROUTED_EXPERTS: u32 = 384
+pub const NUM_EXPERTS_PER_TOK: u32 = 6
+pub const NUM_SHARED_EXPERTS: u32 = 1
+pub const MOE_INTERMEDIATE_SIZE: u32 = 2304
+pub const VOCAB_SIZE: u32 = 129280
+pub const MAX_POSITION: u32 = 1048576
+pub const SWA_WINDOW: u32 = 128
+pub const INDEX_HEAD_DIM: u32 = 128
+pub const INDEX_TOPK: u32 = 512
+pub const EOS_TOKEN: i32 = 1
+/// Largest DSpark draft the checkpoint was trained for (dspark_block_size).
+pub const MAX_DRAFT_K: u32 = 5
+
+/// Layers that write compressed KV and its index keys. All later layers share them.
+pub const KV_SOURCE_LAYERS: [u32; 4] = [2, 8, 14, 20]
+/// Layers that score index keys and pick a top-k. Later layers reuse the pick.
+/// 24..36 score layer 20's keys: selection has 8 sources, key storage only 4.
+pub const INDEX_SOURCE_LAYERS: [u32; 8] = [2, 8, 14, 20, 24, 28, 32, 36]
+pub const ENGRAM_LAYERS: [u32; 2] = [1, 14]
+
+/// From this layer on, every layer only reads compressed KV, so prefill may drop
+/// query rows whose logits and window nobody needs (YOCO).
+pub const YOCO_BOUNDARY_LAYER: u32 = 20
+/// Trailing prompt rows that consumer layers keep. Must cover the window plus a
+/// full speculative rollback: 128 + 5 + 1 = 134, rounded up.
+pub const YOCO_REPLAY_TOKENS: u32 = 140
+
+// Bytes per token row, per stored layer.
+/// 512 E4M3 values plus 16 block-32 UE8M0 scales.
+pub const FP8_ROW_BYTES: u32 = 528
+/// 512 E2M1 values packed two per byte plus 32 block-16 scales.
+pub const FP4_ROW_BYTES: u32 = 288
+/// 128 E2M1 values plus 4 block-32 UE8M0 scales.
+pub const INDEX_ROW_BYTES: u32 = 68
+/// One compressor position: latent and score, each 512 FP32.
+pub const COMPRESSOR_ROW_BYTES: u32 = 4096
+
+/// Tokens per cache block, shared by every cache group.
+pub const PAGE_TOKENS: u32 = 128
+/// Positions a query reads from its window, itself included.
+pub const SWA_READ_WINDOW: u32 = 129
+
+priv fn has(xs: [u32], x: u32) -> bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+/// Position in `sources` of the last source at or before `layer`.
+priv fn source_index(sources: [u32], layer: u32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..sources.len() {
+        if sources[i] <= layer { found = .Some(i) }
+    }
+    found
+}
+
+pub fn is_kv_source_layer(layer: u32) -> bool { has(KV_SOURCE_LAYERS, layer) }
+
+/// Layer whose compressed KV `layer` reads. Layers 0 and 1 precede every source:
+/// they attend through the sliding window only.
+pub fn kv_source_for_layer(layer: u32) -> Option<u32> {
+    if layer >= NUM_LAYERS { return .None }
+    let .Some(i) = source_index(KV_SOURCE_LAYERS, layer) else { return .None }
+    .Some(KV_SOURCE_LAYERS[i])
+}
+
+pub fn is_index_source_layer(layer: u32) -> bool { has(INDEX_SOURCE_LAYERS, layer) }
+
+/// Layer whose top-k selection `layer` reuses.
+pub fn index_source_for_layer(layer: u32) -> Option<u32> {
+    if layer >= NUM_LAYERS { return .None }
+    let .Some(i) = source_index(INDEX_SOURCE_LAYERS, layer) else { return .None }
+    .Some(INDEX_SOURCE_LAYERS[i])
+}
+
+pub fn is_engram_layer(layer: u32) -> bool { has(ENGRAM_LAYERS, layer) }
+
+/// Tokens pooled into one compressed KV row: 0 = no compressed attention.
+pub fn compress_ratio(layer: u32) -> u32 {
+    if layer < 2 || layer >= NUM_LAYERS {
+        0
+    } else if layer < YOCO_BOUNDARY_LAYER {
+        2
+    } else {
+        1
+    }
+}
+
+/// Compressed rows one block of `block_tokens` holds, summed over the KV sources.
+pub fn kv_rows_per_block(block_tokens: u32) -> u32 {
+    let rows: u32 = 0
+    for layer in KV_SOURCE_LAYERS { rows += block_tokens / compress_ratio(layer) }
+    rows
+}
+
+/// KV sources that pool more than one token and so carry compressor state.
+pub fn num_compressor_layers() -> u32 {
+    let n: u32 = 0
+    for layer in KV_SOURCE_LAYERS {
+        if compress_ratio(layer) > 1 { n += 1 }
+    }
+    n
+}
+
+// B300 roofline. Peak rates from the spec sheet, then measured ones.
+
+pub const B300_HBM_BYTES_PER_S: f64 = 8.0e12
+pub const B300_FP8_FLOPS: f64 = 4.5e15
+pub const B300_FP4_FLOPS: f64 = 13.5e15
+pub const B300_HBM_BYTES: u64 = 288_000_000_000
+pub const NUM_GPUS: u32 = 8
+pub const GPUS_PER_NUMA: u32 = 4
+pub const NODE_HBM_BYTES: u64 = 2_304_000_000_000
+
+/// Sustained HBM copy measured on an 8x B300 SXM6 node. Step estimates use it.
+pub const B300_MEASURED_HBM_BYTES_PER_S: f64 = 6.574e12
+/// One-way GPU-to-GPU copy, the same within and across NUMA nodes.
+pub const B300_MEASURED_NVLINK_BYTES_PER_S: f64 = 776.6e9
+/// HBM an engine can allocate per GPU: 267.7 GiB.
+pub const B300_USABLE_HBM_BYTES: u64 = 287_440_686_284
+
+/// Parameters of one expert: three HIDDEN x INTER matrices.
+priv fn expert_params() -> f64 { 3.0 * HIDDEN_SIZE.to_f64() * MOE_INTERMEDIATE_SIZE.to_f64() }
+
+/// Attention parameters each token multiplies through, per layer.
+priv fn attention_params() -> f64 {
+    let hidden = HIDDEN_SIZE.to_f64()
+    let heads_dim = (NUM_Q_HEADS * HEAD_DIM).to_f64()
+    let q = Q_LORA_RANK.to_f64() * (hidden + heads_dim)
+    let kv = hidden * HEAD_DIM.to_f64()
+    let o = O_LORA_RANK.to_f64() * (heads_dim + O_GROUPS.to_f64() * hidden)
+    q + kv + o
+}
+
+/// Lower bound in microseconds for one forward of `tokens` rows per GPU, with the
+/// experts spread over `gpus`. It is the larger of HBM time and arithmetic time.
+/// Small batches are HBM-bound because each token wakes up different experts.
+pub fn roofline_step_us(tokens: u32, gpus: u32) -> f64 {
+    if tokens == 0 || gpus == 0 { return 0.0 }
+    let n = tokens.to_f64()
+    let layers = NUM_LAYERS.to_f64()
+    let experts = NUM_ROUTED_EXPERTS.to_f64()
+    // Two FP4 values per byte, plus one scale byte per 32.
+    let expert_bytes = expert_params() * (0.5 + 1.0 / 32.0)
+    // Chance that one given expert is picked by none of the global rows.
+    let miss_one = 1.0 - NUM_EXPERTS_PER_TOK.to_f64() / experts
+    let missed = powi(miss_one, tokens * gpus)
+    let routed = experts * (1.0 - missed) / gpus.to_f64()
+    let kv_read = SWA_READ_WINDOW.to_f64() * FP8_ROW_BYTES.to_f64()
+        + INDEX_TOPK.to_f64() * FP4_ROW_BYTES.to_f64()
+    let bytes = layers * (routed * expert_bytes + attention_params() + n * kv_read)
+    let active = (NUM_EXPERTS_PER_TOK + NUM_SHARED_EXPERTS).to_f64() * expert_params()
+    let compute_s = layers * n * 2.0 * (active / B300_FP4_FLOPS + attention_params() / B300_FP8_FLOPS)
+    let hbm_s = bytes / B300_MEASURED_HBM_BYTES_PER_S
+    1.0e6 * (if hbm_s > compute_s { hbm_s } else { compute_s })
+}
+
+/// True once arithmetic, not HBM, limits a step: extra rows then cost full price.
+pub fn is_compute_bound(tokens: u32, gpus: u32) -> bool {
+    // Doubling a compute-bound batch doubles the bound.
+    let one = roofline_step_us(tokens, gpus)
+    let two = roofline_step_us(tokens * 2, gpus)
+    two >= one * 1.999
+}
+
+/// `x` to a whole power, by squaring.
+pub fn powi(x: f64, n: u32) -> f64 {
+    loop (acc: f64 = 1.0, base: f64 = x, left: u32 = n) {
+        if left == 0 { break acc }
+        continue(if left % 2 == 1 { acc * base } else { acc }, base * base, left / 2)
+    }
+}

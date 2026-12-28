@@ -1,0 +1,188 @@
+namespace dscore.cache_pool
+
+fn tiny(slabs: u32) -> PoolConfig {
+    .{ num_slabs: slabs, max_seqs: 8, max_blocks_per_seq: 16, ring_tokens: 288, swa_layers: 1 }
+}
+
+fn run_of(from: i32, n: u64) -> Vec<i32> { [from + i.to_i32() for i in 0..n] }
+
+/// Opens, fills and commits one sequence.
+fn fill(mut p: CachePool, slot: u32, tokens: Vec<i32>) {
+    let len = tokens.len().to_u32()
+    assert p.open(slot, tokens)
+    assert p.reserve(slot, len)
+    p.commit(slot, len, tokens)
+}
+
+test "the production layout packs 231 FP4 blocks per slab and wastes under 2%" {
+    let l = DsSlabLayout.compute(.{ num_slabs: 100, max_seqs: 1, max_blocks_per_seq: 1 })
+    // Sources 2, 8, 14 at 2:1 and 20 at 1:1 make 320 rows per 128 tokens.
+    assert l.index_offset == 320 * 288
+    assert l.block_stride == 115200
+    assert l.blocks_per_slab == 231
+    assert l.slab_bytes == 26611200
+    assert l.slab_bytes % 528 == 0
+    assert l.ring_layer_stride == 1152 * 528
+    assert l.state_offset >= 43 * 1152 * 528
+    let ring_bytes = l.state_offset + 8 * 3 * 4096
+    assert ring_bytes <= l.slab_bytes
+    assert (l.slab_bytes - ring_bytes) * 50 < l.slab_bytes
+    assert l.kv_source_offset == [0, 64 * 288, 128 * 288, 192 * 288]
+    assert l.index_source_offset == [0, 64 * 68, 128 * 68, 192 * 68]
+    // The window invariant: ring >= read window + chunk - 1.
+    assert l.max_chunk() == 1024
+    assert l.ring_tokens == dscore.config.SWA_READ_WINDOW + l.max_chunk() - 1
+}
+
+test "FP8 KV keeps row alignment and costs more per block" {
+    let fp4 = DsSlabLayout.compute(.{ num_slabs: 2, max_seqs: 1, max_blocks_per_seq: 1 })
+    let fp8 = DsSlabLayout.compute(.{ num_slabs: 2, max_seqs: 1, max_blocks_per_seq: 1, kv_fp4: false })
+    assert fp8.kv_row_bytes == 528
+    assert fp8.block_stride % 528 == 0
+    assert fp8.block_stride > fp4.block_stride
+    assert fp8.slab_bytes == fp8.block_stride * fp8.blocks_per_slab.to_u64()
+}
+
+test "bad geometry is refused" {
+    assert tiny(4).fault() == .None
+    assert tiny(1).fault() == .Some(.Slabs)
+    let odd = tiny(4)
+    odd.block_tokens = 63
+    assert odd.fault() == .Some(.BlockTokens)
+    let short = tiny(4)
+    short.ring_tokens = 128
+    assert short.fault() == .Some(.RingTokens)
+}
+
+test "prefixes branch, share blocks, and match only equal tokens" {
+    let p = CachePool.new(tiny(6))
+    let a = run_of(10, 384)
+    fill(mut p, 0, a)
+    let b = a.clone()
+    b[300] = 9
+    // 256 shared tokens, then a different third block.
+    fill(mut p, 1, b)
+    assert p.seqs[1].prefix_hit_len == 256
+    assert p.block_at(0, 1) == p.block_at(1, 1)
+    assert p.block_at(0, 2) != p.block_at(1, 2)
+    assert p.stats().live_blocks == 4
+    assert p.probe(a) == 384 && p.probe(b) == 384
+    // The same block of tokens after another parent is another prefix.
+    assert p.probe(a.view_of()[128..384]) == 0
+    assert p.is_consistent()
+    p.close(0)
+    p.close(1)
+    assert p.stats().live_blocks == 0 && p.stats().idle_blocks == 4
+    assert p.is_consistent()
+}
+
+test "sequences that computed the same prefix side by side end up sharing it" {
+    let p = CachePool.new(tiny(6))
+    let a = run_of(10, 256)
+    assert p.open(0, a) && p.open(1, a)
+    assert p.reserve(0, 256) && p.reserve(1, 256)
+    assert p.block_at(0, 0) != p.block_at(1, 0)
+    p.commit(0, 256, a)
+    p.commit(1, 256, a)
+    assert p.block_at(0, 0) == p.block_at(1, 0) && p.block_at(0, 1) == p.block_at(1, 1)
+    assert p.stats().live_blocks == 2
+    assert p.is_consistent()
+}
+
+test "eviction takes the oldest leaf first and never a held block" {
+    // Two history slabs of 11 blocks beside one ring.
+    let p = CachePool.new(tiny(4))
+    let old = run_of(1000, 512)
+    let warm = run_of(5000, 512)
+    fill(mut p, 0, old)
+    p.close(0)
+    fill(mut p, 0, warm)
+    p.close(0)
+    let big = run_of(20000, 1920)
+    assert p.open(0, big) && p.reserve(0, 1920)
+    // 22 slots, 15 taken: one of the 8 cached blocks had to go, the oldest leaf.
+    assert p.evictions == 1
+    assert p.probe(old) == 384
+    assert p.probe(warm) == 512
+    assert p.is_consistent()
+    // Seven more slots exist. The eighth must fail, not steal from the live sequence.
+    assert p.open(1, run_of(1, 4)) == false
+    assert p.block_at(0, 14) != 0
+    assert p.is_consistent()
+}
+
+test "a ring that cannot be freed does not cost the cache" {
+    let p = CachePool.new(tiny(3))
+    fill(mut p, 0, run_of(10, 256))
+    let shared = run_of(10, 128)
+    assert !p.open(1, shared)
+    assert p.evictions == 0
+    assert p.is_consistent()
+}
+
+test "reserved ring slabs always start that many sequences" {
+    let cfg = tiny(8)
+    cfg.min_ring_slabs = 4
+    let p = CachePool.new(cfg)
+    assert p.open(0, run_of(1, 4))
+    // History may fill only the slabs beyond the reserve.
+    for s in 0u32..3 {
+        let _ = p.reserve(0, 2048)
+        assert p.open(s + 1, run_of(1, 4))
+        let _ = p.reserve(s + 1, 2048)
+    }
+    assert p.stats().ring_slabs == 4
+    assert p.is_consistent()
+}
+
+test "slot mappings address block and ring rows, and cached positions are read-only" {
+    let p = CachePool.new(tiny(6))
+    let a = run_of(10, 300)
+    fill(mut p, 0, a)
+    p.close(0)
+    assert p.open(1, a) && p.reserve(1, 301)
+    assert p.kv_slot(1, 255) == dscore.batch_plan.NO_SLOT
+    assert p.kv_slot(1, 256) == (p.block_at(1, 2) * 128).to_i32()
+    assert p.swa_slot(1, 288 + 5) == (p.seqs[1].ring * 288 + 5).to_i32()
+    assert p.needs_swa_reinit(1)
+    assert p.replay_start(1, 300) == 128
+    assert p.replay_start(1, 257) == 116
+    p.mark_swa_synced(1, 256)
+    assert !p.needs_swa_reinit(1)
+}
+
+/// Random opens, growth, commits and closes. Refcounts, LRU and slab ownership
+/// must match a recount after every operation.
+fn conserves(mut t: std.Tape) -> bool {
+    let cfg = tiny(t.uint_span(3, 8).to_u32())
+    cfg.min_ring_slabs = t.pick(3).to_u32()
+    let p = CachePool.new(cfg)
+    let texts: Vec<Vec<i32>> = []
+    for _ in 0..8 { texts.push([]) }
+    for _ in 0..t.uint_span(1, 60) {
+        let slot = t.pick(8).to_u32()
+        if !p.seqs[slot].live {
+            // Few distinct texts, so prefixes collide often.
+            let text = run_of(100, 128 * t.pick(6))
+            text.append_move(run_of(1000 * (1 + t.pick(3)).to_i32(), 1 + t.pick(700)))
+            if p.open(slot, text) { texts[slot] = text }
+        } else if t.pick(3) == 0 {
+            p.close(slot)
+        } else {
+            let len = texts[slot].len().to_u32()
+            let to = std.num.min(p.seqs[slot].kv_len + t.uint_span(1, 400).to_u32(), len)
+            if p.reserve(slot, to) { p.commit(slot, std.num.max(to, p.seqs[slot].kv_len), texts[slot]) }
+        }
+        if !p.is_consistent() { return false }
+        let s = p.stats()
+        if s.free_slabs + s.ring_slabs + s.history_slabs != cfg.num_slabs - 1 { return false }
+    }
+    for slot in 0u32..8 {
+        if p.seqs[slot].live { p.close(slot) }
+    }
+    p.is_consistent() && p.stats().live_blocks == 0 && p.stats().ring_slabs == 0
+}
+
+test "refcounts and slabs are conserved under any operation order" {
+    verify.property(name: "pool_conservation", seed: 7, trials: 200) { mut t => conserves(mut t) }
+}

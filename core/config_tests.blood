@@ -1,0 +1,46 @@
+namespace dscore.config
+
+test "published geometry is self-consistent" {
+    assert NUM_SWA_LAYERS == NUM_LAYERS + NUM_DRAFT_LAYERS
+    assert NODE_HBM_BYTES == B300_HBM_BYTES * NUM_GPUS.to_u64()
+    assert FP8_ROW_BYTES == HEAD_DIM + HEAD_DIM / 32
+    assert FP4_ROW_BYTES == HEAD_DIM / 2 + HEAD_DIM / 16
+    assert INDEX_ROW_BYTES == INDEX_HEAD_DIM / 2 + INDEX_HEAD_DIM / 32
+    assert YOCO_REPLAY_TOKENS >= SWA_WINDOW + MAX_DRAFT_K + 1
+    assert kv_rows_per_block(128) == 320
+    assert num_compressor_layers() == 3
+}
+
+test "all 40 layers map to the expected KV and index source" {
+    for l in 0u32..NUM_LAYERS {
+        let kv: Option<u32> = if l < 2 { .None } else if l < 8 { .Some(2) } else if l < 14 { .Some(8) } else if l < 20 { .Some(14) } else { .Some(20) }
+        let ix: Option<u32> = if l < 24 { kv } else { .Some(l / 4 * 4) }
+        let ix_capped: Option<u32> = if l >= 36 { .Some(36) } else { ix }
+        assert kv_source_for_layer(l) == kv
+        assert index_source_for_layer(l) == ix_capped
+        assert is_kv_source_layer(l) == (kv == .Some(l))
+        assert is_index_source_layer(l) == (ix_capped == .Some(l))
+        // A layer has compressed attention exactly when it has a source, at the same ratio.
+        assert (compress_ratio(l) > 0) == kv.is_some()
+        if kv is .Some(s) { assert compress_ratio(s) == compress_ratio(l) }
+        assert is_engram_layer(l) == (l == 1 || l == 14)
+    }
+    assert kv_source_for_layer(40) == .None
+    assert index_source_for_layer(40) == .None
+}
+
+test "every KV source also produces a selection, and producers sit at or before the YOCO boundary" {
+    for s in KV_SOURCE_LAYERS {
+        assert is_index_source_layer(s)
+        assert s <= YOCO_BOUNDARY_LAYER
+    }
+    for e in ENGRAM_LAYERS { assert e < YOCO_BOUNDARY_LAYER }
+}
+
+test "small batches are HBM-bound and large ones compute-bound" {
+    assert !is_compute_bound(1, 8)
+    assert !is_compute_bound(32, 8)
+    assert is_compute_bound(8192, 8)
+    assert roofline_step_us(0, 8) == 0.0
+    assert roofline_step_us(64, 8) < 64.0 * roofline_step_us(1, 8)
+}

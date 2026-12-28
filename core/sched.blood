@@ -1,0 +1,846 @@
+namespace dscore.sched
+
+// Plans steps for one GPU (`Rank`) and moves requests between GPUs (`Cluster`).
+// No I/O: the host launches a prepared plan, then reports what the step sampled.
+//
+//   prepare N -> launch N -> prepare N+1 -> launch N+1 -> complete N -> ...
+//
+// The CPU builds step N+1 while the GPU runs step N. A token N has not sampled yet
+// travels as `feedback_token`. Steps never mix prefill with decode.
+
+// DSpark speculation policy.
+
+/// Below this acceptance a draft costs more than it returns.
+const MIN_ACCEPT: f64 = 0.2
+/// Decode steps without drafts before one step probes acceptance again.
+const PROBE_EVERY: u32 = 64
+/// Assumed time a step costs beyond the roofline: launches and collectives.
+const STEP_OVERHEAD_US: f64 = 100.0
+/// A different draft length must win by this factor, so `k` does not flap.
+const SWITCH_MARGIN: f64 = 1.02
+
+/// Picks the draft length from batch size and rolling acceptance.
+@derive(Copy)
+pub struct DsparkPolicy {
+    pub enabled: bool
+    /// GPUs that share the experts of one step.
+    pub gpus: u32
+    /// Rolling chance that one more draft token is accepted.
+    pub accept: f64 = 0.7
+    pub draft_k: u32 = 0
+    pub idle_steps: u32 = 0
+}
+
+/// Tokens one row gains from `k` drafts: 1 + a + a^2 + ... + a^k.
+pub fn expected_tokens(accept: f64, k: u32) -> f64 {
+    loop (i: u32 = 0, term: f64 = 1.0, sum: f64 = 1.0) {
+        if i == k { break sum }
+        continue(i + 1, term * accept, sum + term * accept)
+    }
+}
+
+/// Expected output tokens per microsecond.
+priv fn spec_rate(p: DsparkPolicy, rows: u32, k: u32) -> f64 {
+    let draft_share = dscore.config.NUM_DRAFT_LAYERS.to_f64() / dscore.config.NUM_LAYERS.to_f64()
+    let draft_us = draft_share * dscore.config.roofline_step_us(rows * k, p.gpus)
+    let step_us = STEP_OVERHEAD_US + draft_us + dscore.config.roofline_step_us(rows * (k + 1), p.gpus)
+    rows.to_f64() * expected_tokens(p.accept, k) / step_us
+}
+
+/// Draft length for a decode step of `rows` sequences.
+pub fn DsparkPolicy.choose(mut p: DsparkPolicy, rows: u32) -> u32 {
+    if !p.enabled || rows == 0 || dscore.config.is_compute_bound(rows, p.gpus) {
+        p.draft_k = 0
+        return 0
+    }
+    let best = p.draft_k
+    if p.accept < MIN_ACCEPT {
+        best = 0
+    } else {
+        let best_rate = spec_rate(p, rows, best) * SWITCH_MARGIN
+        for k in 0..=dscore.config.MAX_DRAFT_K {
+            let rate = spec_rate(p, rows, k)
+            if k != p.draft_k && rate > best_rate {
+                best = k
+                best_rate = rate
+            }
+        }
+    }
+    p.draft_k = best
+    if best > 0 {
+        p.idle_steps = 0
+        return best
+    }
+    p.idle_steps += 1
+    if p.idle_steps < PROBE_EVERY { return 0 }
+    p.idle_steps = 0
+    1
+}
+
+/// Feeds back one step: `accepted` drafts passed, `rejected` rows hit a mismatch.
+/// Drafts after a mismatch were never tested, so they do not count.
+pub fn DsparkPolicy.observe(mut p: DsparkPolicy, accepted: u32, rejected: u32) {
+    let trials = accepted + rejected
+    if trials == 0 { return }
+    let seen = accepted.to_f64() / trials.to_f64()
+    let weight = std.num.min(trials.to_f64() / 64.0, 0.25)
+    p.accept += (seen - p.accept) * weight
+}
+
+// One GPU.
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Free
+    /// Queued, holds no cache.
+    Waiting
+    Prefill
+    Decode
+    /// Prefilled here, KV not yet copied to a decode GPU.
+    Sending
+    /// KV on its way from a prefill GPU.
+    Receiving
+    /// Output complete: the host takes it with `take`.
+    Done
+}
+
+@derive(Copy)
+pub struct Seq {
+    pub stage: Stage = .Free
+    pub req_id: u64 = 0
+    /// Tokens to prefill: the prompt, plus earlier output after a retraction.
+    pub prompt_len: u32 = 0
+    /// Prompt plus output may reach this length.
+    pub limit: u32 = 0
+    /// Next position to compute, counting launched plans. After an unread
+    /// speculative step this is the smallest it can be.
+    pub planned: u32 = 0
+    pub in_flight: u32 = 0
+    /// Row in the latest plan, for `feedback_token`.
+    pub last_row: u32 = 0
+    pub finished: bool = false
+    /// Its KV just arrived: the next plan carries DISAGG_RECV_KV.
+    pub received: bool = false
+}
+
+@derive(Copy)
+pub struct SchedConfig {
+    pub gpu: u32 = 0
+    pub role: u32 = dscore.batch_plan.ROLE_UNIFIED
+    /// GPUs that run each step together.
+    pub group_size: u32 = dscore.config.NUM_GPUS
+    pub max_rows: u32 = 256
+    pub max_batch_tokens: u32 = 4096
+    pub prefill_chunk: u32 = 1024
+    /// Prefill steps in a row before waiting decodes get one.
+    pub max_prefill_streak: u32 = 4
+    /// Largest block table (rows x blocks) one plan may carry.
+    pub max_table_entries: u64 = 1048576
+    pub speculate: bool = true
+    pub engram: bool = true
+    pub eos: i32 = dscore.config.EOS_TOKEN
+    pub pool: dscore.cache_pool.PoolConfig
+}
+
+/// Rejects a setup that could stall. Call before `Rank.new`.
+pub fn SchedConfig.fault(cfg: SchedConfig) -> Option<dscore.cache_pool.ConfigFault> {
+    if cfg.pool.fault() is .Some(f) { return .Some(f) }
+    let chunk = std.num.min(cfg.prefill_chunk, cfg.max_batch_tokens)
+    if chunk < dscore.cache_pool.MIN_CHUNK || cfg.max_prefill_streak == 0 { return .Some(.Chunk) }
+    if cfg.max_rows == 0 { return .Some(.Seqs) }
+    .None
+}
+
+pub struct Rank {
+    pub cfg: SchedConfig
+    pub pool: dscore.cache_pool.CachePool
+    pub seqs: Vec<Seq>
+    pub tokens: Vec<Vec<i32>>
+    pub policy: DsparkPolicy
+    /// Two plans: one on the GPU, one being built.
+    pub bufs: Vec<dscore.batch_plan.PlanBuffer>
+    /// Slots in arrival order.
+    priv order: Vec<u32>
+    priv num_active: u32
+    priv next_buf: u32
+    priv next_step: u64
+    priv prefill_streak: u32
+    pub retractions: u64
+}
+
+pub fn Rank.new(cfg: SchedConfig) -> Rank {
+    let pool = dscore.cache_pool.CachePool.new(cfg.pool)
+    // Decode pads rows up to a graph bucket, at most 1.5x, and 2x for tiny batches.
+    let rows = std.num.max(2 * cfg.max_rows, 2)
+    let words = std.num.max(cfg.max_batch_tokens, rows * (dscore.config.MAX_DRAFT_K + 1))
+    let bufs: Vec<dscore.batch_plan.PlanBuffer> = []
+    for _ in 0..2 { bufs.push(dscore.batch_plan.PlanBuffer.new(words, rows, cfg.max_table_entries)) }
+    let tokens: Vec<Vec<i32>> = []
+    for _ in 0..cfg.pool.max_seqs { tokens.push([]) }
+    Rank {
+        cfg,
+        pool,
+        seqs: Vec.filled(cfg.pool.max_seqs.to_u64(), Seq {}),
+        tokens,
+        policy: DsparkPolicy { enabled: cfg.speculate, gpus: cfg.group_size },
+        bufs,
+        order: Vec.filled(cfg.pool.max_seqs.to_u64(), 0),
+        num_active: 0,
+        next_buf: 0,
+        next_step: 0,
+        prefill_streak: 0,
+        retractions: 0,
+    }
+}
+
+/// Blocks a sequence can need at once: all its tokens plus two speculative steps.
+priv fn blocks_for(r: Rank, tokens: u32) -> u32 {
+    (tokens + 2 * (dscore.config.MAX_DRAFT_K + 1) + r.cfg.pool.block_tokens - 1) / r.cfg.pool.block_tokens
+}
+
+/// True when a request of `limit` total tokens fits this GPU while running alone.
+pub fn Rank.can_ever_run(r: Rank, limit: u32) -> bool {
+    let need = blocks_for(r, limit)
+    let slabs = r.cfg.pool.num_slabs - 1 - std.num.max(r.cfg.pool.min_ring_slabs, 1)
+    need <= r.cfg.pool.max_blocks_per_seq && need <= slabs * r.pool.layout.blocks_per_slab
+        && need <= r.cfg.max_table_entries / 2
+}
+
+priv fn free_slot(r: Rank) -> Option<u32> {
+    for i in 0..r.cfg.pool.max_seqs {
+        if r.seqs[i].stage == .Free { return .Some(i) }
+    }
+    .None
+}
+
+priv fn activate(mut r: Rank, slot: u32) {
+    r.order[r.num_active] = slot
+    r.num_active += 1
+}
+
+priv fn deactivate(mut r: Rank, slot: u32) {
+    let kept: u32 = 0
+    for i in 0..r.num_active {
+        let s = r.order[i]
+        if s != slot {
+            r.order[kept] = s
+            kept += 1
+        }
+    }
+    r.num_active = kept
+}
+
+/// Queues a request. `.None` = no free slot, or it can never fit.
+pub fn Rank.submit(mut r: Rank, req_id: u64, prompt: [i32], max_new: u32) -> Option<u32> {
+    let limit = prompt.len().to_u32() + max_new
+    if prompt.len() == 0 || max_new == 0 || !r.can_ever_run(limit) { return .None }
+    // Room for the whole output now, so steps never grow it.
+    let tokens: Vec<i32> = Vec.with_capacity(limit.to_u64())
+    for t in prompt { tokens.push(t) }
+    enqueue(mut r, req_id, move tokens, limit)
+}
+
+/// Queues a sequence that may already carry output.
+priv fn enqueue(mut r: Rank, req_id: u64, move tokens: Vec<i32>, limit: u32) -> Option<u32> {
+    let .Some(slot) = free_slot(r) else { return .None }
+    r.seqs[slot] = Seq { stage: .Waiting, req_id, prompt_len: tokens.len().to_u32(), limit }
+    r.tokens[slot] = tokens
+    activate(mut r, slot)
+    .Some(slot)
+}
+
+/// Hands over a finished sequence's tokens and frees its slot.
+pub fn Rank.take(mut r: Rank, slot: u32) -> Vec<i32> {
+    assert r.seqs[slot].stage == .Done
+    r.seqs[slot] = Seq {}
+    std.mem.replace(mut r.tokens[slot], [])
+}
+
+/// Prompt tokens still to compute.
+pub fn Rank.prefill_load(r: Rank) -> u64 {
+    let sum: u64 = 0
+    for i in 0..r.num_active {
+        let s = r.seqs[r.order[i]]
+        if s.stage is .Waiting | .Prefill { sum += (s.prompt_len - s.planned).to_u64() }
+    }
+    sum
+}
+
+/// Sequences that hold or will hold a decode row.
+pub fn Rank.decode_load(r: Rank) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.num_active {
+        if r.seqs[r.order[i]].stage is .Decode | .Receiving { n += 1 }
+    }
+    n
+}
+
+/// Builds the next plan, or `.None` when nothing can run or both plans are out.
+/// Launch it at once if `bufs[i].ready`, else right after completing the other.
+@budget(max_heap_allocs: 0)
+pub fn Rank.prepare(mut r: Rank) -> Option<u32> {
+    let i = r.next_buf
+    if r.bufs[i].in_flight { return .None }
+    let prefill_first = r.prefill_streak < r.cfg.max_prefill_streak
+    let planned = prefill_first && plan_prefill(mut r, i)
+        || plan_decode(mut r, i)
+        || !prefill_first && plan_prefill(mut r, i)
+    if !planned { return .None }
+    r.next_buf = 1 - i
+    r.next_step += 1
+    .Some(i)
+}
+
+/// Header fields every plan shares.
+priv fn stamp(mut r: Rank, i: u32, phase: u32, tokens: u32, rows: u32, draft_k: u32, padded_tokens: u32, width: u32) {
+    let prefill = phase == dscore.batch_plan.PHASE_PREFILL
+    let flags = r.bufs[i].plan.flags
+    if r.cfg.pool.kv_fp4 { flags |= dscore.batch_plan.FLAG_USE_FP4_KV }
+    if r.cfg.engram { flags |= dscore.batch_plan.FLAG_ENGRAM_ACTIVE }
+    let longest: u32 = 0
+    for n in 0..rows { longest = std.num.max(longest, r.bufs[i].rows[n].count) }
+    r.bufs[i].plan = dscore.batch_plan.DsBatchPlan {
+        batch_id: r.next_step,
+        step_id: r.next_step,
+        phase,
+        num_tokens: tokens,
+        num_seqs: rows,
+        num_prefill_seqs: if prefill { rows } else { 0 },
+        num_decode_seqs: if prefill { 0 } else { rows },
+        max_seq_len: longest,
+        max_kv_len: width * r.cfg.pool.block_tokens,
+        draft_k,
+        kv_block_size: r.cfg.pool.block_tokens,
+        num_kv_blocks: r.pool.num_blocks(),
+        numa_node: numa_node(r.cfg.gpu),
+        role: r.cfg.role,
+        flags,
+        cuda_graph_key: dscore.batch_plan.graph_key(phase, padded_tokens, draft_k, width),
+    }
+    r.bufs[i].num_rows = rows
+    r.bufs[i].in_flight = true
+}
+
+/// Gives a waiting sequence its cache, if enough is left for it and for the
+/// next block of everything already running.
+priv fn admit(mut r: Rank, slot: u32) -> bool {
+    let s = r.seqs[slot]
+    if !r.pool.can_open() { return false }
+    let need = s.prompt_len / r.cfg.pool.block_tokens + 1
+    let running = r.pool.open_seqs()
+    if running > 0 && need + running > r.pool.available_blocks() { return false }
+    if !r.pool.open(slot, r.tokens[slot]) { return false }
+    r.seqs[slot].stage = .Prefill
+    r.seqs[slot].planned = r.pool.seqs[slot].kv_len
+    true
+}
+
+/// Where a chunk from `start` stops. Unfinished chunks end on a block boundary
+/// when they can: full blocks publish at once and no compressor pair is split.
+priv fn chunk_end(start: u32, floor: u32, cap: u32, prompt_len: u32, block: u32) -> u32 {
+    let end = start + cap
+    if end >= prompt_len { return prompt_len }
+    let aligned = end / block * block
+    if aligned > floor { return aligned }
+    let even = end / 2 * 2
+    if even > floor { even } else { end }
+}
+
+priv fn plan_prefill(mut r: Rank, i: u32) -> bool {
+    if r.cfg.role == dscore.batch_plan.ROLE_DECODE_ONLY { return false }
+    let chunk = std.num.min(r.cfg.prefill_chunk, r.pool.layout.max_chunk())
+    let rows: u32 = 0
+    let total: u32 = 0
+    let width: u32 = 1
+    for n in 0..r.num_active {
+        if rows == r.cfg.max_rows { break }
+        let slot = r.order[n]
+        if r.seqs[slot].stage == .Waiting && !admit(mut r, slot) { break }
+        let s = r.seqs[slot]
+        if s.stage != .Prefill { continue }
+        // A prompt cached in full still has its window to rebuild and a token to sample.
+        let reinit = r.pool.needs_swa_reinit(slot)
+        if !reinit && s.planned >= s.prompt_len { continue }
+        let start = if reinit { r.pool.replay_start(slot, s.prompt_len) } else { s.planned }
+        // The whole replay goes into one chunk: a second reinit would wipe the first.
+        let floor = if reinit { r.pool.seqs[slot].prefix_hit_len } else { s.planned }
+        let cap = std.num.min(chunk, r.cfg.max_batch_tokens - total)
+        if start + cap < std.num.min(floor + 1, s.prompt_len) { break }
+        let end = chunk_end(start, floor, cap, s.prompt_len, r.cfg.pool.block_tokens)
+        if !r.pool.reserve(slot, end) {
+            if rows == 0 && retract_youngest(mut r, n) && r.pool.reserve(slot, end) {} else { break }
+        }
+        let wide = std.num.max(width, dscore.batch_plan.ceil_pow2(blocks_through(r, end)))
+        if !r.bufs[i].fits(total + end - start, rows + 1, wide) { break }
+        width = wide
+        r.bufs[i].rows[rows] = dscore.batch_plan.PlanRow {
+            slot,
+            req_id: s.req_id,
+            start,
+            count: end - start,
+            yoco_start: s.prompt_len.saturating_sub(dscore.config.YOCO_REPLAY_TOKENS),
+            samples: end == s.prompt_len,
+        }
+        rows += 1
+        total += end - start
+        if total == r.cfg.max_batch_tokens { break }
+    }
+    if rows == 0 { return false }
+
+    r.bufs[i].begin(total, rows, width)
+    let at: u32 = 0
+    for n in 0..rows {
+        let row = r.bufs[i].rows[n]
+        let slot = row.slot
+        let end = row.start + row.count
+        if r.pool.needs_swa_reinit(slot) { r.bufs[i].set_reinit(n) }
+        for p in row.start..end {
+            r.bufs[i].set_token(at, r.tokens[slot][p], p, r.pool.kv_slot(slot, p), r.pool.swa_slot(slot, p))
+            at += 1
+        }
+        close_plan_row(mut r, i, n, at, end)
+        r.pool.mark_swa_synced(slot, end)
+        r.seqs[slot].planned = end
+        r.seqs[slot].in_flight += 1
+        r.seqs[slot].last_row = n
+        if row.samples {
+            if r.cfg.role == dscore.batch_plan.ROLE_PREFILL_ONLY {
+                r.bufs[i].plan.flags |= dscore.batch_plan.FLAG_DISAGG_SEND_KV
+            } else {
+                r.seqs[slot].stage = .Decode
+            }
+        }
+    }
+    // Exact token count: padding changes GEMM rounding, so only the stateless
+    // MLP/MoE regions use the bucket.
+    let bucket = dscore.batch_plan.bucket_for(dscore.batch_plan.PREFILL_BUCKETS, total) ?? total
+    stamp(mut r, i, dscore.batch_plan.PHASE_PREFILL, total, rows, 0, bucket, width)
+    r.bufs[i].ready = true
+    r.prefill_streak += 1
+    true
+}
+
+/// Blocks that hold positions below `end`.
+priv fn blocks_through(r: Rank, end: u32) -> u32 { (end + r.cfg.pool.block_tokens - 1) / r.cfg.pool.block_tokens }
+
+/// Writes row `n`'s block table and bounds: `tokens` plan tokens and `kv_len` cached ones so far.
+priv fn close_plan_row(mut r: Rank, i: u32, n: u32, tokens: u32, kv_len: u32) {
+    let slot = r.bufs[i].rows[n].slot
+    for b in 0..blocks_through(r, kv_len) { r.bufs[i].set_block(n, b, r.pool.block_at(slot, b)) }
+    r.bufs[i].close_row(n, tokens, kv_len)
+}
+
+/// True when the sequence can take one more decode row.
+priv fn wants_decode(s: Seq) -> bool { s.stage == .Decode && !s.finished && s.planned + 1 < s.limit }
+
+priv fn plan_decode(mut r: Rank, i: u32) -> bool {
+    if r.cfg.role == dscore.batch_plan.ROLE_PREFILL_ONLY { return false }
+    let wanting: u32 = 0
+    for n in 0..r.num_active {
+        if wants_decode(r.seqs[r.order[n]]) { wanting += 1 }
+    }
+    if wanting == 0 { return false }
+    let k = r.policy.choose(std.num.min(wanting, r.cfg.max_rows))
+    // Drafts the unread previous step may still accept.
+    let prev = 1 - i
+    let unread = if r.bufs[prev].in_flight { r.bufs[prev].plan.draft_k } else { 0 }
+    let rows: u32 = 0
+    let width: u32 = 1
+    // `num_active` stays put: a retracted sequence keeps its place in line.
+    for n in 0..r.num_active {
+        if rows == r.cfg.max_rows || (rows + 1) * (k + 1) > r.cfg.max_batch_tokens { break }
+        let slot = r.order[n]
+        let s = r.seqs[slot]
+        if !wants_decode(s) { continue }
+        let end = s.planned + unread + k + 1
+        let held = r.pool.reserve(slot, end)
+        while !held && retract_youngest(mut r, n) { held = r.pool.reserve(slot, end) }
+        if !held { continue }
+        let wide = std.num.max(width, dscore.batch_plan.ceil_pow2(blocks_through(r, end)))
+        let padded = dscore.batch_plan.bucket_for(dscore.batch_plan.DECODE_BUCKETS, rows + 1) ?? rows + 1
+        if !r.bufs[i].fits(padded * (k + 1), padded, wide) { break }
+        width = wide
+        r.bufs[i].rows[rows] = dscore.batch_plan.PlanRow {
+            slot, req_id: s.req_id, start: s.planned, count: k + 1, samples: true,
+        }
+        rows += 1
+    }
+    if rows == 0 { return false }
+
+    let bucket = dscore.batch_plan.bucket_for(dscore.batch_plan.DECODE_BUCKETS, rows)
+    let padded = bucket ?? rows
+    r.bufs[i].begin(padded * (k + 1), padded, width)
+    for n in 0..rows {
+        let slot = r.bufs[i].rows[n].slot
+        // A decode row must never see a stale ring: prefill resynced it.
+        assert !r.pool.needs_swa_reinit(slot)
+        if r.seqs[slot].received {
+            r.bufs[i].plan.flags |= dscore.batch_plan.FLAG_DISAGG_RECV_KV
+            r.seqs[slot].received = false
+        }
+        write_decode_row(mut r, i, n, k)
+        r.seqs[slot].planned += 1
+        r.seqs[slot].in_flight += 1
+        r.seqs[slot].last_row = n
+        r.pool.mark_swa_synced(slot, r.seqs[slot].planned)
+    }
+    for n in rows..padded { r.bufs[i].close_row(n, (n + 1) * (k + 1), 0) }
+    if bucket.is_some() { r.bufs[i].plan.flags |= dscore.batch_plan.FLAG_CAPTURE_GRAPH }
+    let phase = if k > 0 { dscore.batch_plan.PHASE_DSPARK_VERIFY } else { dscore.batch_plan.PHASE_DECODE }
+    stamp(mut r, i, phase, rows * (k + 1), rows, k, padded * (k + 1), width)
+    r.bufs[i].ready = unread == 0
+    r.prefill_streak = 0
+    true
+}
+
+/// Tokens `start..=start + k` of decode row `n`: the newest token, then drafts.
+priv fn write_decode_row(mut r: Rank, i: u32, n: u32, k: u32) {
+    let row = r.bufs[i].rows[n]
+    let slot = row.slot
+    let newest = if row.start < r.tokens[slot].len() {
+        r.tokens[slot][row.start]
+    } else {
+        dscore.batch_plan.feedback_token(r.seqs[slot].last_row)
+    }
+    for j in 0..=k {
+        let p = row.start + j
+        let token = if j == 0 { newest } else { dscore.batch_plan.draft_token(j) }
+        r.bufs[i].set_token(n * (k + 1) + j, token, p, r.pool.kv_slot(slot, p), r.pool.swa_slot(slot, p))
+    }
+    close_plan_row(mut r, i, n, (n + 1) * (k + 1), row.start + k + 1)
+}
+
+/// Takes the cache back from the youngest idle sequence behind place `n`. Its
+/// published prefix stays cached, so it resumes with a short replay.
+priv fn retract_youngest(mut r: Rank, n: u32) -> bool {
+    let at = r.num_active
+    while at > n + 1 {
+        at -= 1
+        let slot = r.order[at]
+        let s = r.seqs[slot]
+        if s.stage is .Prefill | .Decode && s.in_flight == 0 {
+            r.pool.close(slot)
+            r.seqs[slot] = Seq {
+                stage: .Waiting, req_id: s.req_id, limit: s.limit, prompt_len: r.tokens[slot].len().to_u32(),
+            }
+            r.retractions += 1
+            return true
+        }
+    }
+    false
+}
+
+/// Applies a finished step. Call in launch order. `sampled` holds `draft_k + 1`
+/// tokens per row, of which the first `accepted[row] + 1` count.
+@budget(max_heap_allocs: 0)
+pub fn Rank.complete(mut r: Rank, i: u32, sampled: [i32], accepted: [u32]) {
+    let k = r.bufs[i].plan.draft_k
+    let prefill = r.bufs[i].plan.phase == dscore.batch_plan.PHASE_PREFILL
+    let passed: u32 = 0
+    let rejected: u32 = 0
+    for n in 0..r.bufs[i].num_rows {
+        let row = r.bufs[i].rows[n]
+        let slot = row.slot
+        r.seqs[slot].in_flight -= 1
+        if row.dead || r.seqs[slot].finished {
+            if r.seqs[slot].in_flight == 0 { retire(mut r, slot) }
+            continue
+        }
+        let count: u32 = if prefill {
+            r.pool.commit(slot, row.start + row.count, r.tokens[slot])
+            if row.samples { 1 } else { 0 }
+        } else {
+            let hits = std.num.min(accepted[n], k)
+            passed += hits
+            if hits < k { rejected += 1 }
+            hits + 1
+        }
+        for j in 0..count {
+            let token = sampled[n * (k + 1) + j]
+            r.tokens[slot].push(token)
+            if token == r.cfg.eos || r.tokens[slot].len() >= r.seqs[slot].limit {
+                r.seqs[slot].finished = true
+                break
+            }
+        }
+        if !prefill {
+            // The newest token has not been through the model yet.
+            let kv_len = r.tokens[slot].len().to_u32() - 1
+            r.pool.commit(slot, kv_len, r.tokens[slot])
+            r.seqs[slot].planned = kv_len + r.seqs[slot].in_flight
+        }
+        if r.seqs[slot].finished {
+            if r.seqs[slot].in_flight == 0 { retire(mut r, slot) }
+        } else if row.samples && r.cfg.role == dscore.batch_plan.ROLE_PREFILL_ONLY {
+            r.seqs[slot].stage = .Sending
+        }
+    }
+    if k > 0 { r.policy.observe(passed, rejected) }
+    r.bufs[i].in_flight = false
+    if r.bufs[1 - i].in_flight && !r.bufs[1 - i].ready { rebase(mut r, 1 - i) }
+}
+
+priv fn retire(mut r: Rank, slot: u32) {
+    r.pool.close(slot)
+    r.seqs[slot].stage = .Done
+    deactivate(mut r, slot)
+}
+
+/// Moves a waiting plan's rows to the positions the previous step really reached.
+/// Costs a few writes per row; the row choice and blocks were settled in advance.
+priv fn rebase(mut r: Rank, i: u32) {
+    let k = r.bufs[i].plan.draft_k
+    for n in 0..r.bufs[i].num_rows {
+        let slot = r.bufs[i].rows[n].slot
+        if r.seqs[slot].finished {
+            r.bufs[i].rows[n].dead = true
+            for j in 0..=k {
+                r.bufs[i].set_token(n * (k + 1) + j, 0, 0, dscore.batch_plan.NO_SLOT, dscore.batch_plan.NO_SLOT)
+            }
+            r.bufs[i].close_row(n, (n + 1) * (k + 1), 0)
+        } else {
+            r.bufs[i].rows[n].start = r.pool.seqs[slot].kv_len
+            write_decode_row(mut r, i, n, k)
+        }
+    }
+    // Lengths are cumulative, so the padding rows move too.
+    let padded = dscore.batch_plan.GraphKey.unpack(r.bufs[i].plan.cuda_graph_key).padded_tokens / (k + 1)
+    for n in r.bufs[i].num_rows..padded { r.bufs[i].close_row(n, (n + 1) * (k + 1), 0) }
+    r.bufs[i].ready = true
+}
+
+// The node: 8 GPUs, two NUMA nodes.
+
+pub fn numa_node(gpu: u32) -> u32 { gpu / dscore.config.GPUS_PER_NUMA }
+
+@derive(Copy, Eq, Show)
+pub enum Topology {
+    /// Every GPU prefills and decodes.
+    Unified
+    /// GPUs 0-3 (NUMA 0) prefill, 4-7 (NUMA 1) decode.
+    P4D4
+    /// GPUs 0-5 prefill, 6-7 decode: for long prompts and short answers.
+    P6D2
+}
+
+/// First GPU that decodes only, or `.None` when all do both.
+priv fn split_at(t: Topology) -> Option<u32> {
+    match t { .Unified => .None, .P4D4 => .Some(4), .P6D2 => .Some(6) }
+}
+
+pub fn Topology.role(t: Topology, gpu: u32) -> u32 {
+    let .Some(split) = split_at(t) else { return dscore.batch_plan.ROLE_UNIFIED }
+    if gpu < split { dscore.batch_plan.ROLE_PREFILL_ONLY } else { dscore.batch_plan.ROLE_DECODE_ONLY }
+}
+
+/// GPUs that run a step together with `gpu`.
+pub fn Topology.group_size(t: Topology, gpu: u32) -> u32 {
+    let .Some(split) = split_at(t) else { return dscore.config.NUM_GPUS }
+    if gpu < split { split } else { dscore.config.NUM_GPUS - split }
+}
+
+/// One prefilled sequence being copied to a decode GPU.
+@derive(Copy)
+pub struct Handoff {
+    pub active: bool = false
+    pub req_id: u64 = 0
+    pub src_rank: u32 = 0
+    pub src_slot: u32 = 0
+    pub dst_rank: u32 = 0
+    pub dst_slot: u32 = 0
+    /// Logical blocks to copy. Earlier ones are already cached on the target.
+    pub first_block: u32 = 0
+    pub end_block: u32 = 0
+}
+
+pub struct Cluster {
+    pub topology: Topology
+    pub ranks: Vec<Rank>
+    pub handoffs: Vec<Handoff>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub rank: u32
+    pub slot: u32
+}
+
+/// `base` describes one GPU; its `gpu`, `role` and `group_size` are filled in.
+pub fn Cluster.new(topology: Topology, base: SchedConfig) -> Cluster {
+    let ranks: Vec<Rank> = []
+    for gpu in 0..dscore.config.NUM_GPUS {
+        ranks.push(Rank.new(SchedConfig {
+            gpu, role: topology.role(gpu), group_size: topology.group_size(gpu), ..base
+        }))
+    }
+    let room = base.pool.max_seqs.to_u64() * dscore.config.NUM_GPUS.to_u64()
+    Cluster { topology, ranks, handoffs: Vec.filled(room, Handoff {}) }
+}
+
+/// Mean load of the GPUs in `role` on the NUMA node of `gpu`.
+priv fn node_load(c: Cluster, gpu: u32, role: u32, load: Rank -> u64) -> u64 {
+    let sum: u64 = 0
+    let n: u64 = 0
+    for r in c.ranks {
+        if r.cfg.role == role && numa_node(r.cfg.gpu) == numa_node(gpu) {
+            sum += load(r)
+            n += 1
+        }
+    }
+    if n == 0 { 0 } else { sum / n }
+}
+
+/// Prefill GPU that finishes `tokens` first: its queue, plus what its prefix cache
+/// lacks, plus its NUMA node's mean queue, since a node shares CPU and host memory.
+pub fn Cluster.route_prefill(c: Cluster, tokens: [i32]) -> u32 {
+    let best: u32 = 0
+    let best_cost = std.u64.MAX
+    for r in c.ranks {
+        if r.cfg.role == dscore.batch_plan.ROLE_DECODE_ONLY || free_slot(r).is_none() { continue }
+        let missing = tokens.len() - r.pool.probe(tokens).to_u64()
+        let node = node_load(c, r.cfg.gpu, r.cfg.role) { x => x.prefill_load() }
+        let cost = r.prefill_load() + missing + node
+        if cost < best_cost {
+            best = r.cfg.gpu
+            best_cost = cost
+        }
+    }
+    best
+}
+
+pub fn Cluster.submit(mut c: Cluster, req_id: u64, prompt: [i32], max_new: u32) -> Option<Placement> {
+    let rank = c.route_prefill(prompt)
+    let .Some(slot) = c.ranks[rank].submit(req_id, prompt, max_new) else { return .None }
+    .Some(Placement { rank, slot })
+}
+
+/// Opens cache on this GPU for a sequence prefilled elsewhere.
+priv fn receive(mut r: Rank, req_id: u64, tokens: Vec<i32>, limit: u32) -> Option<u32> {
+    let .Some(slot) = free_slot(r) else { return .None }
+    let kv_len = tokens.len().to_u32() - 1
+    let need = blocks_through(r, kv_len) + 1
+    let running = r.pool.open_seqs()
+    if !r.pool.can_open() || running > 0 && need + running > r.pool.available_blocks() { return .None }
+    if !r.pool.open(slot, tokens.view_of()[0..kv_len.to_u64()]) { return .None }
+    if !r.pool.reserve(slot, kv_len) {
+        r.pool.close(slot)
+        return .None
+    }
+    r.seqs[slot] = Seq { stage: .Receiving, req_id, prompt_len: tokens.len().to_u32(), limit }
+    activate(mut r, slot)
+    .Some(slot)
+}
+
+/// Decode GPU with the lightest load that has room now.
+priv fn place_decode(mut c: Cluster, req_id: u64, tokens: Vec<i32>, limit: u32) -> Option<Placement> {
+    let tried: u32 = 0
+    for _ in 0..c.ranks.len() {
+        let best: Option<u32> = .None
+        let best_cost = std.u64.MAX
+        for r in c.ranks {
+            if r.cfg.role != dscore.batch_plan.ROLE_DECODE_ONLY || tried >> r.cfg.gpu & 1 == 1 { continue }
+            let cost = 2 * r.decode_load() + node_load(c, r.cfg.gpu, r.cfg.role) { x => x.decode_load() }
+            if cost < best_cost {
+                best = .Some(r.cfg.gpu)
+                best_cost = cost
+            }
+        }
+        let .Some(rank) = best else { return .None }
+        if receive(mut c.ranks[rank], req_id, tokens, limit) is .Some(slot) { return .Some(Placement { rank, slot }) }
+        tried |= 1u32 << rank
+    }
+    .None
+}
+
+/// Starts every handoff that has room and sends retracted decodes back to prefill.
+/// Returns how many handoffs started. A sequence with no room keeps its KV on the
+/// prefill GPU and is tried again on the next call.
+pub fn Cluster.balance(mut c: Cluster) -> u32 {
+    let started: u32 = 0
+    for rank in 0..c.ranks.len().to_u32() {
+        for slot in 0..c.ranks[rank].cfg.pool.max_seqs {
+            let s = c.ranks[rank].seqs[slot]
+            if s.stage == .Sending && handoff_of(c, rank, slot).is_none() {
+                let tokens = std.mem.replace(mut c.ranks[rank].tokens[slot], [])
+                let placed = place_decode(mut c, s.req_id, tokens, s.limit)
+                if placed is .Some(to) {
+                    begin_handoff(mut c, Placement { rank, slot }, to)
+                    started += 1
+                    c.ranks[to.rank].tokens[to.slot] = tokens
+                } else {
+                    c.ranks[rank].tokens[slot] = tokens
+                }
+            } else if s.stage == .Waiting && c.ranks[rank].cfg.role == dscore.batch_plan.ROLE_DECODE_ONLY {
+                let tokens = std.mem.replace(mut c.ranks[rank].tokens[slot], [])
+                let to = c.route_prefill(tokens)
+                if free_slot(c.ranks[to]).is_some() {
+                    let _ = enqueue(mut c.ranks[to], s.req_id, move tokens, s.limit)
+                    c.ranks[rank].seqs[slot] = Seq {}
+                    deactivate(mut c.ranks[rank], slot)
+                } else {
+                    c.ranks[rank].tokens[slot] = tokens
+                }
+            }
+        }
+    }
+    started
+}
+
+priv fn handoff_of(c: Cluster, rank: u32, slot: u32) -> Option<u32> {
+    for i in 0..c.handoffs.len() {
+        let h = c.handoffs[i]
+        if h.active && h.src_rank == rank && h.src_slot == slot { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn begin_handoff(mut c: Cluster, from: Placement, to: Placement) {
+    for i in 0..c.handoffs.len() {
+        if !c.handoffs[i].active {
+            let s = c.ranks[to.rank].pool.seqs[to.slot]
+            c.handoffs[i] = Handoff {
+                active: true,
+                req_id: c.ranks[from.rank].seqs[from.slot].req_id,
+                src_rank: from.rank,
+                src_slot: from.slot,
+                dst_rank: to.rank,
+                dst_slot: to.slot,
+                first_block: s.published,
+                end_block: s.num_blocks,
+            }
+            return
+        }
+    }
+}
+
+/// Physical (source, target) blocks of logical block `i` in a handoff.
+pub fn Cluster.block_copy(c: Cluster, h: Handoff, i: u32) -> (u32, u32) {
+    (c.ranks[h.src_rank].pool.block_at(h.src_slot, i), c.ranks[h.dst_rank].pool.block_at(h.dst_slot, i))
+}
+
+/// Ring slabs to copy whole. Both sides index a ring by position, so it needs no
+/// translation and the decode side starts with a synced window.
+pub fn Cluster.ring_copy(c: Cluster, h: Handoff) -> (u32, u32) {
+    (c.ranks[h.src_rank].pool.seqs[h.src_slot].ring, c.ranks[h.dst_rank].pool.seqs[h.dst_slot].ring)
+}
+
+/// All bytes of handoff `i` arrived: decoding may start and the source lets go.
+pub fn Cluster.finish_handoff(mut c: Cluster, i: u32) {
+    let h = c.handoffs[i]
+    assert h.active
+    let dst = h.dst_slot
+    let kv_len = c.ranks[h.dst_rank].tokens[dst].len().to_u32() - 1
+    arrive(mut c.ranks[h.dst_rank], dst, kv_len)
+    c.ranks[h.src_rank].pool.close(h.src_slot)
+    c.ranks[h.src_rank].seqs[h.src_slot] = Seq {}
+    deactivate(mut c.ranks[h.src_rank], h.src_slot)
+    c.handoffs[i] = Handoff {}
+}
+
+priv fn arrive(mut r: Rank, slot: u32, kv_len: u32) {
+    r.pool.commit(slot, kv_len, r.tokens[slot])
+    r.pool.mark_swa_synced(slot, kv_len)
+    r.seqs[slot].planned = kv_len
+    r.seqs[slot].received = true
+    r.seqs[slot].stage = .Decode
+}

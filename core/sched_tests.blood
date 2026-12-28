@@ -1,0 +1,230 @@
+namespace dscore.sched
+
+fn config() -> SchedConfig {
+    .{
+        max_rows: 8,
+        max_batch_tokens: 512,
+        prefill_chunk: 512,
+        speculate: false,
+        pool: .{ num_slabs: 12, max_seqs: 16, max_blocks_per_seq: 16, ring_tokens: 640, swa_layers: 1 },
+    }
+}
+
+fn prompt(n: u64, salt: i32) -> Vec<i32> { [100 * salt + 2 + (i % 90).to_i32() for i in 0..n] }
+
+fn plan_of(mut r: Rank) -> u32 {
+    let .Some(i) = r.prepare() else {
+        assert false
+        return 0
+    }
+    assert r.bufs[i].fault() == .None
+    i
+}
+
+test "a setup that could stall is refused" {
+    assert config().fault() == .None
+    let c = config()
+    c.prefill_chunk = 128
+    assert c.fault() == .Some(.Chunk)
+    c = config()
+    c.pool.ring_tokens = 200
+    assert c.fault() == .Some(.RingTokens)
+}
+
+test "requests that can never fit are refused at the door" {
+    let r = Rank.new(config())
+    assert r.submit(1, prompt(100, 1), 5000) == .None
+    assert r.submit(1, prompt(0, 1), 5) == .None
+    assert r.submit(1, prompt(100, 1), 100).is_some()
+}
+
+test "the next step is planned before the previous one is read back" {
+    let r = Rank.new(config())
+    let .Some(slot) = r.submit(7, prompt(150, 1), 10) else {
+        assert false
+        return
+    }
+    let a = plan_of(mut r)
+    assert r.bufs[a].plan.phase == dscore.batch_plan.PHASE_PREFILL
+    assert r.bufs[a].plan.num_tokens == 150
+    // The first output token is unknown: the plan points at row 0 of the prefill.
+    let b = plan_of(mut r)
+    assert r.bufs[b].plan.phase == dscore.batch_plan.PHASE_DECODE
+    assert r.bufs[b].token(0) == dscore.batch_plan.feedback_token(0)
+    assert r.bufs[b].position(0) == 150
+    assert r.bufs[b].ready
+    // Two plans out is the limit.
+    assert r.prepare() == .None
+    r.complete(a, [55i32], [0u32])
+    assert r.tokens[slot][150] == 55
+    let c = plan_of(mut r)
+    assert c == a && r.bufs[c].position(0) == 151
+    // EOS arrives while its successor already runs. That output is dropped.
+    r.complete(b, [1i32], [0u32])
+    assert r.seqs[slot].stage == .Decode && r.pool.seqs[slot].live
+    r.complete(c, [99i32], [0u32])
+    assert r.seqs[slot].stage == .Done
+    assert r.take(slot).len() == 152
+}
+
+test "a speculative successor waits for the accepted length, then moves to it" {
+    let cfg = config()
+    cfg.speculate = true
+    let r = Rank.new(cfg)
+    let .Some(slot) = r.submit(7, prompt(150, 1), 60) else {
+        assert false
+        return
+    }
+    r.policy.accept = 0.95
+    let first = plan_of(mut r)
+    r.complete(first, [55i32], [0u32])
+    let a = plan_of(mut r)
+    let k = r.bufs[a].plan.draft_k
+    assert k == 5 && r.bufs[a].plan.phase == dscore.batch_plan.PHASE_DSPARK_VERIFY
+    assert r.bufs[a].token(0) == 55 && r.bufs[a].token(2) == dscore.batch_plan.draft_token(2)
+    let b = plan_of(mut r)
+    assert !r.bufs[b].ready
+    r.complete(a, [61i32, 62, 63, 64, 65, 66], [2u32])
+    assert r.tokens[slot].len() == 154
+    assert r.bufs[b].ready && r.bufs[b].fault() == .None
+    assert r.bufs[b].position(0) == 153 && r.bufs[b].token(0) == 63
+}
+
+test "phases never mix, and decodes are not starved by prefill" {
+    let r = Rank.new(config())
+    let _ = r.submit(0, prompt(20, 1), 100)
+    let first = plan_of(mut r)
+    r.complete(first, [50i32], [0u32])
+    for q in 1u64..12 { let _ = r.submit(q, prompt(512, 1 + q.to_i32()), 1) }
+    let sampled: Vec<i32> = Vec.filled(8, 50)
+    let accepted: Vec<u32> = Vec.filled(8, 0)
+    let prefills_in_a_row: u32 = 0
+    let decodes: u32 = 0
+    for _ in 0..12 {
+        let i = plan_of(mut r)
+        let p = r.bufs[i].plan
+        assert p.num_prefill_seqs == 0 || p.num_decode_seqs == 0
+        if p.phase == dscore.batch_plan.PHASE_PREFILL {
+            prefills_in_a_row += 1
+            assert prefills_in_a_row <= r.cfg.max_prefill_streak
+        } else {
+            prefills_in_a_row = 0
+            decodes += 1
+        }
+        r.complete(i, sampled, accepted)
+    }
+    assert decodes >= 2
+}
+
+test "planning and completing a step allocates nothing" {
+    let cfg = config()
+    cfg.speculate = true
+    let r = Rank.new(cfg)
+    for q in 0u64..8 { let _ = r.submit(q, prompt(300, (q % 3).to_i32()), 200) }
+    let sampled: Vec<i32> = Vec.filled(512, 50)
+    let accepted: Vec<u32> = Vec.filled(64, 3)
+    let before = std.perf.heap_allocs()
+    let steps: u32 = 0
+    while r.prepare() is .Some(i) {
+        r.complete(i, sampled, accepted)
+        steps += 1
+    }
+    assert std.perf.heap_allocs() == before
+    assert steps > 50
+}
+
+test "draft length follows batch size and acceptance" {
+    let p = DsparkPolicy { enabled: true, gpus: 8, accept: 0.8 }
+    assert p.choose(4) == 5
+    // More rows make each draft dearer, until arithmetic is the limit.
+    let last: u32 = 5
+    for rows in [4u32, 64, 256, 1024, 4096, 16384] {
+        let fresh = DsparkPolicy { enabled: true, gpus: 8, accept: 0.8 }
+        let k = fresh.choose(rows)
+        assert k <= last
+        last = k
+    }
+    assert last == 0
+    // Bad luck shuts it off, except for one probe now and then.
+    for _ in 0..50 { p.observe(0, 32) }
+    assert p.accept < MIN_ACCEPT
+    let probes: u32 = 0
+    for _ in 0..PROBE_EVERY * 3 {
+        let k = p.choose(4)
+        assert k <= 1
+        probes += k
+    }
+    assert probes == 3
+    // Good probes bring it back.
+    for _ in 0..50 { p.observe(32, 1) }
+    assert p.choose(4) == 5
+    let off = DsparkPolicy { enabled: false, gpus: 8, accept: 0.9 }
+    assert off.choose(4) == 0
+}
+
+test "expected gain is the geometric series" {
+    assert expected_tokens(0.5, 0) == 1.0
+    assert expected_tokens(0.5, 2) == 1.75
+    assert expected_tokens(1.0, 5) == 6.0
+}
+
+test "topologies split roles and NUMA nodes as the node is wired" {
+    for g in 0u32..8 {
+        assert numa_node(g) == g / 4
+        let decodes_4 = Topology.P4D4.role(g) == dscore.batch_plan.ROLE_DECODE_ONLY
+        let decodes_2 = Topology.P6D2.role(g) == dscore.batch_plan.ROLE_DECODE_ONLY
+        assert decodes_4 == (g >= 4) && decodes_2 == (g >= 6)
+        assert Topology.Unified.role(g) == dscore.batch_plan.ROLE_UNIFIED
+    }
+    assert Topology.P6D2.group_size(0) == 6 && Topology.P6D2.group_size(7) == 2
+}
+
+test "prefill work spreads over GPUs and NUMA nodes, but follows a cached prefix" {
+    let c = Cluster.new(.P6D2, config())
+    let used: Vec<u32> = Vec.filled(8, 0)
+    for q in 0u64..12 {
+        let .Some(at) = c.submit(q, prompt(200, 1 + q.to_i32()), 4) else {
+            assert false
+            return
+        }
+        used[at.rank] += 1
+    }
+    assert used == [2, 2, 2, 2, 2, 2, 0, 0]
+
+    let d = Cluster.new(.P4D4, config())
+    let p = prompt(400, 3)
+    let .Some(first) = d.submit(1, p, 4) else {
+        assert false
+        return
+    }
+    let i = plan_of(mut d.ranks[first.rank])
+    assert d.ranks[first.rank].bufs[i].plan.flags & dscore.batch_plan.FLAG_DISAGG_SEND_KV != 0
+    d.ranks[first.rank].complete(i, [50i32], [0u32])
+    assert d.route_prefill(p) == first.rank
+}
+
+test "a handoff holds the source until it lands, and the first decode plan says so" {
+    let c = Cluster.new(.P4D4, config())
+    let .Some(at) = c.submit(1, prompt(300, 1), 8) else {
+        assert false
+        return
+    }
+    let i = plan_of(mut c.ranks[at.rank])
+    c.ranks[at.rank].complete(i, [50i32], [0u32])
+    assert c.balance() == 1
+    let h = c.handoffs[0]
+    assert h.dst_rank >= 4 && h.first_block == 0 && h.end_block == 3
+    assert c.ranks[h.src_rank].pool.seqs[h.src_slot].live
+    assert c.ranks[h.dst_rank].prepare() == .None
+    assert c.balance() == 0
+    c.finish_handoff(0)
+    assert !c.ranks[h.src_rank].pool.seqs[h.src_slot].live
+    let n = plan_of(mut c.ranks[h.dst_rank])
+    let plan = c.ranks[h.dst_rank].bufs[n].plan
+    assert plan.flags & dscore.batch_plan.FLAG_DISAGG_RECV_KV != 0
+    assert plan.flags & dscore.batch_plan.FLAG_HAS_SWA_REINIT == 0
+    assert plan.numa_node == 1 && plan.role == dscore.batch_plan.ROLE_DECODE_ONLY
+    assert c.ranks[h.dst_rank].bufs[n].position(0) == 300 && c.ranks[h.dst_rank].bufs[n].token(0) == 50
+    let m = plan_of(mut c.ranks[h.dst_rank])
+    assert c.ranks[h.dst_rank].bufs[m].plan.flags & dscore.batch_plan.FLAG_DISAGG_RECV_KV == 0
+}

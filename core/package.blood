@@ -1,0 +1,9 @@
+/// Pure sans-IO core of the DeepSeek-V4.1-Flash-1214 engine: geometry, C ABI, cache pool, scheduler.
+/// Only the header generator (`dscore.gen_header.main`) touches the filesystem.
+Package {
+    name: "dscore"
+    toolchain: "0.0.26"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "abi", source: .Blood, caps: [] }]
+    test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
+}

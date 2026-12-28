@@ -1,0 +1,124 @@
+namespace dscore.batch_plan
+
+test "DsBatchPlan is 216 bytes in Blood and in the generated C" {
+    assert std.mem.size_of<DsBatchPlan>() == PLAN_BYTES
+    assert std.mem.align_of<DsBatchPlan>() == 8
+    assert std.mem.size_of<DsLayerSpec>() == 72
+    let h = emit_c11_header()
+    assert h.contains("_Static_assert(sizeof(DsBatchPlan) == 216,")
+    assert h.contains("offsetof(DsBatchPlan, cuda_graph_key) == 80")
+    assert h.contains("offsetof(DsBatchPlan, reserved) == 208")
+    assert h.contains("_Static_assert(sizeof(DsLayerSpec) == 72,")
+    assert h.contains("#define DS_BATCH_PLAN_MAGIC 1146302770u")
+}
+
+test "the generator writes both headers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("out")?
+        dscore.gen_header.write_headers("out")?
+        assert std.sys.Fs.read_text("out/ds_batch_plan.h")? == emit_c11_header()
+        assert std.sys.Fs.read_text("out/ds_slab_layout.h")?.contains("typedef struct DsSlabLayout {")
+    }
+}
+
+test "layer specs carry the sharing map" {
+    let l0 = DsLayerSpec.for_layer(0, 96)
+    assert l0.kv_source_layer == -1 && l0.index_source_layer == -1 && l0.yoco_role == YOCO_NONE
+    let l20 = DsLayerSpec.for_layer(20, 96)
+    assert l20.kv_source_layer == 20 && l20.yoco_role == YOCO_PRODUCER && l20.yoco_compact_rows == 1
+    let l27 = DsLayerSpec.for_layer(27, 96)
+    assert l27.expert_base == 96
+    assert l27.kv_source_layer == 20 && l27.index_source_layer == 24 && l27.yoco_role == YOCO_CONSUMER
+    assert DsLayerSpec.for_layer(14, 96).is_engram == 1
+}
+
+test "graph keys round-trip and buckets cover" (seed: u64, mut t: std.Tape) {
+    let key = GraphKey {
+        phase: t.pick(4).to_u32(),
+        padded_tokens: t.pick(16777216).to_u32(),
+        draft_k: t.pick(6).to_u32(),
+        kv_bucket: t.pick(16777216).to_u32(),
+    }
+    assert GraphKey.unpack(graph_key(key.phase, key.padded_tokens, key.draft_k, key.kv_bucket)) == key
+    let n = t.uint_span(1, 1024).to_u32()
+    let decode = bucket_for(DECODE_BUCKETS, n) ?? 0
+    let prefill = bucket_for(PREFILL_BUCKETS, n) ?? 0
+    assert decode >= n && prefill >= n
+    // No bucket reaches twice the size it serves.
+    assert decode < 2 * n && prefill < 2 * n
+    assert bucket_for(DECODE_BUCKETS, 1025) == .None
+    assert seed < std.u64.MAX
+}
+
+/// A one-row decode plan at position 5.
+fn good_plan() -> PlanBuffer {
+    let b = PlanBuffer.new(16, 4, 16)
+    b.begin(1, 1, 1)
+    b.rows[0] = PlanRow { slot: 0, req_id: 1, start: 5, count: 1, samples: true }
+    b.num_rows = 1
+    b.set_token(0, 77, 5, 128 * 3 + 5, 9)
+    b.set_block(0, 0, 3)
+    b.close_row(0, 1, 6)
+    b.plan = DsBatchPlan {
+        phase: PHASE_DECODE, num_tokens: 1, num_seqs: 1, num_decode_seqs: 1, max_seq_len: 1,
+        max_kv_len: 128, num_kv_blocks: 8, cuda_graph_key: graph_key(PHASE_DECODE, 1, 0, 1),
+    }
+    b
+}
+
+test "validation accepts a good plan and names each broken rule" {
+    assert good_plan().fault() == .None
+    let b = good_plan()
+    b.plan.magic = 0
+    assert b.fault() == .Some(.BadMagic)
+    b = good_plan()
+    b.plan.phase = PHASE_MIXED
+    assert b.fault() == .Some(.MixedPhase)
+    b = good_plan()
+    b.plan.num_prefill_seqs = 1
+    b.plan.num_decode_seqs = 0
+    assert b.fault() == .Some(.MixedPhase)
+    b = good_plan()
+    b.plan.draft_k = 3
+    assert b.fault() == .Some(.BadDraft)
+    b = good_plan()
+    b.plan.reserved = 1
+    assert b.fault() == .Some(.ReservedNotZero)
+    b = good_plan()
+    b.plan.cuda_graph_key = 0
+    assert b.fault() == .Some(.BadGraphKey)
+    b = good_plan()
+    b.set_token(0, 77, 6, 128 * 3 + 5, 9)
+    assert b.fault() == .Some(.BadPosition)
+    b = good_plan()
+    b.set_token(0, 77, 5, 128 * 2 + 5, 9)
+    assert b.fault() == .Some(.BadSlot)
+    b = good_plan()
+    b.set_reinit(0)
+    assert b.fault() == .None
+    b.plan.flags = 0
+    assert b.fault() == .Some(.BadReinitFlag)
+}
+
+test "the reinit mask is one byte per row" {
+    let b = PlanBuffer.new(16, 9, 16)
+    b.begin(9, 9, 1)
+    b.set_reinit(3)
+    b.set_reinit(5)
+    for r in 0u32..9 { assert b.reinit(r) == (r == 3 || r == 5) }
+    assert b.words[b.off.reinit] == 1i32 << 24
+    assert b.words[b.off.reinit + 1] == 256
+}
+
+test "binding turns offsets into aligned device addresses" {
+    let b = good_plan()
+    b.bind(DeviceBindings {
+        plan_arena: 4096, slab_arena: 65536, indexer_topk: 1, moe_expert_ids: 2, moe_expert_weights: 3, stream: 4,
+    }, 92160)
+    assert b.plan.token_ids_ptr == 4096
+    assert b.plan.positions_ptr == 4096 + 256
+    assert b.plan.swa_reinit_mask_ptr % 256 == 0
+    assert b.plan.kv_pool_base_ptr == 65536 && b.plan.swa_pool_base_ptr == 65536
+    assert b.plan.indexer_pool_base_ptr == 65536 + 92160
+    assert b.fault() == .None
+}

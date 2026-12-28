@@ -1,0 +1,13 @@
+build/
+target/
+.blood/
+*.o
+*.a
+*.so
+*.dylib
+*.cubin
+*.ptx
+*.log
+__pycache__/
+*.pyc
+.DS_Store
