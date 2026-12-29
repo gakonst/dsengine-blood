@@ -254,41 +254,55 @@ void compress(const CompArgs& c, cudaStream_t s) {
 // ---- index: score every compressed position, keep the best IDX_TOPK ----
 constexpr int SEG = 2048;
 __global__ void index_score_kernel(IndexArgs a) {
-  __shared__ float q[IDX_H][IDX_D];
-  __shared__ bf16 qb[IDX_H][IDX_D];
+  __shared__ bf16 qb[IDX_H][IDX_D + 8];
   const int t = blockIdx.y, tid = threadIdx.x, nt = blockDim.x;
   const SeqTok st = a.st[t];
   const int len = (st.pos + 1) / a.ratio, begin = blockIdx.x * SEG;
   if (begin >= len) return;
   const float2* rt = a.rope + (size_t)st.pos * (RD / 2);
-  for (int i = tid; i < IDX_H * IDX_D; i += nt) q[0][i] = b2f(a.q[(size_t)t * IDX_H * IDX_D + i]);
-  __syncthreads();
-  for (int i = tid; i < IDX_H * RD / 2; i += nt) {
-    int h = i / (RD / 2), p = i % (RD / 2);
-    rope(q[h][IDX_D - RD + 2 * p], q[h][IDX_D - RD + 2 * p + 1], rt[p]);
+  // Two lanes per FP4 scale. Keep the RoPE and round trip in registers.
+  const int h = tid / 8, d = tid % 8 * 16;
+  const bf16* src = a.q + ((size_t)t * IDX_H + h) * IDX_D + d;
+  float x[16], peak = 6.f * 0x1p-126f;
+#pragma unroll
+  for (int i = 0; i < 16; i += 2) {
+    x[i] = b2f(src[i]);
+    x[i + 1] = b2f(src[i + 1]);
+    if (d >= IDX_D - RD) rope(x[i], x[i + 1], rt[(d + i - IDX_D + RD) / 2]);
+    peak = fmaxf(peak, fmaxf(fabsf(x[i]), fabsf(x[i + 1])));
   }
-  __syncthreads();
-  for (int i = tid; i < IDX_H * IDX_D / 32; i += nt) fake_fp4_e8(q[0] + i * 32);
-  __syncthreads();
-  for (int i = tid; i < IDX_H * IDX_D; i += nt) qb[0][i] = f2b(q[0][i]);
+  peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, 1));
+  float scale = fmaxf(0x1p-126f, e8(ceil_exp(peak * (float)(1.0 / 6.0))));
+#pragma unroll
+  for (int i = 0; i < 16; ++i) qb[h][d + i] = f2b(to_e2m1(x[i] / scale) * scale);
   __syncthreads();
   const int lane = tid & 31, r = lane >> 2, c = lane & 3;
   const bf16* keys = a.keys + (size_t)st.seq * a.clen * IDX_D;
   const float* wp = a.wproj + (size_t)t * IDX_H;
   const float ws = 1.f / sqrtf((float)IDX_D) / sqrtf((float)IDX_H);
+  // Each warp reuses a query for every eight-key strip of this segment.
+  uint32_t fa[8][2][4];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int k0 = k * 16 + c * 2;
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+      const auto* qg = qb + g * 16;
+      fa[k][g][0] = *(const uint32_t*)&qg[r][k0];
+      fa[k][g][1] = *(const uint32_t*)&qg[r + 8][k0];
+      fa[k][g][2] = *(const uint32_t*)&qg[r][k0 + 8];
+      fa[k][g][3] = *(const uint32_t*)&qg[r + 8][k0 + 8];
+    }
+  }
   for (int j = begin + (tid >> 5) * 8; j < min(len, begin + SEG); j += (nt >> 5) * 8) {
     float acc[2][4] = {};
     const bf16* kr = keys + (size_t)min(j + r, len - 1) * IDX_D;
-    for (int k = 0; k < IDX_D; k += 16) {
-      const int k0 = k + c * 2, k1 = k0 + 8;
-      uint32_t fb[2] = {*(const uint32_t*)&kr[k0], *(const uint32_t*)&kr[k1]};
 #pragma unroll
-      for (int g = 0; g < 2; ++g) {
-        const bf16(*qg)[IDX_D] = qb + g * 16;
-        uint32_t fa[4] = {*(const uint32_t*)&qg[r][k0], *(const uint32_t*)&qg[r + 8][k0],
-                          *(const uint32_t*)&qg[r][k1], *(const uint32_t*)&qg[r + 8][k1]};
-        mma_bf16(acc[g], fa, fb);
-      }
+    for (int k = 0; k < 8; ++k) {
+      const int k0 = k * 16 + c * 2;
+      uint32_t fb[2] = {*(const uint32_t*)&kr[k0], *(const uint32_t*)&kr[k0 + 8]};
+      mma_bf16(acc[0], fa[k][0], fb);
+      mma_bf16(acc[1], fa[k][1], fb);
     }
     float v[2] = {0, 0};
     for (int g = 0; g < 2; ++g)
