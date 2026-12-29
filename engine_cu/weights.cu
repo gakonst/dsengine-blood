@@ -257,9 +257,22 @@ void ds_engine::load_weights() {
     R.embed = b16("embed.weight", {VOCAB, DIM});
     R.norm = b16("norm.weight", {DIM});
     R.head = (bf16*)raw("head.weight", "BF16", {VOCAB, DIM}, (size_t)r * sh.vl * DIM * 2, (size_t)sh.vl * DIM * 2);
-    for (int l = lb; l < le; ++l) {
+    if (drafts) {
+      R.main_proj = fp8("mtp.0.main_proj", DIM, MTP * DIM, 0, DIM, 0, MTP * DIM);
+      R.main_norm = b16("mtp.0.main_norm.weight", {DIM});
+      R.draft_norm = b16("mtp.2.norm.weight", {DIM});
+      R.markov_embed = b16("mtp.2.markov_head.embed.weight", {VOCAB, MARKOV});
+      R.markov_head = (bf16*)raw("mtp.2.markov_head.head.weight", "BF16", {VOCAB, MARKOV},
+                                  (size_t)r * sh.vl * MARKOV * 2, (size_t)sh.vl * MARKOV * 2);
+    }
+    for (int l = lb; l < le + (drafts ? MTP : 0); ++l) {
+      const bool mtp = l >= LAYERS;
+      const int experts = mtp ? MTP_EXPERTS : EXPERTS;
+      const int local = sh.tp == 8 ? experts / 8 : experts;
+      const int first = sh.tp == 8 ? r * local : 0;
       LayerW& L = R.L[l];
-      const std::string p = "layers." + std::to_string(l) + ".", at = p + "attn.", ff = p + "ffn.";
+      const std::string p = (mtp ? "mtp." : "layers.") + std::to_string(mtp ? l - LAYERS : l) + ".";
+      const std::string at = p + "attn.", ff = p + "ffn.";
       L.attn_norm = b16(p + "attn_norm.weight", {DIM});
       L.ffn_norm = b16(p + "ffn_norm.weight", {DIM});
       for (int i = 0; i < 2; ++i) {
@@ -287,9 +300,9 @@ void ds_engine::load_weights() {
         L.idx_wq_b = fp8(at + "indexer.wq_b", IDX_H * IDX_D, QLORA, 0, IDX_H * IDX_D, 0, QLORA);
         L.idx_wproj = b16(at + "indexer.weights_proj.weight", {IDX_H, DIM});
       }
-      L.gate = b16(ff + "gate.weight", {EXPERTS, DIM});
-      L.gate_bias = L.gate_bias_other = f32(ff + "gate.bias", {EXPERTS});
-      if (cfg.bos_expert_guard) {
+      L.gate = b16(ff + "gate.weight", {experts, DIM});
+      L.gate_bias = L.gate_bias_other = f32(ff + "gate.bias", {experts});
+      if (!mtp && cfg.bos_expert_guard) {
         std::vector<float> b((const float*)ck.t.at(ff + "gate.bias").p, (const float*)ck.t.at(ff + "gate.bias").p + EXPERTS);
         for (auto& g : BOS_EXPERTS)
           if (g[0] == l) b[g[1]] = -1e4f;
@@ -305,12 +318,12 @@ void ds_engine::load_weights() {
         const int n = i == 1 ? DIM : width, k = i == 1 ? width : DIM;
         L.ex_w[i] = qw_bytes(n, k, true);
         L.ex_s[i] = qs_bytes(n, k);
-        L.ex[i] = {R.alloc<uint8_t>(L.ex_w[i] * R.local_experts), R.alloc<uint8_t>(L.ex_s[i] * R.local_experts), n / 16, k / 32};
-        for (int e = 0; e < R.local_experts; ++e) {
+        L.ex[i] = {R.alloc<uint8_t>(L.ex_w[i] * local), R.alloc<uint8_t>(L.ex_s[i] * local), n / 16, k / 32};
+        for (int e = 0; e < local; ++e) {
           QW q = L.ex[i];
           q.w += e * L.ex_w[i];
           q.s += e * L.ex_s[i];
-          std::string b = ff + "experts." + std::to_string(e + R.first_expert) + ".w" + std::to_string(i + 1);
+          std::string b = ff + "experts." + std::to_string(e + first) + ".w" + std::to_string(i + 1);
           if (i == 1) put(b, true, DIM, INTER, 0, DIM, (r * width) % INTER, width, q);
           else put(b, true, INTER, DIM, (r * width) % INTER, width, 0, DIM, q);
         }

@@ -540,9 +540,10 @@ void init_lt(Rank& R, int max_m) {
   auto& lt = *(R.lt = new PrefillLt);
   check_lt(cublasLtCreate(&lt.handle));
   check_lt(cublasLtMatmulPreferenceCreate(&lt.pref));
-  lt.sf = R.alloc<uint32_t>(((max_m + 127) / 128) * ENG_K);
+  lt.sf = R.alloc<uint32_t>(((max_m + 127) / 128) * (R.main_proj.w ? MTP * DIM : ENG_K));
   for (auto& L : R.L) if (L.loaded) {
-    for (QW q : {L.wq_a, L.wkv, L.wq_b, L.wo_a, L.wo_b, L.idx_wq_b, L.eng_wkv, L.sh[0], L.sh[1], L.sh[2]}) {
+    for (QW q : {L.wq_a, L.wkv, L.wq_b, L.wo_a, L.wo_b, L.idx_wq_b, L.eng_wkv, L.sh[0], L.sh[1], L.sh[2],
+                 &L == R.L ? R.main_proj : QW{}}) {
       if (!q.w) continue;
       int n = q.n16 * 16, k = q.kb * 32;
       auto w = R.alloc<uint2>(size_t(n) * k / 8);

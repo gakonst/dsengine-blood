@@ -11,14 +11,14 @@ ifneq ($(and $(LT_DSO),$(wildcard $(CUBLAS)/include/cublasLt.h)),)
 FLAGS += -DDS_PREFILL_LT -I$(CUBLAS)/include
 LT_LIB = -L$(dir $(LT_DSO)) -l:$(notdir $(LT_DSO)) -Xlinker -rpath -Xlinker $(dir $(LT_DSO))
 endif
-OBJS := $(patsubst %,build/%.o,weights ops_dense ops_attn ops_moe ops_engram step truncate forward)
+OBJS := $(patsubst %,build/%.o,weights ops_dense ops_attn ops_moe ops_engram step draft truncate forward)
 
 all: libds_engine.so ds_probe
 
 build/ops_moe.o: FLAGS += -I../abi -I../kernels/include -I../kernels/src -I../kernels_opt/include -DDS_ARCH=$(patsubst %a,%,$(SM_ARCH))
 build/ops_moe.o: prefill_moe.cuh ../kernels_opt/include/route_plan.cuh ../kernels_opt/include/kx.cuh ../kernels/src/sm100_tc.cuh
 
-build/%.o: %.cu Makefile common.h select.h engine.h step.h ds_engine.h tables/engram_consts.h
+build/%.o: %.cu Makefile common.h select.h engine.h step.h draft.h ds_engine.h tables/engram_consts.h
 	@mkdir -p build
 	$(NVCC) $(FLAGS) -c $< -o $@
 

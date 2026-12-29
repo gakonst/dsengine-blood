@@ -21,12 +21,17 @@ struct alignas(16) DecLayer {
   int ratio, clen, eng_id;
 };
 
-constexpr int STEP_MAX = 32;
-constexpr int DEC_NB_MAX = 160, DEC_BAR = 16;
+constexpr int STEP_MAX = 32, DRAFT = 5, MTP = 3, MARKOV = 256, NOISE = 128799;
+constexpr int MTP_EXPERTS = 128, MTP_TOPK = 3;
+constexpr int DEC_NB_MAX = 160, DEC_BAR = 18;
 // Buffers written by one phase and read by the next. One instance per token per GPU; peers write recv/ekv/flag.
 struct DecShared {
   uint64_t recv[2][8][DIM];  // partial sums pushed by each rank: after attention, after the experts
   float reduced[2][DIM];
+  alignas(64) uint8_t packed[HEADS * HD / 2];
+  float packed_scale[HEADS * HD / 64];
+  int position;
+  int routed, expert[TOPK], slot[TOPK];
   bf16 ekv[ENG_N];
   unsigned flag[8];       // last cross-GPU barrier each peer has passed into
   unsigned count[LAYERS + 1][DEC_BAR];
@@ -60,9 +65,13 @@ struct DecArgs {
   int* best_i;
   float* idx_scores;
   uint32_t* idx_cand;
-  float* logits;  // null unless wanted
+  float* logits;  // rank-local vocabulary shard; copied to the host only on request
   int rank, tp, hl, gl, il, vl, ring, lb, le, cand_words, engram;
   int tok, seq, pos, blocks;
+  int offset, group;     // contiguous rows of one sequence
+  bool draft;             // non-causal draft attention over noise rows
+  bf16* hidden;           // mean of the target residual streams
+  float* shadow;          // half-pair compressor state for uncommitted positions
   unsigned step;  // counts from 1, the same on every GPU
 };
 struct StepArgs { DecArgs row[STEP_MAX]; };

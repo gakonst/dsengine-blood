@@ -74,8 +74,12 @@ DEV void barrier(Ctx& c, int layer, int k) {
   MARK(0);
   if (c.tid == 0) {
     __threadfence();
-    const unsigned n = atomicAdd(&c.g.count[layer][k], 1u);
-    wait_for(c, &c.g.count[layer][k], n - n % c.nb + c.nb);  // counters rest at multiples of nb
+    // Consecutive positions share the compressor's input pair and attend
+    // to one another's freshly written KV. Independent sequences never wait.
+    const bool joint = c.a.group > 1 && (k == 0 || k == 1 || (k == 5 && c.a.draft));
+    auto* count = &(&c.g - (joint ? c.a.offset : 0))->count[layer][k];
+    atomicAdd(count, 1u);
+    wait_for(c, count, c.nb * (joint ? c.a.group : 1));
     __threadfence();
   }
   __syncthreads();
@@ -379,7 +383,7 @@ DEV void mix_finish(Ctx& c, const DecLayer& L, int which) {
 }
 
 // Write this token's window KV; for a compressing layer also its latent and index key.
-DEV void cache_update(Ctx& c, const DecLayer& L) {
+DEV void cache_update(Ctx& c, const DecLayer& L, int layer) {
   auto& s = c.m.cp;
   const DecArgs& a = c.a;
   const int tid = c.tid;
@@ -390,9 +394,14 @@ DEV void cache_update(Ctx& c, const DecLayer& L) {
   __syncthreads();
   if (tid < HD / 32) fake_fp8(s.buf + tid * 32);
   __syncthreads();
+  if (a.draft) {
+    c.g.kv[tid] = f2b(s.buf[tid]);
+    return;
+  }
   if (tid < HD) L.win[((size_t)a.seq * a.ring + a.pos % a.ring) * HD + tid] = f2b(s.buf[tid]);
   if (!L.comp_wkv) return;
   float* st = L.comp_state + (size_t)a.seq * 2 * HD;
+  if (L.ratio == 2 && a.offset) st = (&c.g - 1)->cv[0];
   if ((a.pos + 1) % L.ratio == 0) {
     float v = c.g.cv[0][tid];
     if (L.ratio == 2) {
@@ -425,7 +434,12 @@ DEV void cache_update(Ctx& c, const DecLayer& L) {
     L.comp[at * HD + tid] = f2b(s.buf[tid]);
     __syncthreads();
   }
-  if (L.ratio == 2) st[tid] = c.g.cv[0][tid], st[HD + tid] = c.g.cv[1][tid];
+  if (L.ratio == 2) {
+    // Only the mandatory input can change live half-pair state. Retain
+    // provisional halves separately until the caller consumes their tokens.
+    if (a.shadow) st = a.shadow + ((layer - 2) / 6) * 2 * HD;
+    st[tid] = c.g.cv[0][tid], st[HD + tid] = c.g.cv[1][tid];
+  }
 }
 
 DEV void index_scores(Ctx& c, const DecLayer& L, int len) {
@@ -462,6 +476,12 @@ DEV void index_scores(Ctx& c, const DecLayer& L, int len) {
 // Source row of the n-th packed KV position: window first, then compressed.
 DEV const bf16* kv_row(const Ctx& c, const DecLayer& L, int n, int nwin, bool sel) {
   const DecArgs& a = c.a;
+  if (a.draft) {
+    if (n >= nwin) return (&c.g - a.offset + n - nwin)->kv;
+    const int end = a.pos - a.offset;
+    const int at = end - nwin + (n + WIN - (end - nwin) % WIN) % WIN;
+    return L.win + ((size_t)a.seq * a.ring + at % a.ring) * HD;
+  }
   if (n < nwin) return L.win + ((size_t)a.seq * a.ring + (a.pos - nwin + 1 + n) % a.ring) * HD;
   const int j = sel ? c.g.topk[n - nwin] : n - nwin;
   return L.comp + ((size_t)a.seq * L.clen + j) * HD;
@@ -597,10 +617,10 @@ DEV void engram(Ctx& c, const DecLayer& L, int l) {
 }
 
 // Same result as warp_top6, with one thread per expert. In: scores in raw, biases in out.
-DEV void top6(Ctx& c, int* e, float* w) {
+DEV void route(Ctx& c, int* e, float* w, int experts, int top) {
   const int warp = c.tid >> 5;
-  float v = c.tid < EXPERTS ? c.m.raw[c.tid] + c.m.out[c.tid] : -INFINITY, sum = 0;
-  for (int k = 0; k < TOPK; ++k) {
+  float v = c.tid < experts ? c.m.raw[c.tid] + c.m.out[c.tid] : -INFINITY, sum = 0;
+  for (int k = 0; k < top; ++k) {
     float x = v;
     int at = c.tid;
     auto take = [&](float u, int j) { if (u > x || (u == x && j < at)) x = u, at = j; };
@@ -616,7 +636,7 @@ DEV void top6(Ctx& c, int* e, float* w) {
     sum += w[k];
     if (c.tid == at) v = -INFINITY;
   }
-  for (int k = 0; k < TOPK; ++k) w[k] = w[k] / (sum + 1e-20f) * ROUTE_SCALE;
+  for (int k = 0; k < top; ++k) w[k] = w[k] / (sum + 1e-20f) * ROUTE_SCALE;
 }
 
 // A single naturally aligned system-scope transfer contains the complete
@@ -659,10 +679,108 @@ DEV void collect(Ctx& c, int which, int layer) {
   barrier(c, layer, which ? 10 : 7);
 }
 
+// Dense projections share the weight stream across up to eight tokens.
+// Each warp computes a 16x8 tile over the same 256-wide K slices used by
+// the single-column path. Reduce K slices in order for greedy parity.
+DEV void grid_sync(Ctx& c, int layer, int phase) {
+  __syncthreads();
+  if (!c.tid) {
+    __threadfence();
+    auto* count = &(&c.g - blockIdx.y)->count[layer][phase];
+    atomicAdd(count, 1u);
+    wait_for(c, count, c.nb * gridDim.y);
+    __threadfence();
+  }
+  __syncthreads();
+}
+template<int Phase, int KB>
+DEV void packed_projection(Ctx& c, const DecLayer& L, int layer) {
+  const int tid = c.tid, lane = tid & 31, r = lane / 4, q = lane % 4;
+  const int row = blockIdx.y % 8, rows = min(8, int(gridDim.y - blockIdx.y) + row);
+  DecShared* group = &c.g - row;
+  const int width = Phase == 2 ? c.a.hl * HD : KB * 32;
+  for (int i = c.b * NT + tid; i < width / 16; i += c.nb * NT)
+    ((uint4*)c.g.packed)[i] = ((uint4*)c.m.a)[i];
+  if (c.b == 0) {
+    if (tid < width / 32) c.g.packed_scale[tid] = c.m.sa[tid];
+    if (!tid) c.g.position = c.a.pos;
+  }
+  grid_sync(c, layer, 13 + Phase);
+
+  const int primary = Phase == 0 ? QLORA / 16 : Phase == 1 ? c.a.hl * HD / 16 : c.a.gl * OLORA / 16;
+  int secondary = Phase == 0 ? HD / 16 : 0;
+  if constexpr (Phase == 1)
+    if (L.idx_wq_b)
+      for (int i = 0; i < rows; ++i)
+        if ((group[i].position + 1) / L.ratio > IDX_TOPK) secondary = IDX_H * IDX_D / 16;
+  const int block = row * c.nb + c.b, blocks = rows * c.nb;
+  constexpr int CP = KB / 8, TILE = 80 / CP;
+  auto* tmp = (float (*)[8][16])c.m.land;
+  for (int start = block; start < primary + secondary; start += TILE * blocks) {
+    const int n = min(TILE, (primary + secondary - start + blocks - 1) / blocks);
+    for (int work = tid / 32; work < n * CP; work += NW) {
+      const int rg = start + work / CP * blocks, k0 = work % CP * 8;
+      const int off = Phase == 2 ? (rg / (OLORA / 16)) * KB : 0;
+      const bool alt = rg >= primary;
+      const uint8_t* w = Phase == 0 ? (alt ? L.wkv : L.wq_a) : Phase == 1 ? (alt ? L.idx_wq_b : L.wq_b) : L.wo_a;
+      const uint8_t* sf = Phase == 0 ? (alt ? L.wkv_s : L.wq_a_s) : Phase == 1 ? (alt ? L.idx_wq_b_s : L.wq_b_s) : L.wo_a_s;
+      int k = (rg - (alt ? primary : 0)) * KB + k0;
+      const auto* wp = (const uint4*)w + k * 32 + lane;
+      const auto* sp = (const uint2*)sf + k * 2;
+      auto sw0 = sp[r], sw1 = sp[r + 8];
+      const auto* x = (const uint2*)group[min(r, rows - 1)].packed + (off + k0) * 4 + q;
+      const auto* sx = group[min(q * 2, rows - 1)].packed_scale + off + k0;
+      const auto* sy = group[min(q * 2 + 1, rows - 1)].packed_scale + off + k0;
+      float acc[4] = {};
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        uint4 f = wp[u * 32];
+        uint2 v = x[u * 4];
+        uint32_t a[4] = {f.x, f.y, f.z, f.w}, b[2] = {v.x, v.y};
+        float val[4] = {};
+        mma_fp8(val, a, b);
+        float s0 = e8((u < 4 ? sw0.x : sw0.y) >> (8 * (u & 3)));
+        float s1 = e8((u < 4 ? sw1.x : sw1.y) >> (8 * (u & 3)));
+        acc[0] += val[0] * (s0 * sx[u]);
+        acc[1] += val[1] * (s0 * sy[u]);
+        acc[2] += val[2] * (s1 * sx[u]);
+        acc[3] += val[3] * (s1 * sy[u]);
+      }
+      for (int i = 0; i < 4; ++i) tmp[work][q * 2 + i % 2][r + i / 2 * 8] = acc[i];
+    }
+    __syncthreads();
+    for (int i = tid; i < n * 8 * 8; i += NT) {
+      const int t = i / 8 % 8, d = i % 8 * 2, j = i / 64, rg = start + j * blocks;
+      if (t >= rows) continue;
+      float v = 0, w = 0;
+#pragma unroll
+      for (int k = 0; k < CP; ++k) {
+        v += tmp[j * CP + k][t][d];
+        w += tmp[j * CP + k][t][d + 1];
+      }
+      auto& g = group[t];
+      bf16* out = nullptr;
+      if constexpr (Phase == 0) out = rg < primary ? g.qa : g.kv;
+      if constexpr (Phase == 1) {
+        out = rg < primary ? g.q : g.iq;
+        int col = (rg * 16 + d) % HD;
+        if (rg < primary && col >= HD - RD) {
+          v = rb(v), w = rb(w);
+          rope(v, w, L.rope[size_t(g.position) * (RD / 2) + (col - HD + RD) / 2]);
+        }
+      }
+      if constexpr (Phase == 2) out = g.o1;
+      ((uint32_t*)out)[(rg - (rg >= primary ? primary : 0)) * 8 + d / 2] = pack_b(v, w);
+    }
+    __syncthreads();
+  }
+}
+
 DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool& sel) {
   const DecArgs& a = c.a;
   Smem& m = c.m;
   const int b = c.b, nb = c.nb, tid = c.tid;
+  const bool packed = gridDim.y >= (a.tp == 8 ? 8 : 6);
   const bool comp_src = L.comp_wkv, indexing = L.idx_wq_b && (a.pos + 1) / L.ratio > IDX_TOPK;
   // Phase 0: q_a, kv, hyper-connection projection
   LAP(0);
@@ -673,7 +791,8 @@ DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool
   quant_vec(c, m.v, DIM, m.a, m.sa);
   LAP(3);
   constexpr int QA = QLORA / 16, KV = HD / 16;
-  for (int j = b; j < QA + KV; j += nb * 8) {
+  if (packed) packed_projection<0, DIM / 32>(c, L, l);
+  else for (int j = b; j < QA + KV; j += nb * 8) {
     const int n = min(8, (QA + KV - j + nb - 1) / nb);
     gemv<false>(c, n, DIM / 32, [&](int i) {
       const int k = j + i * nb;
@@ -698,7 +817,7 @@ DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool
     });
   }
   LAP(4);
-  barrier(c, l, 0);
+  if (packed) grid_sync(c, l, 0); else barrier(c, l, 0);
   LAP(0);
 
   // Phase 1: q_b, caches, mixing coefficients
@@ -706,7 +825,8 @@ DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool
   norm_vec(c, m.v, QLORA, L.q_norm);
   quant_vec(c, m.v, QLORA, m.a, m.sa);
   LAP(5);
-  if (b < nb - 2) {  // the last two blocks do the serial work below
+  if (packed) packed_projection<1, QLORA / 32>(c, L, l);
+  else if (b < nb - 2) {  // the last two blocks do the serial work below
     const int nb = c.nb - 2;
     const int all = a.hl * HD / 16, idx = indexing ? IDX_H * IDX_D / 16 : 0;
     const int n = (all + idx - b + nb - 1) / nb;
@@ -732,9 +852,9 @@ DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool
     }
   }
   LAP(6);
-  if (b == nb - 1) cache_update(c, L);
+  if (b == nb - 1) cache_update(c, L, l);
   if (b == nb - 2) mix_finish(c, L, 0);
-  barrier(c, l, 1);
+  if (packed) grid_sync(c, l, 1); else barrier(c, l, 1);
 
   if (indexing) {
     const int len = (a.pos + 1) / L.ratio;
@@ -757,7 +877,8 @@ DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool
   if (L.idx_wq_b) sel = indexing;
 
   // Phases 2 and 3: attention
-  const int nwin = min(a.pos + 1, WIN), npos = nwin + (L.ratio ? min((a.pos + 1) / L.ratio, IDX_TOPK) : 0);
+  const int nwin = min(a.draft ? a.pos - a.offset : a.pos + 1, WIN);
+  const int npos = nwin + (a.draft ? DRAFT : L.ratio ? min((a.pos + 1) / L.ratio, IDX_TOPK) : 0);
   LAP(0);
   attn_scores(c, L, npos, nwin, sel);
   LAP(15);
@@ -779,7 +900,8 @@ DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool
       m.sa[i] = e8(quant32(v, m.a + i * 32));
     }
     __syncthreads();
-    for (int j0 = 0; j0 < n; j0 += 8) {
+    if (packed) packed_projection<2, okb>(c, L, l);
+    else for (int j0 = 0; j0 < n; j0 += 8) {
       const int nj = min(8, n - j0);
       gemv<false>(c, nj, okb, [&](int j) {
         const int rg = b + (j0 + j) * nb, g = rg / (OLORA / 16);
@@ -788,7 +910,7 @@ DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool
       for (int i = tid; i < nj * 16; i += NT) c.g.o1[(b + (j0 + i / 16) * nb) * 16 + i % 16] = f2b(m.out[i]);
     }
   }
-  barrier(c, l, 6);
+  if (packed) grid_sync(c, l, 6); else barrier(c, l, 6);
 
   // Phase 5: back to the model dimension, one partial sum per GPU
   {
@@ -815,6 +937,60 @@ DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool
   LAP(8);
 }
 
+// EP ranks see different numbers of routed experts. Share each rank's
+// work across the entire resident grid instead of making every sequence
+// wait for the busiest sequence on the busiest rank.
+template<bool Down>
+DEV void routed_tiles(Ctx& c, const DecLayer& L, int layer, int local) {
+  constexpr int K = Down ? INTER : DIM;
+  constexpr int Rows = Down ? DIM / 16 : INTER / 8;
+  constexpr int Chunk = Down ? 16 : 8;
+  const int tid = c.tid, row = blockIdx.y, nrows = gridDim.y;
+  auto& m = c.m;
+  const int size = Down ? local * K : K;
+  for (int i = c.b * NT + tid; i < size / 16; i += c.nb * NT)
+    ((uint4*)c.g.packed)[i] = ((uint4*)m.a)[i];
+  if (c.b == 0 && tid < size / 32) c.g.packed_scale[tid] = m.sa[tid];
+  grid_sync(c, layer, Down ? 11 : 16);
+  auto* first = &c.g - row;
+  if (tid < nrows) m.out[tid] = first[tid].routed;
+  __syncthreads();
+  int count = 0;
+  for (int i = 0; i < nrows; ++i) count += int(m.out[i]);
+  const int block = row * c.nb + c.b, blocks = nrows * c.nb;
+  int start = count * Rows * block / blocks, end = count * Rows * (block + 1) / blocks;
+  // Keep the compact prefix table outside the bulk-copy landing region.
+  __syncthreads();
+  if (tid < nrows) m.v[tid] = m.out[tid];
+  __syncthreads();
+  int t = 0, base = 0;
+  while (start < end) {
+    while (start >= base + int(m.v[t]) * Rows) base += int(m.v[t++]) * Rows;
+    int j = (start - base) / Rows, off = (start - base) % Rows;
+    int n = min(end - start, Rows - off);
+    auto& g = first[t];
+    const int e = g.expert[j], slot = g.slot[j], input = Down ? j * K : 0;
+    for (int i = tid; i < K / 16; i += NT) ((uint4*)m.a)[i] = ((uint4*)(g.packed + input))[i];
+    if (tid < K / 32) m.sa[tid] = g.packed_scale[input / 32 + tid];
+    __syncthreads();
+    for (int i = 0; i < n; i += Chunk) {
+      const int nj = min(n - i, Chunk);
+      gemv<true>(c, nj, K / 32, [&](int x) {
+        const int rg = off + i + x, w = Down ? 1 : rg < INTER / 16 ? 0 : 2;
+        return rg_job(L.ex[w] + e * L.ex_w_bytes[w], L.ex_s[w] + e * L.ex_s_bytes[w],
+                      Down ? rg : rg % (INTER / 16), K / 32, true, m.a, m.sa);
+      }, m.out);
+      if (tid < nj * 16) {
+        int idx = (off + i) * 16 + tid;
+        if constexpr (Down) ((float*)g.score)[j * DIM + idx] = m.out[tid];
+        else (idx < INTER ? g.gate : g.up)[slot][idx % INTER] = f2b(m.out[tid]);
+      }
+      __syncthreads();
+    }
+    start += n;
+  }
+}
+
 DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
   const DecArgs& a = c.a;
   Smem& m = c.m;
@@ -826,7 +1002,9 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
   LAP(2);
   quant_vec(c, m.v, DIM, m.a, m.sa);
   LAP(3);
-  dots(c, (EXPERTS - b + nb - 1) / nb, [&](int i) { return L.gate + (size_t)(b + i * nb) * DIM; },
+  const int experts = a.draft ? MTP_EXPERTS : EXPERTS;
+  const int top = a.draft ? MTP_TOPK : TOPK;
+  dots(c, (experts - b + nb - 1) / nb, [&](int i) { return L.gate + (size_t)(b + i * nb) * DIM; },
        [&](int i, float v) { c.g.glog[b + i * nb] = v; });
   LAP(9);
   {
@@ -848,7 +1026,7 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
 
   // Phase 1: route, then both input products of the six experts
   const float* bias = a.tok == BOS ? L.gate_bias : L.gate_bias_other;
-  if (tid < EXPERTS) {
+  if (tid < experts) {
     float x = c.g.glog[tid], y = bias[tid];
     m.raw[tid] = gate_score(x), m.out[tid] = y;
   }
@@ -856,28 +1034,35 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
   LAP(21);
   int e[TOPK], ord[TOPK];
   float w[TOPK];
-  top6(c, e, w);
-  for (int i = 0; i < TOPK; ++i) {  // ascending expert order, as the reference sums them
+  route(c, e, w, experts, top);
+  for (int i = 0; i < top; ++i) {  // ascending expert order, as the reference sums them
     int k = 0;
-    for (int j = 0; j < TOPK; ++j) k += e[j] < e[i];
+    for (int j = 0; j < top; ++j) k += e[j] < e[i];
     ord[k] = i;
   }
   // Eight ranks own disjoint ranges of complete experts. Compact only after
   // routing so score normalization still covers all six winners.
-  int local = TOPK;
+  int local = top;
   if (a.tp == 8) {
     local = 0;
-    for (int i = 0; i < TOPK; ++i) {
+    for (int i = 0; i < top; ++i) {
       const int k = ord[i];
-      if (e[k] / (EXPERTS / 8) == a.rank) ord[local++] = k;
-      e[k] %= EXPERTS / 8;
+      if (e[k] / (experts / 8) == a.rank) ord[local++] = k;
+      e[k] %= experts / 8;
     }
   }
   const int width = a.tp == 8 ? INTER : il;
   const int rgx = width / 16, kbx = width / 32;
   __syncthreads();
   LAP(11);
-  if (b < nb - 1) {
+  const bool share = a.tp == 8 && gridDim.y >= 4;
+  if (share) {
+    if (!b && !tid) {
+      c.g.routed = local;
+      for (int i = 0; i < local; ++i) c.g.expert[i] = e[ord[i]], c.g.slot[i] = ord[i];
+    }
+    routed_tiles<false>(c, L, l, local);
+  } else if (b < nb - 1) {
     const int nb = c.nb - 1;
     const int all = 2 * local * rgx, n = (all - b + nb - 1) / nb;
     for (int j0 = 0; j0 < n; j0 += 8) {
@@ -894,7 +1079,7 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
   }
   LAP(12);
   if (b == nb - 1) mix_finish(c, L, 1);
-  barrier(c, l, 9);
+  if (share) grid_sync(c, l, 9); else barrier(c, l, 9);
   LAP(0);
 
   // Phase 2: activation and output product; one partial sum per GPU
@@ -926,7 +1111,30 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
   }
   __syncthreads();
   LAP(13);
-  {
+  if (share) {
+    // Preserve the shared expert activation while other CTAs process the
+    // routed streams. Its output is added after the ordered expert sum.
+    for (int i = tid; i < il / 16; i += NT)
+      ((uint4*)m.a)[(TOPK * INTER) / 16 + i] = ((uint4*)m.a)[local * INTER / 16 + i];
+    if (tid < ikb) m.sa[TOPK * INTER / 32 + tid] = m.sa[local * kbx + tid];
+    __syncthreads();
+    routed_tiles<true>(c, L, l, local);
+    grid_sync(c, l, 17);
+    for (int first = b; first < DIM / 16; first += nb * 16) {
+      const int n = min(16, (DIM / 16 - first + nb - 1) / nb);
+      gemv<false>(c, n, ikb, [&](int j) {
+        return rg_job(L.sh[1], L.sh_s[1], first + j * nb, ikb, false, m.a + TOPK * INTER, m.sa + TOPK * INTER / 32);
+      }, m.out);
+      if (tid < n * 16) {
+        const int i = (first + tid / 16 * nb) * 16 + tid % 16;
+        float sum = 0;
+        for (int j = 0; j < local; ++j) sum += ((const float*)c.g.score)[j * DIM + i];
+        m.out[tid] += sum;
+      }
+      exchange(c, 1, l, first, n);
+      __syncthreads();
+    }
+  } else {
     const int tiles = max(1, min(16, MAXP / max(1, local * ((kbx + 7) / 8))));
     for (int first = b; first < DIM / 16; first += nb * tiles) {
       const int n = min(tiles, (DIM / 16 - first + nb - 1) / nb);
@@ -953,6 +1161,48 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
   LAP(7);
   absorb(c, 1, 0);
   LAP(8);
+}
+
+// All rows share the same vocabulary shard. One warp projects sixteen
+// vocabulary rows against eight tokens at once, using the same K order
+// regardless of the batch size. Reuse the no-longer-live query buffer.
+DEV void project_head(Ctx& c) {
+  int t = blockIdx.y, rows = gridDim.y;
+  auto* first = &c.g - t;
+  auto sync = [&](int phase) {
+    __syncthreads();
+    if (!c.tid) {
+      __threadfence();
+      auto* p = &first->count[LAYERS][phase];
+      atomicAdd(p, 1u);
+      wait_for(c, p, c.nb * rows);
+      __threadfence();
+    }
+    __syncthreads();
+  };
+  for (int i = c.b * NT + c.tid; i < DIM; i += c.nb * NT) c.g.q[i] = f2b(c.m.v[i]);
+  sync(0);
+  const int r = c.tid % 32 / 4, q = c.tid % 4;
+  const int tile = (t * c.nb + c.b) * NW + c.tid / 32;
+  const int groups = c.a.vl / 16;
+  for (int job = tile; job < groups * ((rows + 7) / 8); job += c.nb * rows * NW) {
+    const int v = job % groups * 16, row = job / groups * 8;
+    const bf16* w = c.a.head + size_t(v + r) * DIM;
+    const bf16* x = first[min(row + r, rows - 1)].q;
+    float acc[4] = {};
+#pragma unroll 8
+    for (int k = q * 4; k < DIM; k += 16) {
+      uint2 lo = *(const uint2*)(w + k), hi = *(const uint2*)(w + 8 * DIM + k);
+      uint2 h = *(const uint2*)(x + k);
+      uint32_t a[4] = {lo.x, hi.x, lo.y, hi.y}, b[2] = {h.x, h.y};
+      mma_bf16(acc, a, b);
+    }
+    for (int j = 0; j < 4; ++j) {
+      int u = row + q * 2 + j % 2;
+      if (u < rows) c.a.logits[(u - t) * c.a.vl + v + r + j / 2 * 8] = acc[j];
+    }
+  }
+  sync(1);
 }
 
 // 128 registers is all a 512-thread block can have; the default for that width is half of it and spills.
@@ -985,6 +1235,14 @@ __global__ __maxnreg__(128) void decode_kernel(const __grid_constant__ StepArgs 
       engram(c, L, l);
       stream_norm(c, 0);
     }
+    if (a.hidden && l >= LAYERS - MTP) {
+      const int d = c.b * NT + tid;
+      for (int i = d; i < DIM; i += c.nb * NT) {
+        float sum = 0;
+        for (int k = 0; k < HC; ++k) sum += b2f(m.h[k][i]);
+        a.hidden[(l - (LAYERS - MTP)) * DIM + i] = f2b(sum / HC);
+      }
+    }
     attention_half(c, L, l, l == a.lb ? first : c.g.mix[1], sel);
     expert_half(c, L, l);
   }
@@ -993,11 +1251,11 @@ __global__ __maxnreg__(128) void decode_kernel(const __grid_constant__ StepArgs 
   __shared__ int bi[NW];
   float best = -INFINITY;
   int at = -1;
-  dots(c, (a.vl - c.b + c.nb - 1) / c.nb, [&](int i) { return a.head + (size_t)(c.b + i * c.nb) * DIM; },
-       [&](int i, float v) {
-         if (a.logits) a.logits[c.b + i * c.nb] = v;
-         if (v > best) best = v, at = c.b + i * c.nb;
-       });
+  project_head(c);
+  for (int i = c.b * NT + tid; i < a.vl; i += c.nb * NT) {
+    float v = a.logits[i];
+    if (v > best) best = v, at = i;
+  }
   auto take = [&](float u, int j) { if (j >= 0 && (u > best || (u == best && j < at))) best = u, at = j; };
   for (int o = 16; o; o >>= 1) take(__shfl_xor_sync(~0u, best, o), __shfl_xor_sync(~0u, at, o));
   if ((c.tid & 31) == 0) bv[c.tid >> 5] = best, bi[c.tid >> 5] = at;

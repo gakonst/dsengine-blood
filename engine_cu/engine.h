@@ -66,13 +66,18 @@ struct Rank {
   cudaStream_t s = nullptr;
   std::vector<void*> dev, host;
   size_t bytes = 0;
-  LayerW L[LAYERS];
+  LayerW L[LAYERS + MTP];
+  QW main_proj;
+  bf16 *main_norm = nullptr, *draft_norm = nullptr, *markov_embed = nullptr, *markov_head = nullptr;
+  bf16* hidden = nullptr;
+  uint8_t *main_q = nullptr, *main_s = nullptr;
+  float* shadow = nullptr;
   bf16 *embed = nullptr, *norm = nullptr, *head = nullptr;
   uint8_t *eng_w[2] = {}, *eng_s[2] = {};
   float2* rope[2] = {};  // 0: window-only layers, 1: layers with compressed KV
 
   // caches
-  bf16* win[LAYERS] = {};            // [seq][ring][HD]
+  bf16* win[LAYERS + MTP] = {};            // [seq][ring][HD]
   bf16 *comp[4] = {}, *keys[4] = {};  // [seq][clen][HD], [seq][clen][IDX_D]
   float* comp_state[4] = {};
   bf16* ckpt = nullptr;  // window copies: [seq][slot][layer][WIN][HD], see truncate.cu
@@ -197,7 +202,7 @@ struct Batch {
   std::vector<int> out_rows;  // rows whose logits are wanted
   std::vector<int64_t> erows[2];
   int max_visible[3] = {0, 0, 0};  // most compressed positions any token sees, by ratio
-  bool want_logits = false, decode = false;
+  bool want_logits = false, decode = false, draft = false;
 };
 
 }  // namespace ds
@@ -215,6 +220,12 @@ struct ds_engine {
   std::unique_ptr<ds::Workers> workers;
   unsigned dec_step = 0;
   bool fused = false, dead = false;
+  int drafts = 0;  // negative: adaptive
+  struct Prediction { int input, output, slot; };
+  std::vector<std::vector<Prediction>> queue;
+  void seed_draft(ds::Rank& R, const ds::Batch& b);
+  void speculate(ds::Batch& b, int* next, int count);
+  void checkpoint(const ds::Batch& b);
 
   void create(const ds_engine_config& c);
   ~ds_engine();

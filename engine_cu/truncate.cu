@@ -60,6 +60,10 @@ void ds_engine::alloc_ckpt(Rank& R) {
 // window before any position it passed is still in the ring when it has run.
 void ds_engine::run(Batch& b, int* best, float* logits) {
   run_batch(b, best, logits);
+  checkpoint(b);
+}
+
+void ds_engine::checkpoint(const Batch& b) {
   struct Save { int seq, slot, at; };
   std::vector<Save> saves;
   kept.resize(cfg.max_seqs);
@@ -70,7 +74,7 @@ void ds_engine::run(Batch& b, int* best, float* logits) {
     Kept& k = kept[seq];
     if (from == 0) k = {};               // a new sequence: nothing of the old one counts
     if (from < k.mark) k.mark = 0;       // rewritten below the copy
-    k.lo = std::max(k.lo, to - ring);    // these positions were just overwritten
+    k.lo = std::max(k.lo, to - ring + (drafts ? DRAFT : 0));    // these positions were just overwritten
     for (int c = from / CKPT_EVERY + 1; c * CKPT_EVERY <= to; ++c) saves.push_back({seq, c, c * CKPT_EVERY});
     if (to - from >= MARK_MIN) {
       k.mark = (to - 2) & ~1;            // the same prompt again needs its last tokens computed
@@ -86,6 +90,7 @@ void ds_engine::run(Batch& b, int* best, float* logits) {
 int ds_engine::truncate(int seq, int n) {
   auto& h = hist[seq];
   if (n >= (int)h.size()) return h.size();
+  queue[seq].clear();
   kept.resize(cfg.max_seqs);
   Kept& k = kept[seq];
   int at = n & ~1;

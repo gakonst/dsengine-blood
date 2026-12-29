@@ -32,10 +32,12 @@ enum {
 
 typedef struct ds_engine ds_engine;
 
+#define DS_ENGINE_NO_DRAFT 1u
+
 /* Zero-initialise, set struct_size and model_dir; every other zero means the default. */
 typedef struct ds_engine_config {
   uint32_t struct_size;      /* sizeof(ds_engine_config) */
-  uint32_t flags;            /* reserved, 0 */
+  uint32_t flags;            /* optional DS_ENGINE_NO_DRAFT */
   const char *model_dir;     /* directory holding config.json and *.safetensors */
   const char *token_map;     /* tables/token_map.bin; default: next to the library */
   int32_t gpus[8];           /* device ordinals, used when num_gpus > 0 */

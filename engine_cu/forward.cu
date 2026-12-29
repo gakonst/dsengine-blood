@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include "engine.h"
+#include "draft.h"
 #include "tables/engram_consts.h"
 
 using namespace ds;
@@ -155,6 +156,8 @@ void ds_engine::forward(Rank& R, const Batch& b) {
       }
 
     lap("engram");
+    // DSpark conditions on the incoming, not outgoing, residuals.
+    if (drafts && l >= LAYERS - MTP) draft_capture(R, m, l - (LAYERS - MTP));
     // Attention
     const int ratio = ratio_of(l), src = kv_src(l);
     const float2* rope = R.rope[ratio ? 1 : 0];
@@ -304,6 +307,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
     dump(R, "e" + std::to_string(l), R.ridx, (size_t)m * TOPK * 4);
   }
 
+  if (drafts) seed_draft(R, b);
   lap.print(m);
   const int no = b.out_rows.size();
   if (no) {
@@ -329,8 +333,9 @@ void ds_engine::setup_fused(Rank& R) {
   R.dec = R.alloc<DecShared>(rows);
   CK(cudaMemset(R.dec, 0, rows * sizeof(DecShared)));
   R.p_dec_best = R.pin<float>(DEC_NB_MAX), R.p_dec_best_i = R.pin<int>(DEC_NB_MAX);
-  std::vector<DecLayer> v(LAYERS);
-  for (int l = lb; l < le; ++l) {
+  const int layers = LAYERS + (drafts ? MTP : 0);
+  std::vector<DecLayer> v(layers);
+  for (int l = lb; l < le + (drafts ? MTP : 0); ++l) {
     const LayerW& L = R.L[l];
     DecLayer& d = v[l];
     d = {};
@@ -356,7 +361,7 @@ void ds_engine::setup_fused(Rank& R) {
         d.eng.part = (rows + sh.tp - 1) / sh.tp;
         for (int k = 0; k < sh.tp; ++k) d.eng.w[k] = ranks[k]->eng_w[i], d.eng.s[k] = ranks[k]->eng_s[i];
       }
-    d.ratio = ratio_of(l);
+    d.ratio = l < LAYERS ? ratio_of(l) : 0;
     d.rope = R.rope[d.ratio ? 1 : 0];
     d.win = R.win[l];
     if (d.ratio) {
@@ -364,8 +369,8 @@ void ds_engine::setup_fused(Rank& R) {
       d.comp = R.comp[k], d.keys = R.keys[k], d.comp_state = R.comp_state[k], d.clen = clen[k];
     }
   }
-  R.dec_layers = R.alloc<DecLayer>(LAYERS);
-  CK(cudaMemcpy(R.dec_layers, v.data(), LAYERS * sizeof(DecLayer), cudaMemcpyHostToDevice));
+  R.dec_layers = R.alloc<DecLayer>(layers);
+  CK(cudaMemcpy(R.dec_layers, v.data(), layers * sizeof(DecLayer), cudaMemcpyHostToDevice));
 }
 
 void ds_engine::forward_step(Rank& R, const Batch& b) {
@@ -373,24 +378,36 @@ void ds_engine::forward_step(Rank& R, const Batch& b) {
   const int rows = b.tok.size(), blocks = R.dec_blocks / rows;
   for (int t = 0; t < rows; ++t) {
     auto& a = args.row[t];
-    a.L = R.dec_layers;
+    a.L = R.dec_layers + (b.draft ? LAYERS : 0);
+    a.draft = b.draft;
+    int first = t, end = t + 1;
+    while (first && b.st[first - 1].seq == b.st[t].seq) --first;
+    while (end < rows && b.st[end].seq == b.st[t].seq) ++end;
+    a.offset = t - first;
+    a.group = end - first;
+    if (drafts && !b.draft) {
+      a.hidden = R.hidden + size_t(t) * MTP * DIM;
+      if (a.offset) a.shadow = R.shadow + ((size_t)b.st[t].seq * DRAFT + a.offset - 1) * 3 * 2 * HD;
+    }
     for (int k = 0; k < sh.tp; ++k) a.peer[k] = ranks[k]->dec + t;
     a.embed = R.embed, a.norm = R.norm, a.head = R.head;
-    if (!cfg.no_engram)
+    if (!cfg.no_engram && !b.draft)
       for (int i = 0; i < 2; ++i) std::copy_n(b.erows[i].data() + t * ENG_COLS, ENG_COLS, a.erows[i]);
     a.best = R.p_dec_best + t * blocks, a.best_i = R.p_dec_best_i + t * blocks;
     a.cand_words = (clen[3] / CAND_SIZE + 31) / 32;
     a.idx_scores = R.scores + size_t(t) * pad8(cfg.max_seq_len);
     a.idx_cand = R.cand + size_t(t) * (a.cand_words + 1);
-    a.logits = b.want_logits ? R.logits + size_t(t) * sh.vl : nullptr;
+    a.logits = R.logits + size_t(t) * sh.vl;
     a.rank = R.r, a.tp = sh.tp, a.hl = sh.hl, a.gl = sh.gl, a.il = sh.il, a.vl = sh.vl;
     a.ring = ring, a.lb = lb, a.le = le;
+    if (b.draft) a.norm = R.draft_norm, a.lb = 0, a.le = MTP;
     a.tok = b.tok[t], a.seq = b.st[t].seq, a.pos = b.st[t].pos, a.blocks = blocks, a.step = dec_step;
   }
 #ifdef DS_PROFILE
   CK(cudaMemset(R.dec->lap, 0, sizeof R.dec->lap));
 #endif
   decode_step(args, rows, R.s);
+  if (drafts && !b.draft) seed_draft(R, b);
   if (b.want_logits) CK(cudaMemcpyAsync(R.p_logits, R.logits, (size_t)rows * sh.vl * 4, cudaMemcpyDeviceToHost, R.s));
   CK(cudaStreamSynchronize(R.s));
 #ifdef DS_PROFILE
@@ -515,7 +532,13 @@ static std::vector<float2> rope_table(int n, bool yarn) {
 
 void ds_engine::alloc_buffers(Rank& R) {
   const size_t m = max_m, sl = max_slots, q = cfg.max_seqs, il = sh.expert_width();
-  for (int l = lb; l < le; ++l) R.win[l] = R.alloc<bf16>(q * ring * HD);
+  if (drafts) {
+    R.hidden = R.alloc<bf16>(m * MTP * DIM);
+    R.main_q = R.alloc<uint8_t>(m * MTP * DIM);
+    R.main_s = R.alloc<uint8_t>(m * MTP * DIM / 32);
+    R.shadow = R.alloc<float>(q * DRAFT * 3 * 2 * HD);
+  }
+  for (int l = lb; l < le + (drafts ? MTP : 0); ++l) R.win[l] = R.alloc<bf16>(q * ring * HD);
   for (int i = 0; i < 4; ++i) {
     if (KV_SRC[i] < lb || KV_SRC[i] >= le) continue;
     R.comp[i] = R.alloc<bf16>(q * clen[i] * HD);
@@ -523,7 +546,7 @@ void ds_engine::alloc_buffers(Rank& R) {
     R.comp_state[i] = R.alloc<float>(q * 2 * HD);
   }
   for (int i = 0; i < 2; ++i) {
-    auto t = rope_table(cfg.max_seq_len, i);
+    auto t = rope_table(cfg.max_seq_len + DRAFT, i);
     R.rope[i] = R.alloc<float2>(t.size());
     CK(cudaMemcpy(R.rope[i], t.data(), t.size() * sizeof(float2), cudaMemcpyHostToDevice));
   }
@@ -588,10 +611,16 @@ void ds_engine::create(const ds_engine_config& c) {
   sh = Shape(cfg.num_gpus);
   lb = cfg.layer_begin, le = cfg.layer_end;
   if (lb > 2 && kv_src(lb) >= 0 && KV_SRC[kv_src(lb)] != lb) throw std::invalid_argument("layer_begin must own its compressed KV");
-  max_m = cfg.max_batch_tokens;
+  if (sh.tp > 1 && !lb && le == LAYERS && !getenv("DS_NO_FUSED") && !(cfg.flags & DS_ENGINE_NO_DRAFT)) {
+    const char* env = getenv("DS_DRAFTS");
+    drafts = env ? std::clamp(atoi(env), 0, DRAFT) : -1;
+  }
+  queue.resize(cfg.max_seqs);
+  max_m = std::max(cfg.max_batch_tokens, drafts ? STEP_MAX : 1);
   max_slots = max_m * TOPK + 7 * EXPERTS;
-  max_out = cfg.max_seqs;
+  max_out = std::max(cfg.max_seqs, drafts ? STEP_MAX : 1);
   for (ring = 256; ring < max_m + WIN; ring *= 2) {}
+  if (drafts) ring += DRAFT;  // speculative writes must not evict a committed window
   for (int i = 0; i < 4; ++i) clen[i] = cfg.max_seq_len / ratio_of(KV_SRC[i]);
 
   if (c.token_map) token_map_path = c.token_map;
@@ -622,7 +651,8 @@ void ds_engine::create(const ds_engine_config& c) {
         CK(cudaDeviceCanAccessPeer(&ok, R.gpu, P->gpu));
         if (!ok) throw std::runtime_error("GPUs cannot access each other's memory");
         cudaError_t e = cudaDeviceEnablePeerAccess(P->gpu, 0);
-        if (e != cudaErrorPeerAccessAlreadyEnabled) CK(e);
+        if (e == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        else CK(e);
       }
     CK(cudaStreamCreateWithFlags(&R.s, cudaStreamNonBlocking));
   });
@@ -693,6 +723,7 @@ int32_t ds_engine_prefill(ds_engine* e, int32_t seq, const int32_t* tokens, int3
       if (tokens[i] < 0 || tokens[i] >= VOCAB) return bad(e, DS_ENGINE_ERR_ARG, "token id out of range");
     const int p0 = e->hist[seq].size();
     if (n > e->cfg.max_seq_len - p0) return bad(e, DS_ENGINE_ERR_CAPACITY, "sequence too long");
+    e->queue[seq].clear();
     const double t0 = now();
     for (int i = 0; i < n; i += e->max_m) {
       Batch b;
@@ -729,7 +760,12 @@ int32_t ds_engine_decode_step(ds_engine* e, int32_t n, const int32_t* seqs, cons
     }
     b.want_logits = logits != nullptr;
     const double t0 = now();
-    e->run(b, next, logits);
+    const int count = e->drafts < 0 ? (n == 1 ? DRAFT : n == 2 ? 3 : 0) : e->drafts;
+    if (count && !logits) e->speculate(b, next, count);
+    else {
+      for (auto st : b.st) e->queue[st.seq].clear();
+      e->run(b, next, logits);
+    }
     e->stats.decode_seconds += now() - t0;
     e->stats.decode_tokens += n;
     return DS_ENGINE_OK;
@@ -742,6 +778,7 @@ int32_t ds_engine_seq_len(const ds_engine* e, int32_t seq) {
 int32_t ds_engine_seq_reset(ds_engine* e, int32_t seq) {
   if (!e || seq < 0 || seq >= e->cfg.max_seqs) return DS_ENGINE_ERR_ARG;
   e->hist[seq].clear();
+  e->queue[seq].clear();
   return DS_ENGINE_OK;
 }
 void ds_engine_get_stats(const ds_engine* e, ds_engine_stats* out) { if (e && out) *out = e->stats; }
