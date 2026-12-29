@@ -37,9 +37,10 @@ void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt,
 template <int HG>
 struct AttnSmem {
   bf16 qs[HG * 16][HD + 8];
-  bf16 kv[64][HD + 8];
+  bf16 kv[2][64][HD + 8];
   float sc[HG * 16][64 + 8];
-  bool ok[64];
+  bool ok[2][64];
+  uint64_t ready[2];
 };
 template <int HG>
 __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
@@ -47,9 +48,7 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   extern __shared__ __align__(16) char smem[];
   auto& sh = *(AttnSmem<HG>*)smem;
   auto& qs = sh.qs;
-  auto& kv = sh.kv;
   auto& sc = sh.sc;
-  auto& ok = sh.ok;
   const int t = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
   const int lane = tid & 31, warp = (tid >> 5) & 3, hg = tid >> 7, r = lane >> 2, q = lane & 3;
   const SeqTok st = a.st[t];
@@ -76,33 +75,56 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   float acc[16][4], mx[2] = {-1e30f, -1e30f}, sum[2] = {0, 0};
   for (auto& x : acc) x[0] = x[1] = x[2] = x[3] = 0;
 
-  for (int blk = 0; blk < blocks; ++blk) {
-    for (int i = tid; i < B * HD / 8; i += nt) {
-      int j = i / (HD / 8), n = blk * B + j;
-      const bf16* src = nullptr;
-      if (n < nwin) {
-        src = win + (size_t)((st.pos - nwin + 1 + n) % a.ring) * HD;
-      } else if (n - nwin < ncomp) {
-        int c = a.topk ? a.topk[(size_t)t * IDX_TOPK + n - nwin] : n - nwin;
-        if (c >= 0) src = comp + (size_t)c * HD;
-      }
-      ((uint4*)kv[j])[i % (HD / 8)] = src ? ((const uint4*)src)[i % (HD / 8)] : uint4{0, 0, 0, 0};
-      if (i % (HD / 8) == 0) ok[j] = src != nullptr;
+  // One bulk transaction per gathered KV row. Each lane arrives on
+  // its stage's barrier with the exact byte count of its own transaction.
+  if (tid < 2) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 64;" ::
+                 "r"(uint32_t(__cvta_generic_to_shared(&sh.ready[tid]))) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+  auto prefetch = [&](int blk) {
+    if (tid >= B) return;
+    const int stage = blk & 1, n = blk * B + tid;
+    const bf16* src = nullptr;
+    if (n < nwin) {
+      src = win + (size_t)((st.pos - nwin + 1 + n) % a.ring) * HD;
+    } else if (n - nwin < ncomp) {
+      int c = a.topk ? a.topk[(size_t)t * IDX_TOPK + n - nwin] : n - nwin;
+      if (c >= 0) src = comp + (size_t)c * HD;
     }
-    __syncthreads();
+    sh.ok[stage][tid] = src != nullptr;
+    if (!src) src = win + (size_t)(st.pos % a.ring) * HD;
+    uint32_t bar = __cvta_generic_to_shared(&sh.ready[stage]);
+    uint32_t dst = __cvta_generic_to_shared(sh.kv[stage][tid]);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 1024;\n"
+                 "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%1], [%2], 1024, [%0];"
+                 :: "r"(bar), "r"(dst), "l"(src) : "memory");
+  };
+  prefetch(0);
+  for (int blk = 0; blk < blocks; ++blk) {
+    if (blk + 1 < blocks) prefetch(blk + 1);
+    auto& kv = sh.kv[blk & 1];
+    auto& ok = sh.ok[blk & 1];
+    uint32_t bar = __cvta_generic_to_shared(&sh.ready[blk & 1]), done;
+    do {
+      asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;"
+                   "selp.u32 %0, 1, 0, p; }"
+                   : "=r"(done) : "r"(bar), "r"((blk >> 1) & 1) : "memory");
+    } while (!done);
     {
-      const bf16(*qh)[HD + 8] = qs + hg * 16;
       float c[2][4] = {};
-      for (int k = 0; k < HD; k += 16) {
-        const int k0 = k + q * 2, k1 = k0 + 8;
-        uint32_t fa[4] = {*(const uint32_t*)&qh[r][k0], *(const uint32_t*)&qh[r + 8][k0],
-                          *(const uint32_t*)&qh[r][k1], *(const uint32_t*)&qh[r + 8][k1]};
 #pragma unroll
-        for (int u = 0; u < 2; ++u) {
-          const bf16* v = kv[(warp * 2 + u) * 8 + r];
-          uint32_t fb[2] = {*(const uint32_t*)&v[k0], *(const uint32_t*)&v[k1]};
-          mma_bf16(c[u], fa, fb);
-        }
+      for (int k = 0; k < HD; k += 16) {
+        uint32_t fa[4], fb[4];
+        auto* qa = &qs[hg * 16 + lane % 16][k + lane / 16 * 8];
+        auto* kb = &kv[warp * 16 + lane % 8 + lane / 16 * 8][k + (lane / 8 % 2) * 8];
+        asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(fa[0]), "=r"(fa[1]), "=r"(fa[2]), "=r"(fa[3]) : "r"(uint32_t(__cvta_generic_to_shared(qa))));
+        asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(fb[0]), "=r"(fb[1]), "=r"(fb[2]), "=r"(fb[3]) : "r"(uint32_t(__cvta_generic_to_shared(kb))));
+        mma_bf16(c[0], fa, fb);
+        mma_bf16(c[1], fa, fb + 2);
       }
       for (int u = 0; u < 2; ++u)
         for (int i = 0; i < 4; ++i) {
