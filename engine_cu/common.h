@@ -179,7 +179,7 @@ DEV void norm_buf(float* buf, float* red, int k, float ss, const bf16* w) {
 
 // ---- launchers ----
 struct SeqTok {  // one input token
-  int seq, pos;
+  int seq, pos, offset = 0;  // offset within a speculative group, -1 for read-only padding
 };
 struct RopeTab {
   const float2* t;  // [pos][32] (cos, sin)
@@ -190,14 +190,14 @@ void mm_run(bool fp4, bool f32_out, const MMJob* host_jobs, int njobs, MMJob* de
 void mm_dense(bool f32_out, const MMJob& j, cudaStream_t s);
 void quant_rows(const bf16* x, int m, int k, uint8_t* a, uint8_t* sa, cudaStream_t s);
 void fmm_bf16(const bf16* x, int m, int k, const bf16* w, int n, float* out, bool round, cudaStream_t s);
-void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix, cudaStream_t s);
+void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix, float* partial, cudaStream_t s);
 void hc_pre_norm(const bf16* h, const float* pre, int stride, int m, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa,
                  cudaStream_t s);
 void hc_post(bf16* h, const float* mix, const bf16* y, int m, cudaStream_t s);
 void norm_quant(const bf16* in, int m, int k, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa, cudaStream_t s);
 void all_reduce(const float* const* parts, int tp, bf16* y, size_t n, cudaStream_t s);
 void embed_tokens(const bf16* table, const int* tok, int m, bf16* h, float* mix, cudaStream_t s);
-void argmax_rows(const float* logits, int m, int n, float* best, int* idx, cudaStream_t s);
+void argmax_rows(const float* logits, int m, int n, float* best, int* idx, cudaStream_t s, int stride = 1);
 
 void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt, bf16* win, int ring, cudaStream_t s);
 struct AttnArgs {
@@ -210,6 +210,7 @@ struct AttnArgs {
   const float2* rope;
   uint8_t *a, *sa;     // [group * m + t][...]: quantised output per output group
   int m, hl, ring, clen, ratio;
+  const bf16* noise = nullptr;  // temporary MTP positions outside the committed ring
 };
 void attention(const AttnArgs& a, cudaStream_t s);
 struct CompArgs {
@@ -220,6 +221,7 @@ struct CompArgs {
   float* state;  // [seq][2][HD]
   bf16 *comp, *keys;
   int m, clen, ratio;
+  float* shadow = nullptr;  // provisional compression state for this layer
 };
 void compress(const CompArgs& c, cudaStream_t s);
 struct IndexArgs {
@@ -237,7 +239,7 @@ void index_topk(const IndexArgs& a, cudaStream_t s);
 
 // Tokens other than BOS use bias_other.
 void gate_topk(const float* logits, const float* bias, const float* bias_other, const int* tok, int m, int* idx,
-               float* wt, cudaStream_t s);
+               float* wt, cudaStream_t s, bool draft = false);
 void swiglu_quant(const bf16* gate, const bf16* up, const float* wt, const int* wsel, int rows, int n, uint8_t* a,
                   uint8_t* sa, cudaStream_t s);
 void moe_sum(const float* exp_out, const int* tokslot, const float* shared, int m, float* y, cudaStream_t s);

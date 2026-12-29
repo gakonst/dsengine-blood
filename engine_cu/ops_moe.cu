@@ -1,28 +1,34 @@
 // Mixture-of-experts routing, activation and the final per-token sum.
 #include "select.h"
+#include "step.h"
 
 namespace ds {
 
 // Top-6 experts per token by sqrt(softplus(logit)) + bias; weights come from the unbiased scores.
 // idx[t][6] is in descending score order.
+template<int E, int K>
 __global__ void gate_kernel(const float* logits, const float* bias, const float* bias_other, const int* tok, int* idx,
                             float* wt) {
-  __shared__ float sc[EXPERTS];
+  __shared__ float sc[E];
   const size_t t = blockIdx.x;
   if (tok[t] != BOS) bias = bias_other;
-  for (int i = threadIdx.x; i < EXPERTS; i += blockDim.x) sc[i] = gate_score(logits[t * EXPERTS + i]);
+  for (int i = threadIdx.x; i < E; i += blockDim.x) sc[i] = gate_score(logits[t * E + i]);
   __syncthreads();
   float w[TOPK];
   int e[TOPK];
-  warp_top6(sc, bias, e, w);
+  warp_top6<E, K>(sc, bias, e, w);
   if (threadIdx.x < TOPK) {
-    idx[t * TOPK + threadIdx.x] = e[threadIdx.x];
-    wt[t * TOPK + threadIdx.x] = w[threadIdx.x];
+    // The route planner uses six unique IDs per token. Pad the MTP
+    // triplet with distinct non-local IDs outside the 128 real experts.
+    const int j = threadIdx.x;
+    idx[t * TOPK + j] = j < K ? e[j] : E + j - K;
+    wt[t * TOPK + j] = j < K ? w[j] : 0.f;
   }
 }
 void gate_topk(const float* logits, const float* bias, const float* bias_other, const int* tok, int m, int* idx,
-               float* wt, cudaStream_t s) {
-  gate_kernel<<<m, 32, 0, s>>>(logits, bias, bias_other, tok, idx, wt);
+               float* wt, cudaStream_t s, bool draft) {
+  if (draft) gate_kernel<MTP_EXPERTS, MTP_TOPK><<<m, 32, 0, s>>>(logits, bias, bias_other, tok, idx, wt);
+  else gate_kernel<EXPERTS, TOPK><<<m, 32, 0, s>>>(logits, bias, bias_other, tok, idx, wt);
   DS_LAUNCHED();
 }
 

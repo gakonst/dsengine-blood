@@ -202,48 +202,58 @@ void fmm_bf16(const bf16* x, int m, int k, const bf16* w, int n, float* out, boo
 
 // ---- hyper-connections ----
 // mix[t] = pre[4], post[4], comb[4][4]
-// Reuse each 24 x 20480 projection weight across four tokens. Each
-// token keeps the same lane reduction and per-lane accumulation order.
-template <int Rows>
-__global__ void hc_mix_kernel(const bf16* h, int rows, const float* fn, const float* base, const float* scale, float* mix) {
-  constexpr int K = HC * DIM;
-  __shared__ float logits[Rows][MIX], inv[Rows];
-  const int t = blockIdx.x * Rows;
+// Divide the long dot across CTAs even for a single row. Use the same
+// reduction tree for every batch size, including the last prefill chunk.
+constexpr int HC_SPLITS = 16;
+template<int Rows>
+__global__ void hc_partial(const bf16* h, int rows, const float* fn, float* partial) {
+  constexpr int K = HC * DIM, Span = K / (4 * HC_SPLITS);
+  const int t = blockIdx.x * Rows, split = blockIdx.y;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   float acc[Rows][3] = {}, ss[Rows] = {};
-#pragma unroll 2
-  for (int i = lane; i < K / 4; i += 32) {
+#pragma unroll
+  for (int j = 0; j < Span; j += 32) {
+    int i = split * Span + j + lane;
     float4 w[3];
     for (int r = 0; r < 3; ++r) w[r] = ((const float4*)(fn + (size_t)(warp * 3 + r) * K))[i];
 #pragma unroll
-    for (int j = 0; j < Rows; ++j) {
-      const bf16* x = h + (size_t)min(t + j, rows - 1) * K;
+    for (int n = 0; n < Rows; ++n) {
+      const bf16* x = h + (size_t)min(t + n, rows - 1) * K;
       uint2 u = ((const uint2*)x)[i];
       float v[4] = {lo_f(u.x), hi_f(u.x), lo_f(u.y), hi_f(u.y)};
       for (int r = 0; r < 3; ++r)
-        acc[j][r] += v[0] * w[r].x + v[1] * w[r].y + v[2] * w[r].z + v[3] * w[r].w;
-      if (warp == 0) ss[j] += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+        acc[n][r] += v[0] * w[r].x + v[1] * w[r].y + v[2] * w[r].z + v[3] * w[r].w;
+      if (warp == 0) ss[n] += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
     }
   }
 #pragma unroll
-  for (int j = 0; j < Rows; ++j) {
+  for (int n = 0; n < Rows; ++n) {
     for (int o = 16; o; o >>= 1) {
-      for (int r = 0; r < 3; ++r) acc[j][r] += __shfl_down_sync(~0u, acc[j][r], o);
-      ss[j] += __shfl_down_sync(~0u, ss[j], o);
+      for (int r = 0; r < 3; ++r) acc[n][r] += __shfl_down_sync(~0u, acc[n][r], o);
+      ss[n] += __shfl_down_sync(~0u, ss[n], o);
     }
-    if (lane == 0)
-      for (int r = 0; r < 3; ++r) logits[j][warp * 3 + r] = acc[j][r];
-    if (threadIdx.x == 0) inv[j] = rsqrtf(ss[j] / K + NORM_EPS);
+    if (lane == 0 && t + n < rows) {
+      float* p = partial + ((size_t)(t + n) * HC_SPLITS + split) * 32;
+      for (int r = 0; r < 3; ++r) p[warp * 3 + r] = acc[n][r];
+      if (!warp) p[MIX] = ss[n];
+    }
   }
-  __syncthreads();
-  if (warp >= Rows || t + warp >= rows) return;
-  const float* raw = logits[warp];
-  float* out = mix + (size_t)(t + warp) * MIX;
-  if (lane < 4) out[lane] = 1.f / (1.f + expf(-(raw[lane] * inv[warp] * scale[0] + base[lane]))) + HC_EPS;
-  else if (lane < 8) out[lane] = 2.f / (1.f + expf(-(raw[lane] * inv[warp] * scale[1] + base[lane])));
+}
+
+__global__ void hc_finish(const float* partial, const float* base, const float* scale, float* mix) {
+  const int lane = threadIdx.x, t = blockIdx.x;
+  float v = 0;
+#pragma unroll
+  for (int i = 0; i < HC_SPLITS; ++i)
+    if (lane <= MIX) v += partial[((size_t)t * HC_SPLITS + i) * 32 + lane];
+  float inv = rsqrtf(__shfl_sync(~0u, v, MIX) / (HC * DIM) + NORM_EPS);
+  float* out = mix + (size_t)t * MIX;
+  float comb = __shfl_sync(~0u, v, 8 + (lane & 15));
+  if (lane < 4) out[lane] = 1.f / (1.f + expf(-(v * inv * scale[0] + base[lane]))) + HC_EPS;
+  else if (lane < 8) out[lane] = 2.f / (1.f + expf(-(v * inv * scale[1] + base[lane])));
   // comb: lane = row * 4 + col, over 16 lanes (the upper 16 mirror them)
   int e = lane & 15;
-  float c = raw[8 + e] * inv[warp] * scale[2] + base[8 + e];
+  float c = comb * inv * scale[2] + base[8 + e];
   auto rsum = [](float v) { v += __shfl_xor_sync(~0u, v, 1); return v + __shfl_xor_sync(~0u, v, 2); };
   auto csum = [](float v) { v += __shfl_xor_sync(~0u, v, 4); return v + __shfl_xor_sync(~0u, v, 8); };
   float m = fmaxf(c, __shfl_xor_sync(~0u, c, 1));
@@ -257,9 +267,12 @@ __global__ void hc_mix_kernel(const bf16* h, int rows, const float* fn, const fl
   }
   if (lane < 16) out[8 + e] = c;
 }
-void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix, cudaStream_t s) {
-  if (m >= 512) hc_mix_kernel<4><<<(m + 3) / 4, 256, 0, s>>>(h, m, fn, base, scale, mix);
-  else hc_mix_kernel<1><<<m, 256, 0, s>>>(h, m, fn, base, scale, mix);
+void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix,
+            float* partial, cudaStream_t s) {
+  static_assert(HC_SPLITS * 32 <= DIM);
+  if (m >= 32) hc_partial<4><<<dim3((m + 3) / 4, HC_SPLITS), 256, 0, s>>>(h, m, fn, partial);
+  else hc_partial<1><<<dim3(m, HC_SPLITS), 256, 0, s>>>(h, m, fn, partial);
+  hc_finish<<<m, 32, 0, s>>>(partial, base, scale, mix);
   DS_LAUNCHED();
 }
 
@@ -404,12 +417,12 @@ void embed_tokens(const bf16* table, const int* tok, int m, bf16* h, float* mix,
   DS_LAUNCHED();
 }
 
-__global__ void argmax_kernel(const float* logits, int n, float* best, int* idx) {
+__global__ void argmax_kernel(const float* logits, int n, float* best, int* idx, int stride) {
   __shared__ float bv[8];
   __shared__ int bi[8];
   float v = -INFINITY;
   int at = -1;
-  const float* row = logits + (size_t)blockIdx.x * n;
+  const float* row = logits + (size_t)blockIdx.x * n * stride;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
     if (row[i] > v) v = row[i], at = i;
   auto take = [&](float u, int j) { if (u > v || (u == v && j >= 0 && (at < 0 || j < at))) v = u, at = j; };
@@ -421,8 +434,8 @@ __global__ void argmax_kernel(const float* logits, int n, float* best, int* idx)
   best[blockIdx.x] = v;
   idx[blockIdx.x] = at;
 }
-void argmax_rows(const float* logits, int m, int n, float* best, int* idx, cudaStream_t s) {
-  argmax_kernel<<<m, 256, 0, s>>>(logits, n, best, idx);
+void argmax_rows(const float* logits, int m, int n, float* best, int* idx, cudaStream_t s, int stride) {
+  argmax_kernel<<<m, 256, 0, s>>>(logits, n, best, idx, stride);
   DS_LAUNCHED();
 }
 

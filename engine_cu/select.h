@@ -8,13 +8,14 @@ DEV float gate_score(float logit) { return sqrtf(log1pf(expf(-fabsf(logit))) + f
 
 // One warp: the six experts with the largest score + bias, best first, and their final weights.
 // Ties go to the lower expert id.
+template<int E = EXPERTS, int K = TOPK>
 DEV void warp_top6(const float* sc, const float* bias, int* e, float* w) {
   float sum = 0;
-  uint32_t used[EXPERTS / 32] = {};
-  for (int k = 0; k < TOPK; ++k) {
+  uint32_t used[E / 32] = {};
+  for (int k = 0; k < K; ++k) {
     float v = -INFINITY;
-    int at = EXPERTS;
-    for (int i = threadIdx.x & 31; i < EXPERTS; i += 32) {
+    int at = E;
+    for (int i = threadIdx.x & 31; i < E; i += 32) {
       float u = sc[i] + bias[i];
       if (!((used[i >> 5] >> (i & 31)) & 1) && u > v) v = u, at = i;
     }
@@ -28,7 +29,7 @@ DEV void warp_top6(const float* sc, const float* bias, int* e, float* w) {
     w[k] = sc[at];
     sum += w[k];
   }
-  for (int k = 0; k < TOPK; ++k) w[k] = w[k] / (sum + 1e-20f) * ROUTE_SCALE;
+  for (int k = 0; k < K; ++k) w[k] = w[k] / (sum + 1e-20f) * ROUTE_SCALE;
 }
 
 DEV uint32_t order_key(float v) {

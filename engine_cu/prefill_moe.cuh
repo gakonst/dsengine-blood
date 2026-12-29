@@ -291,7 +291,8 @@ void init_experts(Rank& R, int m, int il) {
   CK(cudaDeviceGetAttribute(&a.sms, cudaDevAttrMultiProcessorCount, R.gpu));
   int kp = (il + 127) & ~127;
   size_t rows = (size_t)m * TOPK;
-  size_t tiles = EXPERTS + rows / 64 + 1;
+  // The 16-column path only handles batches up to 256 rows.
+  size_t tiles = EXPERTS + std::max(std::min<size_t>(rows, 256 * TOPK) / 16, rows / 64) + 1;
   a.rank = R.alloc<int>(rows);
   a.block_off = R.alloc<int>((m + 127) / 128 * EXPERTS);
   a.expert_off = R.alloc<int>(EXPERTS + 1);
@@ -313,7 +314,10 @@ template <int N> void run_grouped(Rank& R, const LayerW& L, int m, int il) {
   auto& b = *R.experts;
   MoeArgs a{};
   a.T = m; a.N = N;
-  a.first = R.first_expert; a.end = a.first + R.local_experts;
+  const int experts = &L >= R.L + LAYERS ? MTP_EXPERTS : EXPERTS;
+  const int local = R.local_experts * experts / EXPERTS;
+  a.first = R.r * local % experts;
+  a.end = a.first + local;
   a.ids = R.ridx; a.w = R.rwt; a.x8 = R.a1; a.x8_sf = R.sa1;
   a.xr = b.xr; a.xr_sf = b.xr_sf; a.h = b.h; a.h_sf = b.h_sf;
   a.row_w = b.row_w; a.tokslot = R.tokslot; a.d2 = R.ex;
@@ -336,7 +340,8 @@ template <int N> void run_grouped(Rank& R, const LayerW& L, int m, int il) {
   DS_LAUNCHED();
 }
 void grouped_experts(Rank& R, const LayerW& L, int m, int il) {
-  if (m < 2048) run_grouped<64>(R, L, m, il);
+  if (m <= 256) run_grouped<16>(R, L, m, il);
+  else if (m < 2048) run_grouped<64>(R, L, m, il);
   else run_grouped<128>(R, L, m, il);
 }
 }  // namespace ds
