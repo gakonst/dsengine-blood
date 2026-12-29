@@ -483,7 +483,10 @@ priv fn library_loop(
         let commands: Vec<Command> = []
         let _ = inbox.drain(mut commands)
         if commands.is_empty() && g.is_idle() {
-            if inbox.recv_timeout(IDLE_WAIT_NS) is .Ok(cmd) { commands.push(move cmd) } else { continue }
+            if inbox.recv_timeout(IDLE_WAIT_NS) is .Ok(cmd) {
+                commands.push(move cmd)
+                let _ = inbox.drain(mut commands)
+            } else { continue }
         }
         for cmd in move commands {
             match move cmd {
@@ -578,7 +581,9 @@ priv linear struct Front { server: http.BoundServer, signals: std.sys.SignalWatc
 priv fn open_front(port: u16) -> (Front, http.ServerHandle) needs { std.sys.Net, std.sys.Signals } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     errdefer { signals.close() ?? () }
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, config: http.Config { max_body: MAX_BODY_BYTES } })?
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+        port, max_conns: MAX_FLIGHTS, config: http.Config { max_body: MAX_BODY_BYTES, queue_at_cap: true },
+    })?
     (Front { server, signals }, handle)
 }
 

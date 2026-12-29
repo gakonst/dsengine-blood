@@ -20,6 +20,7 @@ PROVIDERS_REF = [
     ("TIC.xyz (direct, c=8)", 332, None, "unknown"),
     ("Together", 263, 0.57, "$0.24 / $0.96"),
     ("TIC.xyz (direct, c=32)", 232, None, "unknown"),
+    ("Resin (8x B300 synth, c=64)", 204, None, "13,088 agg"),
     ("DeepSeek API", 181, 0.92, "$0.15 / $0.60"),
 ]
 
@@ -30,7 +31,24 @@ TIC_REF = {
     "c32": 232.0,
     "cache_hit_pct": 39.0,
     "particle_solo": 552.0,
+    "resin_c64_per_user": 204.0,
+    "resin_c64_agg": 13088.0,
 }
+
+CODE_CONTINUATION_PROMPT = """// High-throughput lock-free ring buffer for batched KV-cache page allocation.
+// Supports concurrent producers and single-consumer page reclamation with power-of-two capacity.
+#include <atomic>
+#include <cstdint>
+#include <vector>
+
+template <typename T>
+class PageRingBuffer {
+public:
+    explicit PageRingBuffer(size_t capacity_pow2)
+        : mask_(capacity_pow2 - 1), buf_(capacity_pow2) {}
+
+    bool try_push(const T& item) {
+"""
 
 
 def make_payload(endpoint, model, prompt, max_tokens):
@@ -54,7 +72,7 @@ def make_payload(endpoint, model, prompt, max_tokens):
     }
 
 
-def sse_request(base_url, endpoint, payload, timeout=180):
+def sse_request(base_url, endpoint, payload, timeout=300):
     url = base_url.rstrip("/") + endpoint
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -202,22 +220,7 @@ def run_correctness(base_url, model):
     return results
 
 
-def run_concurrency_wave(base_url, endpoint, model, prompt_tokens, max_tokens, conc, repeat_same=False, nonce="run0"):
-    prompts = []
-    for i in range(conc):
-        variant = 0 if repeat_same else i
-        if prompt_tokens <= 64:
-            prompts.append(f"[{nonce}] Write a concise technical explanation of CUDA tensor memory (variant {variant}).")
-        else:
-            prompts.append(make_haystack(prompt_tokens, str(700000 + variant), nonce=nonce))
-    t0 = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=conc) as pool:
-        futs = [
-            pool.submit(sse_request, base_url, endpoint, make_payload(endpoint, model, p, max_tokens))
-            for p in prompts
-        ]
-        res = [f.result() for f in futs]
-    wall = time.perf_counter() - t0
+def summarize_wave(endpoint, prompt_tokens, max_tokens, conc, repeat_same, res, wall):
     ok_res = [r for r in res if r["ok"] and r["tokens"] > 0]
     total_toks = sum(r["tokens"] for r in ok_res)
     total_prompt = sum(r["prompt_tokens"] for r in ok_res)
@@ -253,11 +256,47 @@ def run_concurrency_wave(base_url, endpoint, model, prompt_tokens, max_tokens, c
     }
 
 
-def print_comparison_table(waves, node_hourly_usd):
+def run_solo_code_continuation(base_url, model, max_tokens=256):
+    payload = make_payload("/completions", model, CODE_CONTINUATION_PROMPT, max_tokens)
+    t0 = time.perf_counter()
+    res = [sse_request(base_url, "/completions", payload)]
+    wall = time.perf_counter() - t0
+    w = summarize_wave("/completions", 96, max_tokens, 1, False, res, wall)
+    w["label"] = f"solo code ({max_tokens}t)"
+    return w
+
+
+def run_concurrency_wave(base_url, endpoint, model, prompt_tokens, max_tokens, conc, repeat_same=False, nonce="run0"):
+    prompts = []
+    for i in range(conc):
+        variant = 0 if repeat_same else i
+        if prompt_tokens <= 64:
+            prompts.append(f"[{nonce}] Write a concise technical explanation of CUDA tensor memory (variant {variant}).")
+        else:
+            prompts.append(make_haystack(prompt_tokens, str(700000 + variant), nonce=nonce))
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=conc) as pool:
+        futs = [
+            pool.submit(sse_request, base_url, endpoint, make_payload(endpoint, model, p, max_tokens))
+            for p in prompts
+        ]
+        res = [f.result() for f in futs]
+    wall = time.perf_counter() - t0
+    return summarize_wave(endpoint, prompt_tokens, max_tokens, conc, repeat_same, res, wall)
+
+
+def parse_concs(spec):
+    return [int(x) for x in spec.split(",") if x.strip()]
+
+
+def print_comparison_table(waves, hourly_rate):
     by_label = {w.get("label", f"c={w['concurrency']}"): w for w in waves}
     solo = by_label.get("c=1")
+    solo_code = by_label.get("solo code (256t)")
     c8 = by_label.get("c=8")
     c32 = by_label.get("c=32")
+    c64 = by_label.get("c=64")
+    c128 = by_label.get("c=128")
     w8k_cold = by_label.get("8K cold")
     w8k_warm = by_label.get("8K warm (prefix cache)")
 
@@ -271,21 +310,36 @@ def print_comparison_table(waves, node_hourly_usd):
             return "n/a"
         return f"{ours / ref:.2f}x"
 
-    print("\n=== 3. COMPARISON VS TIC.XYZ & PARTICLE ===")
-    print(f"{'Metric':<26} {'dsengine-blood':>16} {'TIC.xyz':>14} {'vs TIC':>9} {'Particle':>14} {'vs Particle':>12}")
-    print("-" * 96)
+    print("\n=== 3. COMPARISON VS TIC.XYZ, PARTICLE & RESIN (8x B300 SYNTH) ===")
+    print(
+        f"{'Metric':<28} {'dsengine-blood':>16} {'TIC.xyz':>14} {'vs TIC':>8} "
+        f"{'Particle':>14} {'Resin (8xB300)':>16} {'vs Resin':>9}"
+    )
+    print("-" * 111)
     rows = [
-        ("Solo short (c=1)", solo["per_req_tok_per_s_p50"] if solo else None, TIC_REF["solo"], TIC_REF["particle_solo"], "tok/s"),
-        ("8K cold (c=1)", w8k_cold["per_req_tok_per_s_p50"] if w8k_cold else None, TIC_REF["8k"], None, "tok/s"),
-        ("8K warm (prefix cache)", w8k_warm["per_req_tok_per_s_p50"] if w8k_warm else None, TIC_REF["8k"], None, "tok/s"),
-        ("Concurrent c=8 (per-req)", c8["per_req_tok_per_s_p50"] if c8 else None, TIC_REF["c8"], None, "tok/s"),
-        ("Concurrent c=32 (per-req)", c32["per_req_tok_per_s_p50"] if c32 else None, TIC_REF["c32"], None, "tok/s"),
-        ("8K warm cache hit", w8k_warm["cache_hit_pct"] if w8k_warm else None, TIC_REF["cache_hit_pct"], None, "%"),
+        ("Solo short (c=1)", solo["per_req_tok_per_s_p50"] if solo else None, TIC_REF["solo"], TIC_REF["particle_solo"], None, "tok/s"),
+        ("Solo code (256t, temp=0)", solo_code["per_req_tok_per_s_p50"] if solo_code else None, TIC_REF["solo"], TIC_REF["particle_solo"], None, "tok/s"),
+        ("8K cold (c=1)", w8k_cold["per_req_tok_per_s_p50"] if w8k_cold else None, TIC_REF["8k"], None, None, "tok/s"),
+        ("8K warm (prefix cache)", w8k_warm["per_req_tok_per_s_p50"] if w8k_warm else None, TIC_REF["8k"], None, None, "tok/s"),
+        ("Concurrent c=8 (per-req)", c8["per_req_tok_per_s_p50"] if c8 else None, TIC_REF["c8"], None, None, "tok/s"),
+        ("Concurrent c=32 (per-req)", c32["per_req_tok_per_s_p50"] if c32 else None, TIC_REF["c32"], None, None, "tok/s"),
+        ("Concurrent c=64 (per-req)", c64["per_req_tok_per_s_p50"] if c64 else None, None, None, TIC_REF["resin_c64_per_user"], "tok/s"),
+        ("Concurrent c=64 (agg)", c64["agg_out_tok_per_s"] if c64 else None, None, None, TIC_REF["resin_c64_agg"], "tok/s"),
     ]
-    for label, ours, tic, part, unit in rows:
+    if c128:
+        rows.append(("Concurrent c=128 (per-req)", c128["per_req_tok_per_s_p50"], None, None, None, "tok/s"))
+        rows.append(("Concurrent c=128 (agg)", c128["agg_out_tok_per_s"], None, None, TIC_REF["resin_c64_agg"], "tok/s"))
+    for w in waves:
+        lbl = w.get("label", "")
+        if lbl.startswith("8K c="):
+            rows.append((f"Batched {lbl} (per-req)", w["per_req_tok_per_s_p50"], None, None, None, "tok/s"))
+            rows.append((f"Batched {lbl} (agg)", w["agg_out_tok_per_s"], None, None, None, "tok/s"))
+    rows.append(("8K warm cache hit", w8k_warm["cache_hit_pct"] if w8k_warm else None, TIC_REF["cache_hit_pct"], None, None, "%"))
+
+    for label, ours, tic, part, resin, unit in rows:
         print(
-            f"{label:<26} {fmt(ours, unit):>16} {fmt(tic, unit):>14} {ratio(ours, tic):>9} "
-            f"{fmt(part, unit):>14} {ratio(ours, part):>12}"
+            f"{label:<28} {fmt(ours, unit):>16} {fmt(tic, unit):>14} {ratio(ours, tic):>8} "
+            f"{fmt(part, unit):>14} {fmt(resin, unit):>16} {ratio(ours, resin):>9}"
         )
     if w8k_cold and w8k_warm and w8k_warm["ttft_p50_s"] > 0:
         speedup = w8k_cold["ttft_p50_s"] / w8k_warm["ttft_p50_s"]
@@ -293,9 +347,11 @@ def print_comparison_table(waves, node_hourly_usd):
             f"  8K TTFT: cold={w8k_cold['ttft_p50_s']:.3f}s -> warm={w8k_warm['ttft_p50_s']:.3f}s "
             f"({speedup:.1f}x faster, cached={w8k_warm['cached_tokens']}/{w8k_warm['prompt_tokens']} tokens)"
         )
-    if c32 and c32["agg_out_tok_per_s"] > 0:
-        usd = (node_hourly_usd / 3600.0) / c32["agg_out_tok_per_s"] * 1e6
-        print(f"  c=32 aggregate: {c32['agg_out_tok_per_s']:.1f} tok/s (${usd:.3f} / 1M output tokens @ ${node_hourly_usd:.2f}/hr)")
+    for label in ("c=32", "c=64", "c=128"):
+        w = by_label.get(label)
+        if w and w["agg_out_tok_per_s"] > 0:
+            usd = (hourly_rate / 3600.0) / w["agg_out_tok_per_s"] * 1e6
+            print(f"  {label} aggregate: {w['agg_out_tok_per_s']:.1f} tok/s (${usd:.3f} / 1M output tokens @ ${hourly_rate:.2f}/hr)")
 
 
 def main():
@@ -303,9 +359,17 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:8000/v1")
     ap.add_argument("--endpoint", default="/chat/completions", choices=["/chat/completions", "/completions"])
     ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
-    ap.add_argument("--concs", default="1,4,8,16,32")
+    ap.add_argument("--concs", default="1,4,8,16,32,64", help="Short-prompt concurrency levels, e.g. 1,4,8,16,32,64,128")
+    ap.add_argument("--batched-8k-concs", default="8,32", help="Batched 8K-context concurrency levels (empty to skip), e.g. 8,32,64")
     ap.add_argument("--out-tokens", type=int, default=128)
-    ap.add_argument("--node-hourly-usd", type=float, default=48.49)
+    ap.add_argument(
+        "--hourly-rate",
+        "--node-hourly-usd",
+        dest="hourly_rate",
+        type=float,
+        default=62.73,
+        help="Node hourly rate in USD for $/1M output token calculation (default: $62.73/hr for 8x B200)",
+    )
     ap.add_argument("--json-out", default="/data/bench/e2e_tic_bench.json")
     args = ap.parse_args()
 
@@ -321,13 +385,31 @@ def main():
 
     print(f"\n=== 2. SPEED & CONCURRENCY SWEEP ({args.endpoint}) ===", flush=True)
     waves = []
-    for c in [int(x) for x in args.concs.split(",") if x.strip()]:
+
+    w_code = run_solo_code_continuation(args.url, args.model, max_tokens=256)
+    waves.append(w_code)
+    usd_code = (args.hourly_rate / 3600.0) / max(w_code["agg_out_tok_per_s"], 1e-6) * 1e6
+    print(
+        "  %-22s ok=%2d/1   per_req=%6.1f tok/s  agg=%7.1f tok/s  ttft=%.3fs  itl=%.2fms  $/1M_out=$%.3f"
+        % (
+            w_code["label"],
+            w_code["ok"],
+            w_code["per_req_tok_per_s_p50"],
+            w_code["agg_out_tok_per_s"],
+            w_code["ttft_p50_s"],
+            w_code["itl_p50_ms"],
+            usd_code,
+        ),
+        flush=True,
+    )
+
+    for c in parse_concs(args.concs):
         w = run_concurrency_wave(args.url, args.endpoint, args.model, 32, args.out_tokens, c, repeat_same=False, nonce=f"{nonce}_c{c}")
         w["label"] = f"c={c}"
         waves.append(w)
-        usd = (args.node_hourly_usd / 3600.0) / max(w["agg_out_tok_per_s"], 1e-6) * 1e6
+        usd = (args.hourly_rate / 3600.0) / max(w["agg_out_tok_per_s"], 1e-6) * 1e6
         print(
-            "  short c=%2d ok=%2d/%-2d  per_req=%6.1f tok/s  agg=%7.1f tok/s  ttft_p50=%.3fs  itl=%.2fms  $/1M_out=$%.3f"
+            "  short c=%3d ok=%3d/%-3d per_req=%6.1f tok/s  agg=%7.1f tok/s  ttft_p50=%.3fs  itl=%.2fms  $/1M_out=$%.3f"
             % (c, w["ok"], c, w["per_req_tok_per_s_p50"], w["agg_out_tok_per_s"], w["ttft_p50_s"], w["itl_p50_ms"], usd),
             flush=True,
         )
@@ -338,12 +420,23 @@ def main():
         w["label"] = label
         waves.append(w)
         print(
-            "  %-22s ok=%d/1  per_req=%6.1f tok/s  ttft=%.3fs  itl=%.2fms  cache=%.1f%% (%d/%d)"
+            "  %-22s ok=%d/1   per_req=%6.1f tok/s  ttft=%.3fs  itl=%.2fms  cache=%.1f%% (%d/%d)"
             % (label, w["ok"], w["per_req_tok_per_s_p50"], w["ttft_p50_s"], w["itl_p50_ms"], w["cache_hit_pct"], w["cached_tokens"], w["prompt_tokens"]),
             flush=True,
         )
 
-    print_comparison_table(waves, args.node_hourly_usd)
+    for c in parse_concs(args.batched_8k_concs):
+        w = run_concurrency_wave(args.url, args.endpoint, args.model, 8000, args.out_tokens, c, repeat_same=False, nonce=f"{nonce}_8k_c{c}")
+        w["label"] = f"8K c={c}"
+        waves.append(w)
+        usd = (args.hourly_rate / 3600.0) / max(w["agg_out_tok_per_s"], 1e-6) * 1e6
+        print(
+            "  8K    c=%3d ok=%3d/%-3d per_req=%6.1f tok/s  agg=%7.1f tok/s  ttft_p50=%.3fs  itl=%.2fms  $/1M_out=$%.3f"
+            % (c, w["ok"], c, w["per_req_tok_per_s_p50"], w["agg_out_tok_per_s"], w["ttft_p50_s"], w["itl_p50_ms"], usd),
+            flush=True,
+        )
+
+    print_comparison_table(waves, args.hourly_rate)
 
     out_dir = os.path.dirname(os.path.abspath(args.json_out))
     if out_dir:
@@ -354,6 +447,7 @@ def main():
                 "url": args.url,
                 "endpoint": args.endpoint,
                 "model": args.model,
+                "hourly_rate": args.hourly_rate,
                 "correctness": corr,
                 "waves": waves,
                 "tic_ref": TIC_REF,
@@ -367,4 +461,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

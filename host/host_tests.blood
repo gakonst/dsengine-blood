@@ -645,3 +645,95 @@ test "reasoning has its own field, and usage comes last when asked for" {
     assert text.ends_with("\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":3,\"total_tokens\":6,\"prompt_tokens_details\":{\"cached_tokens\":2}}}\n\ndata: [DONE]\n\n")
     assert b.latency.ttft.quantile(0.5) == 0.5 && b.latency.tpot.quantile(0.5) == 0.1
 }
+
+priv struct BatchRecorder {
+    prefills: u64 = 0
+    decode_batches: Vec<u64> = []
+    held: Vec<u64> = []
+}
+
+priv layer TextEngine.BatchMock(rec: std.sync.Shared<std.sync.Mutex<BatchRecorder>>): TextEngine {
+    fn prefill(_e: EngineLib, seq: i32, tokens: [i32], mut _logits: [f32]) -> i32 fails { EngineFault } {
+        rec.with_mutex { r =>
+            r.prefills += 1
+            r.held[seq.to_u64()] += tokens.len()
+        }
+        2
+    }
+    fn decode(_e: EngineLib, seqs: [i32], _tokens: [i32], mut next: [i32], mut _logits: [f32]) fails { EngineFault } {
+        rec.with_mutex { r =>
+            r.decode_batches.push(seqs.len())
+            for s in seqs { r.held[s.to_u64()] += 1 }
+        }
+        for i in 0..next.len() { next[i] = 2 }
+    }
+    fn reset(_e: EngineLib, seq: i32) { rec.with_mutex { r => r.held[seq.to_u64()] = 0 } }
+    fn held(_e: EngineLib, seq: i32) -> u64 { rec.with_mutex { r => r.held[seq.to_u64()] } }
+    fn truncate(_e: EngineLib, seq: i32, len: u64) -> u64 {
+        rec.with_mutex { r =>
+            let kept = std.num.min(r.held[seq.to_u64()], len)
+            r.held[seq.to_u64()] = kept
+            kept
+        }
+    }
+    fn stats(_e: EngineLib) -> DsEngineStats { DsEngineStats {} }
+    fn close(_e: EngineLib) {}
+}
+
+@tag("model")
+test "128 concurrent requests admit and batch into one decode step" {
+    provide { std.sys.Host } {
+        let tok = dstok.Tokenizer.open(dstok.DEFAULT_TOKENIZER)?
+        let rec = std.sync.Shared.new_mutex(BatchRecorder { held: Vec.filled(128, 0) })
+        defer rec.release_mutex()
+        let engine = EngineLib {
+            fns: EngineTable {
+                create: 0, destroy: 0, vocab_size: 0, prefill: 0, decode_step: 0, seq_len: 0, seq_reset: 0, seq_truncate: 1, get_stats: 0, last_error: 0,
+            },
+            handle: 1,
+            vocab: 4,
+        }
+        let opts = EngineOptions { library: "mock", model_dir: "/m", max_seqs: 128, max_seq_len: 2048, prefill_chunk: 4096 }
+        let g = Generator.new(engine, opts)
+        for id in 0..128 {
+            let prompt: Vec<i32> = [0, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2]
+            let job_opts = GenerateOptions { max_tokens: .Some(5), sampling: dstok.SamplingParams { temperature: 0.0 } }
+            g.waiting.push(Job { id: id + 1, prompt, options: job_opts, chat: false })
+        }
+        provide { TextEngine.BatchMock(rec), std.tasks.PoolTasks } {
+            let completed: u64 = 0
+            while !g.is_idle() {
+                for p in g.step(tok) {
+                    if p is .Done { .. } { completed += 1 }
+                }
+            }
+            assert completed == 128
+        }
+        let (prefills, batches) = rec.with_mutex { r => (r.prefills, r.decode_batches.clone()) }
+        // All 128 prompts (128 * 16 = 2048 <= 4096) prefill before the first decode step,
+        // so every decode step runs with the full n=128 batch.
+        assert prefills == 128
+        assert batches == [128, 128, 128, 128]
+    }
+}
+
+test "prefix cache handles 256 concurrent warm slots accurately" {
+    let c = PrefixCache.new(256, true)
+    let shared: Vec<i32> = [i.to_i32() for i in 0..128]
+    for i in 0..256 {
+        let p = shared.clone()
+        for j in 0..32 { p.push(10_000 + i.to_i32() * 100 + j.to_i32()) }
+        let .Some(k) = c.claim(p) else { assert false; return }
+        assert k.seq == i.to_i32() && k.keep == 0
+        c.settle(k.seq, k.keep, p.len())
+        c.append(k.seq, p)
+    }
+    assert c.claim(shared) is .None
+    for i in 0..256 { assert !c.release(i.to_i32()) }
+    assert c.stats().warm == 256
+    // Re-claiming a matching prompt hits the exact slot with full prefix reuse.
+    let target = shared.clone()
+    for j in 0..32 { target.push(10_000 + 200 * 100 + j.to_i32()) }
+    let .Some(hit) = c.claim(target) else { assert false; return }
+    assert hit.seq == 200 && hit.keep == 158
+}

@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -379,6 +380,37 @@ def check_long_context(stub, work):
         print("ok   131072 token ids, curl with its 100-continue, and 413 above 32 MiB")
 
 
+
+def check_high_concurrency(stub, work):
+    n_reqs = 128
+    with Host(stub, work, "--max-seqs", "128", "--max-seq-len", "8192", DS_STUB_CHUNK_US="500", DS_STUB_STEP_US="500") as h:
+        texts = [f"req-{i:03d} " + "alpha beta gamma delta " * 6 for i in range(n_reqs)]
+        barrier = threading.Barrier(n_reqs)
+
+        def run_one(t):
+            barrier.wait(timeout=15)
+            r = h.request("POST", "/v1/chat/completions", chat(t, stream=True, reasoning_effort="none"))
+            assert r.status == 200, r.status
+            body = r.read().decode()
+            out = []
+            for line in body.splitlines():
+                if not line.startswith("data: "):
+                    continue
+                payload = line[6:]
+                if payload == "[DONE]":
+                    break
+                delta = json.loads(payload)["choices"][0]["delta"]
+                out.append(delta.get("content", ""))
+            return "".join(out)
+
+        with concurrent.futures.ThreadPoolExecutor(n_reqs) as pool:
+            replies = list(pool.map(run_one, texts))
+        assert replies == texts
+        decode_ns = [int(c.split("n=")[1].split()[0]) for c in h.calls() if c.startswith("decode")]
+        assert decode_ns and max(decode_ns) == n_reqs, f"expected decode batch n={n_reqs}, got max={max(decode_ns) if decode_ns else 0}"
+        print(f"ok   {n_reqs} concurrent SSE streams batched into ds_engine_decode_step(n={max(decode_ns)})")
+
+
 def check_refusal(stub, work):
     with Host(stub, work, "--max-seqs", "2", DS_STUB_REFUSE="3") as h:
         r = h.request("POST", "/v1/completions", {"prompt": [0, 19923, 14], "stream": True}).read().decode()
@@ -420,6 +452,7 @@ def main():
         check_fairness(stub, work)
         check_far_cut(stub, work)
         check_long_context(stub, work)
+        check_high_concurrency(stub, work)
         check_refusal(stub, work)
         check_failures(stub, work)
 

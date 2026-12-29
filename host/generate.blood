@@ -209,7 +209,9 @@ pub struct Generator {
     priv cache: PrefixCache
     /// One row of scores per sequence.
     priv logits: Vec<f32>
-    priv prefilled_last: bool
+    /// Prompt tokens prefilled since the last decode step. Short prompts fill up to chunk
+    /// before interleaving a decode step so concurrent bursts batch together immediately.
+    priv prefill_since_decode: u64 = 0
     /// Whether the next prefill chunk goes to the prompt that came first.
     priv oldest_next: bool = false
     pub steps: u64
@@ -225,7 +227,7 @@ pub fn Generator.new(engine: EngineLib, o: EngineOptions) -> Generator {
     Generator {
         engine, max_seqs: o.max_seqs, max_seq_len: o.max_seq_len, chunk: o.prefill_chunk.to_u64(), waiting: [], runs: [],
         cache: PrefixCache.new(o.max_seqs, engine.can_truncate(), o.prefix_cache),
-        logits: Vec.filled(o.max_seqs.to_u64() * engine.vocab.to_u64(), 0.0), prefilled_last: false, steps: 0,
+        logits: Vec.filled(o.max_seqs.to_u64() * engine.vocab.to_u64(), 0.0), prefill_since_decode: 0, steps: 0,
         prefill_tokens: 0, decode_tokens: 0, recent: StepWindow.new(), broken: "",
     }
 }
@@ -305,14 +307,22 @@ pub fn Generator.step(mut g: Generator, tok: dstok.Tokenizer) -> Vec<Piece> need
     if g.runs.is_empty() { return out }
     let prompt = g.next_prompt()
     let decodes = g.runs.any({ r => r.fed == r.job.prompt.len() })
-    let ran: Result<(), EngineFault> = match prompt {
-        .Some(i) if !decodes || !g.prefilled_last => { g.prefilled_last = true; g.oldest_next = !g.oldest_next; try g.prefill(i, tok, mut out) }
-        _ => { g.prefilled_last = false; try g.decode(tok, mut out) }
+    let ran_prefill = match prompt {
+        .Some(_) => !decodes || g.prefill_since_decode < g.chunk
+        .None => false
+    }
+    let ran: Result<(), EngineFault> = if ran_prefill {
+        let i = prompt ?? 0
+        g.oldest_next = !g.oldest_next
+        try g.prefill(i, tok, mut out)
+    } else {
+        g.prefill_since_decode = 0
+        try g.decode(tok, mut out)
     }
     g.steps += 1
     if ran is .Err(e) {
         // The library does not say which sequence was at fault, so the whole step fails.
-        let decoding = !g.prefilled_last
+        let decoding = !ran_prefill
         for i in 0..g.runs.len() {
             let mine = if decoding { g.runs[i].fed == g.runs[i].job.prompt.len() } else { prompt == .Some(i) }
             if e.dead || mine {
@@ -345,6 +355,7 @@ priv fn Generator.prefill(mut g: Generator, i: u64, tok: dstok.Tokenizer, mut ou
     g.runs[i].fed = to
     g.cache.append(g.runs[i].seq, g.runs[i].job.prompt.view_of()[from..to])
     g.prefill_tokens += to - from
+    g.prefill_since_decode += to - from
     if !last { return }
     if wanted > 0 { g.runs[i].picked = g.runs[i].sampler.sample(g.logits.view_of()[0..wanted]) }
     take_token(mut g.runs[i], next, tok, mut out)

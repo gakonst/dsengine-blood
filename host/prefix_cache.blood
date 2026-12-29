@@ -92,6 +92,18 @@ pub fn PrefixCache.claim(mut c: PrefixCache, prompt: [i32]) -> Option<Claim> {
             continue
         }
         let used = c.slots[i].last_used
+        // Fast reject at high concurrency (128-512 slots) before scanning full token prefixes.
+        if best is .Some(b) {
+            let slen = c.slots[i].tokens.len()
+            if slen < best_keep || (slen == best_keep && used >= c.slots[b].last_used) { continue }
+            if best_keep > 0 && c.slots[i].tokens[best_keep - 1] != prompt[best_keep - 1] { continue }
+        } else if empty is .Some(_) || (if oldest is .Some(o) { used >= c.slots[o].last_used } else { false }) {
+            let need = (c.slots[i].prompt + 1) / 2
+            if need > 0 {
+                if c.slots[i].tokens.len() < need || prompt.len() <= need { continue }
+                if c.slots[i].tokens[need - 1] != prompt[need - 1] { continue }
+            }
+        }
         let keep = c.slots[i].reusable(prompt, c.can_cut)
         let older = if best is .Some(b) { used < c.slots[b].last_used } else { true }
         if keep > 0 && keep * 2 >= c.slots[i].prompt && (keep > best_keep || keep == best_keep && older) {
