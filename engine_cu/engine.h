@@ -59,6 +59,15 @@ struct Shape {
 void reduce_slice(const float* const* parts, bf16* const* outputs, int rank, int tp, size_t n, cudaStream_t s);
 struct ExpertScratch;
 struct PrefillLt;
+// Each sender owns one word on each receiver. Only the receiver polls.
+struct PeerFence {
+  unsigned long long epoch, arrived[8];
+  unsigned failed;
+};
+struct Graph {
+  int rows, visible;
+  cudaGraphExec_t exec;
+};
 struct Rank {
   ExpertScratch* experts = nullptr;
   PrefillLt* lt = nullptr;
@@ -97,7 +106,9 @@ struct Rank {
   int64_t* p_erows;
   MMJob* p_jobs;
   float *p_logits, *p_best_v;
-  std::vector<cudaEvent_t> ev;
+  PeerFence* fence = nullptr;
+  unsigned* fence_error = nullptr;
+  std::vector<Graph> graphs;
 
   DecShared* dec = nullptr;
   DecLayer* dec_layers = nullptr;
@@ -131,30 +142,6 @@ void destroy_lt(PrefillLt*);
 bool lt_dense(PrefillLt*, const MMJob&, bool f32, cudaStream_t);
 void lt_bf16(PrefillLt*, const bf16*, int m, int k, const bf16*, int n, float*, bool round, cudaStream_t);
 #endif
-
-// Barrier that gives up when another participant has failed, so one error cannot hang the rest.
-class Gate {
- public:
-  explicit Gate(int n) : n_(n) {}
-  void wait() {
-    uint64_t g = gen_.load(std::memory_order_acquire);
-    if (count_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_) {
-      count_.store(0, std::memory_order_relaxed);
-      gen_.fetch_add(1, std::memory_order_release);
-      return;
-    }
-    while (gen_.load(std::memory_order_acquire) == g) {
-      if (failed.load(std::memory_order_relaxed)) throw std::runtime_error("another GPU worker failed");
-      __builtin_ia32_pause();
-    }
-  }
-  std::atomic<bool> failed{false};
-
- private:
-  int n_;
-  std::atomic<int> count_{0};
-  std::atomic<uint64_t> gen_{0};
-};
 
 // One long-lived thread per GPU. A step wakes them all and waits for them all; they spin briefly
 // between steps so that a decode loop does not pay for a wake-up each time.
@@ -202,7 +189,7 @@ struct Batch {
   std::vector<int> out_rows;  // rows whose logits are wanted
   std::vector<int64_t> erows[2];
   int max_visible[3] = {0, 0, 0};  // most compressed positions any token sees, by ratio
-  bool want_logits = false, decode = false, draft = false;
+  bool want_logits = false, decode = false, draft = false, verify = false;
 };
 
 }  // namespace ds
@@ -216,7 +203,6 @@ struct ds_engine {
   std::vector<int> token_map;
   std::vector<std::vector<int>> hist;  // compressed token ids per sequence
   ds_engine_stats stats{};
-  std::unique_ptr<ds::Gate> gate;
   std::unique_ptr<ds::Workers> workers;
   unsigned dec_step = 0;
   bool fused = false, dead = false;
@@ -246,6 +232,7 @@ struct ds_engine {
   int ckpt_slots() const;
   void alloc_ckpt(ds::Rank& R);
   void forward(ds::Rank& R, const ds::Batch& b);
+  void forward_body(ds::Rank& R, const ds::Batch& b, int visible);
   void forward_step(ds::Rank& R, const ds::Batch& b);  // one resident grid for the batch
   void setup_fused(ds::Rank& R);
 };

@@ -190,7 +190,7 @@ void mm_run(bool fp4, bool f32_out, const MMJob* host_jobs, int njobs, MMJob* de
 void mm_dense(bool f32_out, const MMJob& j, cudaStream_t s);
 void quant_rows(const bf16* x, int m, int k, uint8_t* a, uint8_t* sa, cudaStream_t s);
 void fmm_bf16(const bf16* x, int m, int k, const bf16* w, int n, float* out, bool round, cudaStream_t s);
-void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix, cudaStream_t s);
+void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix, float* partial, cudaStream_t s);
 void hc_pre_norm(const bf16* h, const float* pre, int stride, int m, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa,
                  cudaStream_t s);
 void hc_post(bf16* h, const float* mix, const bf16* y, int m, cudaStream_t s);

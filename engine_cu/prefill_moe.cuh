@@ -291,7 +291,7 @@ void init_experts(Rank& R, int m, int il) {
   CK(cudaDeviceGetAttribute(&a.sms, cudaDevAttrMultiProcessorCount, R.gpu));
   int kp = (il + 127) & ~127;
   size_t rows = (size_t)m * TOPK;
-  size_t tiles = EXPERTS + rows / 64 + 1;
+  size_t tiles = EXPERTS + rows / 16 + 1;
   a.rank = R.alloc<int>(rows);
   a.block_off = R.alloc<int>((m + 127) / 128 * EXPERTS);
   a.expert_off = R.alloc<int>(EXPERTS + 1);
@@ -336,7 +336,8 @@ template <int N> void run_grouped(Rank& R, const LayerW& L, int m, int il) {
   DS_LAUNCHED();
 }
 void grouped_experts(Rank& R, const LayerW& L, int m, int il) {
-  if (m < 2048) run_grouped<64>(R, L, m, il);
+  if (m <= 256) run_grouped<16>(R, L, m, il);
+  else if (m < 2048) run_grouped<64>(R, L, m, il);
   else run_grouped<128>(R, L, m, il);
 }
 }  // namespace ds

@@ -91,7 +91,7 @@ void ds_engine::speculate(Batch& b, int* next, int count) {
     const int n = std::min(width, int(misses.size()) - base);
     Batch draft, verify;
     draft.draft = true;
-    verify.decode = true;
+    verify.decode = verify.verify = true;
     int ids[STEP_MAX][DRAFT + 1] = {};
     for (int j = 0; j < n; ++j) {
       const int i = misses[base + j];
