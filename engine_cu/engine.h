@@ -54,8 +54,10 @@ struct Shape {
   explicit Shape(int tp) : tp(tp), hl(HEADS / tp), gl(OGROUPS / tp), il(INTER / tp), vl(VOCAB / tp) {}
 };
 
+struct ExpertScratch;
 struct PrefillLt;
 struct Rank {
+  ExpertScratch* experts = nullptr;
   PrefillLt* lt = nullptr;
   int r = 0, gpu = 0;
   cudaStream_t s = nullptr;
@@ -110,6 +112,10 @@ struct Rank {
     return (T*)p;
   }
 };
+
+void init_experts(Rank&, int m, int il);
+void free_experts(ExpertScratch*);
+void grouped_experts(Rank&, const LayerW&, int m, int il);
 
 #ifdef DS_PREFILL_LT
 void init_lt(Rank&, int max_m);

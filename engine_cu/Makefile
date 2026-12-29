@@ -14,6 +14,9 @@ OBJS := $(patsubst %,build/%.o,weights ops_dense ops_attn ops_moe ops_engram dec
 
 all: libds_engine.so ds_probe
 
+build/ops_moe.o: FLAGS += -I../abi -I../kernels/include -I../kernels/src -I../kernels_opt/include -DDS_ARCH=$(GPU_CC)
+build/ops_moe.o: prefill_moe.cuh ../kernels_opt/include/route_plan.cuh ../kernels_opt/include/kx.cuh ../kernels/src/sm100_tc.cuh
+
 build/%.o: %.cu common.h select.h engine.h decode.h ds_engine.h tables/engram_consts.h
 	@mkdir -p build
 	$(NVCC) $(FLAGS) -c $< -o $@
