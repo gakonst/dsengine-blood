@@ -100,8 +100,20 @@ void ds_engine::forward(Rank& R, const Batch& b) {
     }
     all_reduce(parts, tp, R.y, (size_t)m * DIM, s);
   };
+  auto project = [&](bool f32, const MMJob& job, cudaStream_t stream) {
+#ifdef DS_PREFILL_LT
+    if (R.lt && lt_dense(R.lt, job, f32, stream)) return;
+#endif
+    mm_dense(f32, job, stream);
+  };
+  auto bf_project = [&](const bf16* x, int rows, int k, const bf16* w, int n, float* y, bool round, cudaStream_t stream) {
+#ifdef DS_PREFILL_LT
+    if (R.lt) return lt_bf16(R.lt, x, rows, k, w, n, y, round, stream);
+#endif
+    fmm_bf16(x, rows, k, w, n, y, round, stream);
+  };
   auto dense = [&](bool f32, const QW& w, const uint8_t* a, const uint8_t* sa, void* out, int stride) {
-    mm_dense(f32, MMJob{w.w, w.s, a, sa, nullptr, out, w.n16, w.kb, m, stride}, s);
+    project(f32, MMJob{w.w, w.s, a, sa, nullptr, out, w.n16, w.kb, m, stride}, s);
   };
 
   static const bool timing = getenv("DS_TIMING") != nullptr;
@@ -148,8 +160,8 @@ void ds_engine::forward(Rank& R, const Batch& b) {
     dense(false, L.wq_b, R.aq, R.saq, R.q, sh.hl * HD);
     lap("q,kv");
     if (L.comp_wkv) {
-      fmm_bf16(R.x, m, DIM, L.comp_wkv, HD, R.ckv, ratio == 1, s);
-      if (ratio == 2) fmm_bf16(R.x, m, DIM, L.comp_wgate, HD, R.cscore, false, s);
+      bf_project(R.x, m, DIM, L.comp_wkv, HD, R.ckv, ratio == 1, s);
+      if (ratio == 2) bf_project(R.x, m, DIM, L.comp_wgate, HD, R.cscore, false, s);
       compress(CompArgs{R.ckv, ratio == 2 ? R.cscore : nullptr, L.comp_norm, L.idx_wk, L.idx_knorm, R.st, rope,
                         R.comp_state[src], R.comp[src], R.keys[src], m, clen[src], ratio}, s);
     }
@@ -161,7 +173,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
         const int vis = b.max_visible[ratio];
         const bool cands = b.max_visible[1] > CAND_BLOCKS * CAND_SIZE;
         dense(false, L.idx_wq_b, R.aq, R.saq, R.iq, IDX_H * IDX_D);
-        fmm_bf16(R.x, m, DIM, L.idx_wproj, IDX_H, R.wproj, true, s);
+        bf_project(R.x, m, DIM, L.idx_wproj, IDX_H, R.wproj, true, s);
         index_topk(IndexArgs{R.iq, R.wproj, R.keys[src], R.st, rope, R.scores, R.cand, R.topk, m, clen[src], ratio,
                              pad8(vis), (clen[3] / CAND_SIZE + 31) / 32,
                              l == CAND_SRC && cands ? 1 : l > CAND_SRC && cands ? 2 : 0}, s);
@@ -187,7 +199,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
       for (int g = 0; g < sh.gl; ++g)
         j[g] = {L.wo_a.w + (size_t)g * OLORA * kb * 32, L.wo_a.s + (size_t)g * OLORA * kb, R.ao + (size_t)g * m * kb * 32,
                 R.sao + (size_t)g * m * kb, nullptr, R.o1 + g * OLORA, n16, kb, m, sh.gl * OLORA};
-      for (int g = 0; g < sh.gl; ++g) mm_dense(false, j[g], s);
+      for (int g = 0; g < sh.gl; ++g) project(false, j[g], s);
     }
     dump(R, "o1" + std::to_string(l), R.o1, (size_t)m * sh.gl * OLORA * 2);
     quant_rows(R.o1, m, sh.gl * OLORA, R.a2, R.sa2, s);
@@ -205,7 +217,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
     hc_pre_norm(R.h, mixA, MIX, m, L.ffn_norm, R.x, R.a1, R.sa1, s);
     lap("hc_pre");
     pre = mixF;
-    fmm_bf16(R.x, m, DIM, L.gate, EXPERTS, R.glog, false, s);
+    bf_project(R.x, m, DIM, L.gate, EXPERTS, R.glog, false, s);
     gate_topk(R.glog, L.gate_bias, L.gate_bias_other, R.tok, m, R.ridx, R.rwt, s);
     CK(cudaMemcpyAsync(R.p_ridx, R.ridx, (size_t)m * TOPK * sizeof(int), cudaMemcpyDeviceToHost, s));
     CK(cudaStreamSynchronize(s));
@@ -515,6 +527,9 @@ void ds_engine::alloc_buffers(Rank& R) {
   R.p_jobs = R.pin<MMJob>(3 * EXPERTS), R.p_offs = R.pin<int>(3 * EXPERTS);
   R.p_best_v = R.pin<float>(max_out), R.p_best_i = R.pin<int>(max_out);
   R.p_logits = R.pin<float>((size_t)max_out * sh.vl);
+#ifdef DS_PREFILL_LT
+  if (!getenv("DS_NO_LT")) init_lt(R, max_m);
+#endif
   R.ev.resize(LAYERS * 2);
   for (auto& e : R.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
 }
@@ -590,6 +605,9 @@ ds_engine::~ds_engine() {
   for (auto& R : ranks) {
     if (cudaSetDevice(R->gpu) != cudaSuccess) continue;
     if (R->s) cudaStreamSynchronize(R->s);
+#ifdef DS_PREFILL_LT
+    destroy_lt(R->lt);
+#endif
     for (auto e : R->ev) cudaEventDestroy(e);
     for (void* p : R->dev) cudaFree(p);
     for (void* p : R->host) cudaFreeHost(p);

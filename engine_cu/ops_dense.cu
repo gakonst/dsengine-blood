@@ -379,3 +379,155 @@ void argmax_rows(const float* logits, int m, int n, float* best, int* idx, cudaS
 }
 
 }  // namespace ds
+
+#ifdef DS_PREFILL_LT
+#include "engine.h"
+#include <cublasLt.h>
+#include <map>
+#include <tuple>
+#include <unordered_map>
+
+namespace ds {
+namespace {
+void check_lt(cublasStatus_t status) {
+  if (status != CUBLAS_STATUS_SUCCESS)
+    throw std::runtime_error("cuBLASLt: " + std::to_string(int(status)));
+}
+
+// Keep the input in quant32's lane order. Apply the same permutation within
+// each 32-element weight block once at load time, instead of moving every input.
+__global__ void lt_pack_weights(QW q, uint2* w, uint32_t* sf, int total) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  int lane = i % 32, b = i / 32 % q.kb, rg = i / 32 / q.kb;
+  uint4 v = reinterpret_cast<const uint4*>(q.w)[i];
+  int row = rg * 16 + lane / 4;
+  int j = (row * q.kb + b) * 4 + lane % 4;
+  w[j] = {v.x, v.z};
+  w[j + 8 * q.kb * 4] = {v.y, v.w};
+  if (lane < 16 && !(b & 3)) {
+    row = rg * 16 + lane;
+    int word = ((rg * (pad8(q.kb) / 8) + b / 8) * 16 + lane) * 2 + (b / 4 % 2);
+    sf[((row / 128) * (q.kb / 4) + b / 4) * 128 + row % 32 * 4 + row / 32 % 4] =
+        reinterpret_cast<const uint32_t*>(q.s)[word];
+  }
+}
+__global__ void lt_scales(const uint32_t* src, uint32_t* dst, int m, int words, int stride) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= m * words) return;
+  int row = i / words;
+  dst[(row / 128 * words + i % words) * 128 + row % 32 * 4 + row / 32 % 4] =
+      src[row * stride + i % words];
+}
+__global__ void lt_round(float* y, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) y[i] = rb(y[i]);
+}
+struct LtPlan {
+  cublasLtMatrixLayout_t w{}, x{}, y{};
+  cublasLtMatmulDesc_t op{};
+  cublasLtMatmulAlgo_t algo{};
+  bool valid = false;
+  ~LtPlan() {
+    if (op) cublasLtMatmulDescDestroy(op);
+    if (w) cublasLtMatrixLayoutDestroy(w);
+    if (x) cublasLtMatrixLayoutDestroy(x);
+    if (y) cublasLtMatrixLayoutDestroy(y);
+  }
+};
+}  // namespace
+
+struct PrefillLt {
+  cublasLtHandle_t handle{};
+  cublasLtMatmulPreference_t pref{};
+  uint32_t* sf;
+  std::map<std::tuple<int,int,int,int,bool,bool>, LtPlan> plans;
+  std::unordered_map<const void*, std::pair<const void*,const void*>> weights;
+
+  bool gemm(int m, int n, int k, int stride, const void* w, const void* x, void* y,
+            const void* sw, bool f32, cudaStream_t s) {
+    bool mx = sw != nullptr;
+    auto [it, fresh] = plans.try_emplace(std::make_tuple(m,n,k,stride,mx,f32));
+    auto& g = it->second;
+    auto set = [&](cublasLtMatmulDescAttributes_t a, auto v) {
+      check_lt(cublasLtMatmulDescSetAttribute(g.op, a, &v, sizeof(v)));
+    };
+    if (fresh) {
+      auto dt = mx ? CUDA_R_8F_E4M3 : CUDA_R_16BF;
+      check_lt(cublasLtMatrixLayoutCreate(&g.w, dt, k, n, k));
+      check_lt(cublasLtMatrixLayoutCreate(&g.x, dt, k, m, k));
+      check_lt(cublasLtMatrixLayoutCreate(&g.y, f32 ? CUDA_R_32F : CUDA_R_16BF, n, m, stride));
+      check_lt(cublasLtMatmulDescCreate(&g.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+      set(CUBLASLT_MATMUL_DESC_TRANSA, CUBLAS_OP_T);
+      if (mx) {
+        set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+        set(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+        set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sf);
+      }
+    }
+    if (mx) set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sw);
+    if (fresh) {
+      cublasLtMatmulHeuristicResult_t choices[16];
+      int count = 0;
+      check_lt(cublasLtMatmulAlgoGetHeuristic(handle, g.op, g.w, g.x, g.y, g.y, pref, 16, choices, &count));
+      // One accumulation order for every chunk length, including short tails.
+      for (int i = 0; i < count; ++i) {
+        int split = 0;
+        check_lt(cublasLtMatmulAlgoConfigGetAttribute(&choices[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                                      &split, sizeof(split), nullptr));
+        if (split > 1) continue;
+        g.algo = choices[i].algo;
+        g.valid = true;
+        break;
+      }
+    }
+    if (!g.valid) return false;
+    float one = 1, zero = 0;
+    check_lt(cublasLtMatmul(handle, g.op, &one, w, g.w, x, g.x, &zero, y, g.y, y, g.y, &g.algo, nullptr, 0, s));
+    return true;
+  }
+};
+
+void init_lt(Rank& R, int max_m) {
+  auto& lt = *(R.lt = new PrefillLt);
+  check_lt(cublasLtCreate(&lt.handle));
+  check_lt(cublasLtMatmulPreferenceCreate(&lt.pref));
+  lt.sf = R.alloc<uint32_t>(((max_m + 127) / 128) * ENG_K);
+  for (auto& L : R.L) if (L.loaded) {
+    for (QW q : {L.wq_a, L.wkv, L.wq_b, L.wo_a, L.wo_b, L.idx_wq_b, L.eng_wkv, L.sh[0], L.sh[1], L.sh[2]}) {
+      if (!q.w || q.kb % 4) continue;
+      int n = q.n16 * 16, k = q.kb * 32;
+      auto w = R.alloc<uint2>(size_t(n) * k / 8);
+      auto sf = R.alloc<uint32_t>(size_t((n + 127) / 128) * k);
+      int total = q.n16 * q.kb * 32;
+      lt_pack_weights<<<(total + 255) / 256, 256, 0, R.s>>>(q, w, sf, total);
+      DS_LAUNCHED();
+      int rows = q.w == L.wo_a.w ? OLORA : n;
+      for (int o = 0; o < n; o += rows)
+        lt.weights[q.w + o * k] = {w + o * k / 8, sf + o * k / 128};
+    }
+  }
+}
+void destroy_lt(PrefillLt* lt) {
+  if (!lt) return;
+  if (lt->pref) cublasLtMatmulPreferenceDestroy(lt->pref);
+  if (lt->handle) cublasLtDestroy(lt->handle);
+  delete lt;
+}
+bool lt_dense(PrefillLt* lt, const MMJob& j, bool f32, cudaStream_t s) {
+  auto it = lt->weights.find(j.w);
+  if (it == lt->weights.end()) return false;
+  const int words = j.kb / 4;
+  lt_scales<<<(j.slots * words + 255) / 256, 256, 0, s>>>(
+      reinterpret_cast<const uint32_t*>(j.sa), lt->sf, j.slots, words, pad8(j.kb) / 4);
+  DS_LAUNCHED();
+  return lt->gemm(j.slots, j.n16 * 16, j.kb * 32, j.stride, it->second.first, j.a, j.out,
+                  it->second.second, f32, s);
+}
+void lt_bf16(PrefillLt* lt, const bf16* x, int m, int k, const bf16* w, int n, float* out, bool round, cudaStream_t s) {
+  if (!lt->gemm(m, n, k, n, w, x, out, nullptr, true, s)) return fmm_bf16(x, m, k, w, n, out, round, s);
+  if (round) lt_round<<<(m * n + 255) / 256, 256, 0, s>>>(out, m * n);
+  DS_LAUNCHED();
+}
+}  // namespace ds
+#endif
