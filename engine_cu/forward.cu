@@ -116,8 +116,18 @@ void ds_engine::forward(Rank& R, const Batch& b) {
   // read the last real row but never write its caches or half-pair state.
   if (!b.exact_rows && (b.draft || b.batched)) {
     const int group = b.draft ? DRAFT : 1;
-    int bucket = group;
-    while (bucket < rows) bucket *= 2;
+    static constexpr int kDraftBuckets[] = {15, 20, 30, 40, 60, 80, 120, 160, 240, 320, 480, 640, 960, 1280};
+    static constexpr int kVerifyBuckets[] = {16, 24, 32, 48, 64, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024, 1536, 2048};
+    int bucket = rows;
+    if (b.draft) {
+      bucket = 0;
+      for (int c : kDraftBuckets) if (c >= rows) { bucket = c; break; }
+      if (!bucket) bucket = ((rows + DRAFT - 1) / DRAFT) * DRAFT;
+    } else {
+      bucket = 0;
+      for (int c : kVerifyBuckets) if (c >= rows) { bucket = c; break; }
+      if (!bucket) bucket = (rows + 63) & ~63;
+    }
     m = std::min(bucket, max_out / group * group);
   }
   cudaStream_t s = R.s;

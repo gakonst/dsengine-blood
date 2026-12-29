@@ -273,7 +273,9 @@ def run_concurrency_wave(base_url, endpoint, model, prompt_tokens, max_tokens, c
         if prompt_tokens <= 64:
             prompts.append(f"[{nonce}] Write a concise technical explanation of CUDA tensor memory (variant {variant}).")
         else:
-            prompts.append(make_haystack(prompt_tokens, str(700000 + variant), nonce=nonce))
+            base = make_haystack(prompt_tokens, str(700000 + variant), nonce=nonce)
+            base = base.rsplit("What is the", 1)[0] + f"Summarize the key systems themes and technical patterns in this log in ~120 words (variant {variant})."
+            prompts.append(base)
     t0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=conc) as pool:
         futs = [

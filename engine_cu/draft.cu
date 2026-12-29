@@ -128,7 +128,7 @@ void ds_engine::speculate(Batch& b, int* next, int count, int stride, int* count
     const int n = std::min(width, int(misses.size()) - base);
     Batch draft, verify;
     draft.draft = true;
-    draft.exact_rows = verify.exact_rows = multi;
+    draft.exact_rows = verify.exact_rows = false;
     verify.decode = verify.verify = true;
     verify.batched = batch;
     std::vector<std::array<int, DRAFT + 1>> ids(n);
