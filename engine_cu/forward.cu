@@ -99,7 +99,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
         if (i != r) CK(cudaStreamWaitEvent(s, ranks[i]->ev[event], 0));
     };
     if (tp > 1) sync(layer * 2 + k);
-    if (m >= 128 && (tp == 4 || tp == 2)) {
+    if (m >= 128 && (tp == 8 || tp == 4 || tp == 2)) {
       bf16* outputs[8];
       for (int i = 0; i < tp; ++i) outputs[i] = ranks[i]->y;
       reduce_slice(parts, outputs, r, tp, (size_t)m * DIM, s);
@@ -229,7 +229,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
     bf_project(R.x, m, DIM, L.gate, EXPERTS, R.glog, false, s);
     gate_topk(R.glog, L.gate_bias, L.gate_bias_other, R.tok, m, R.ridx, R.rwt, s);
     lap("gate");
-    const int il = sh.il;
+    const int il = sh.expert_width();
     if (R.experts) {
       grouped_experts(R, L, m, il);
       lap("experts");
@@ -240,7 +240,10 @@ void ds_engine::forward(Rank& R, const Batch& b) {
       // Group tokens by expert; each expert's slots start on a multiple of 8.
       const int ikb = il / 32;
       int cnt[EXPERTS] = {}, start[EXPERTS + 1];
-      for (int i = 0; i < m * TOPK; ++i) ++cnt[R.p_ridx[i]];
+      for (int i = 0; i < m * TOPK; ++i) {
+        int e = R.p_ridx[i] -= R.first_expert;
+        if (unsigned(e) < unsigned(R.local_experts)) ++cnt[e];
+      }
       start[0] = 0;
       for (int e = 0; e < EXPERTS; ++e) start[e + 1] = start[e] + pad8(cnt[e]);
       const int slots = start[EXPERTS];
@@ -251,7 +254,9 @@ void ds_engine::forward(Rank& R, const Batch& b) {
       for (int t = 0; t < m; ++t) {
         int* ts = R.p_tokslot + t * TOPK;
         for (int k = 0; k < TOPK; ++k) {
-          int e = R.p_ridx[t * TOPK + k], sl = at[e]++;
+          int e = R.p_ridx[t * TOPK + k];
+          if (unsigned(e) >= unsigned(R.local_experts)) { ts[k] = -1; continue; }
+          int sl = at[e]++;
           R.p_col[sl] = t;
           R.p_wsel[sl] = t * TOPK + k;
           ts[k] = sl;
@@ -276,15 +281,15 @@ void ds_engine::forward(Rank& R, const Batch& b) {
       }
       lap("group");
       mm_run(true, false, up, ne * 2, R.jobs, R.offs, R.p_jobs, R.p_offs, s);
-      swiglu_quant(R.g, R.u, R.rwt, R.wsel, slots, il, R.ae, R.sae, s);
+      if (slots) swiglu_quant(R.g, R.u, R.rwt, R.wsel, slots, il, R.ae, R.sae, s);
       lap("experts in");
       mm_run(true, true, down, ne, R.jobs + 2 * EXPERTS, R.offs + 2 * EXPERTS, R.p_jobs + 2 * EXPERTS,
              R.p_offs + 2 * EXPERTS, s);
       lap("experts out");
     }
-    dense(false, L.sh[0], R.a1, R.sa1, R.g, il);
-    dense(false, L.sh[2], R.a1, R.sa1, R.u, il);
-    swiglu_quant(R.g, R.u, nullptr, nullptr, m, il, R.ae, R.sae, s);
+    dense(false, L.sh[0], R.a1, R.sa1, R.g, sh.il);
+    dense(false, L.sh[2], R.a1, R.sa1, R.u, sh.il);
+    swiglu_quant(R.g, R.u, nullptr, nullptr, m, sh.il, R.ae, R.sae, s);
     dense(true, L.sh[1], R.ae, R.sae, R.shout, DIM);
     moe_sum(R.ex, R.tokslot, R.shout, m, R.part[1], s);
     lap("shared,sum");
@@ -498,7 +503,7 @@ static std::vector<float2> rope_table(int n, bool yarn) {
 }
 
 void ds_engine::alloc_buffers(Rank& R) {
-  const size_t m = max_m, sl = max_slots, q = cfg.max_seqs, il = sh.il;
+  const size_t m = max_m, sl = max_slots, q = cfg.max_seqs, il = sh.expert_width();
   for (int l = lb; l < le; ++l) R.win[l] = R.alloc<bf16>(q * ring * HD);
   for (int i = 0; i < 4; ++i) {
     if (KV_SRC[i] < lb || KV_SRC[i] >= le) continue;
@@ -545,7 +550,7 @@ void ds_engine::alloc_buffers(Rank& R) {
 #ifdef DS_PREFILL_LT
   if (!getenv("DS_NO_LT")) init_lt(R, max_m);
 #endif
-  init_experts(R, max_m, sh.il);
+  init_experts(R, max_m, sh.expert_width());
   R.ev.resize(LAYERS * 4);
   for (auto& e : R.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
 }
@@ -563,7 +568,7 @@ void ds_engine::create(const ds_engine_config& c) {
   if (!cfg.max_seq_len) cfg.max_seq_len = 65536;
   if (!cfg.max_batch_tokens) cfg.max_batch_tokens = 4096;
   if (!cfg.layer_end) cfg.layer_end = LAYERS;
-  if (cfg.num_gpus != 1 && cfg.num_gpus != 2 && cfg.num_gpus != 4) throw std::invalid_argument("num_gpus must be 1, 2 or 4");
+  if (cfg.num_gpus != 1 && cfg.num_gpus != 2 && cfg.num_gpus != 4 && cfg.num_gpus != 8) throw std::invalid_argument("num_gpus must be 1, 2, 4 or 8");
   if (cfg.max_seqs < 1 || cfg.max_seq_len < 256 || cfg.max_seq_len > 1048576 || cfg.max_batch_tokens < cfg.max_seqs)
     throw std::invalid_argument("bad capacity in config");
   if (cfg.layer_begin < 0 || cfg.layer_end > LAYERS || cfg.layer_begin >= cfg.layer_end)
@@ -595,6 +600,8 @@ void ds_engine::create(const ds_engine_config& c) {
   for (int r = 0; r < sh.tp; ++r) {
     ranks.push_back(std::make_unique<Rank>());
     ranks[r]->r = r;
+    ranks[r]->local_experts = sh.expert_count();
+    ranks[r]->first_expert = r * sh.expert_count() % EXPERTS;
     ranks[r]->gpu = cfg.gpus[r];
   }
   each_rank([&](Rank& R) {

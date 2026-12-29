@@ -300,18 +300,19 @@ void ds_engine::load_weights() {
       L.sh[0] = fp8(ff + "shared_experts.w1", INTER, DIM, r * il, il, 0, DIM);
       L.sh[1] = fp8(ff + "shared_experts.w2", DIM, INTER, 0, DIM, r * il, il);
       L.sh[2] = fp8(ff + "shared_experts.w3", INTER, DIM, r * il, il, 0, DIM);
+      const int width = sh.expert_width();
       for (int i = 0; i < 3; ++i) {
-        const int n = i == 1 ? DIM : il, k = i == 1 ? il : DIM;
+        const int n = i == 1 ? DIM : width, k = i == 1 ? width : DIM;
         L.ex_w[i] = qw_bytes(n, k, true);
         L.ex_s[i] = qs_bytes(n, k);
-        L.ex[i] = {R.alloc<uint8_t>(L.ex_w[i] * EXPERTS), R.alloc<uint8_t>(L.ex_s[i] * EXPERTS), n / 16, k / 32};
-        for (int e = 0; e < EXPERTS; ++e) {
+        L.ex[i] = {R.alloc<uint8_t>(L.ex_w[i] * R.local_experts), R.alloc<uint8_t>(L.ex_s[i] * R.local_experts), n / 16, k / 32};
+        for (int e = 0; e < R.local_experts; ++e) {
           QW q = L.ex[i];
           q.w += e * L.ex_w[i];
           q.s += e * L.ex_s[i];
-          std::string b = ff + "experts." + std::to_string(e) + ".w" + std::to_string(i + 1);
-          if (i == 1) put(b, true, DIM, INTER, 0, DIM, r * il, il, q);
-          else put(b, true, INTER, DIM, r * il, il, 0, DIM, q);
+          std::string b = ff + "experts." + std::to_string(e + R.first_expert) + ".w" + std::to_string(i + 1);
+          if (i == 1) put(b, true, DIM, INTER, 0, DIM, (r * width) % INTER, width, q);
+          else put(b, true, INTER, DIM, (r * width) % INTER, width, 0, DIM, q);
         }
       }
       for (int i = 0; i < 2; ++i) {

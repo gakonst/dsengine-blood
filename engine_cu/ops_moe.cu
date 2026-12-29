@@ -58,7 +58,10 @@ __global__ void moe_sum_kernel(const float* ex, const int* ts, const float* sh, 
   size_t t = i / DIM;
   int d = i % DIM;
   float v = 0;
-  for (int k = 0; k < TOPK; ++k) v += ex[(size_t)ts[t * TOPK + k] * DIM + d];
+  for (int k = 0; k < TOPK; ++k) {
+    int slot = ts[t * TOPK + k];
+    if (slot >= 0) v += ex[(size_t)slot * DIM + d];
+  }
   y[i] = v + sh[i];
 }
 void moe_sum(const float* ex, const int* ts, const float* sh, int m, float* y, cudaStream_t s) {

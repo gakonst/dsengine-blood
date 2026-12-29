@@ -55,7 +55,7 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   const float2* rt = a.rope + (size_t)st.pos * (RD / 2);
   {
     const uint4* src = (const uint4*)(a.q + (size_t)t * a.hl * HD);
-    for (int i = tid; i < HL * HD / 8; i += nt) ((uint4*)qs[i / (HD / 8)])[i % (HD / 8)] = src[i];
+    for (int i = tid; i < HL * HD / 8; i += nt) ((uint4*)qs[i / (HD / 8)])[i % (HD / 8)] = i < a.hl * HD / 8 ? src[i] : uint4{};
     __syncthreads();
     for (int i = tid; i < HL * RD / 2; i += nt) {
       int h = i / (RD / 2), p = i % (RD / 2);
@@ -169,7 +169,7 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
     }
     __syncthreads();
   }
-  for (int h = 0; h < 2; ++h) sum[h] += expf(a.sink[hg * 16 + r + h * 8] - mx[h]);
+  for (int h = 0; h < 2; ++h) sum[h] += expf(a.sink[min(a.hl - 1, hg * 16 + r + h * 8)] - mx[h]);
   for (int d = 0; d < 16; ++d)
     for (int i = 0; i < 4; ++i)
       qs[hg * 16 + r + (i >> 1) * 8][warp * 128 + d * 8 + q * 2 + (i & 1)] = f2b(acc[d][i] / sum[i >> 1]);
@@ -182,7 +182,7 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   }
   __syncthreads();
   constexpr int KB = 8 * HD / 32;  // one output group = 8 heads
-  for (int i = tid; i < HL * HD / 32; i += nt) {
+  for (int i = tid; i < a.hl * HD / 32; i += nt) {
     float v[32];
     const bf16* src = qs[i / (HD / 32)] + i % (HD / 32) * 32;
     for (int e = 0; e < 32; ++e) v[e] = b2f(src[e]);
@@ -199,7 +199,7 @@ static void attn_launch(const AttnArgs& a, cudaStream_t s) {
 void attention(const AttnArgs& a, cudaStream_t s) {
   if (a.hl == 64) attn_launch<4>(a, s);
   else if (a.hl == 32) attn_launch<2>(a, s);
-  else if (a.hl == 16) attn_launch<1>(a, s);
+  else if (a.hl == 16 || a.hl == 8) attn_launch<1>(a, s);
   else throw std::runtime_error("attention: unsupported head count per GPU");
 }
 

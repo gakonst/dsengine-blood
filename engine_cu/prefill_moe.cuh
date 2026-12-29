@@ -45,14 +45,14 @@ struct MoeArgs {
   uint8_t *xr, *xr_sf, *h, *h_sf;
   float *row_w, *d2;
   int* tokslot;
-  int T, N;
+  int T, N, first, end;
 };
 // ---- tiles
 // Every thread of the block takes part. The shared expert uses a separate dense projection.
 DS_D void build_tiles(const MoeArgs& a, Tiles* t) {
   const int id = tid(), n = nthreads(), each = div_up(EXPERTS + 1, n), lo = id * each;
   for (int g = lo; g < lo + each && g <= EXPERTS; ++g)
-    t->off[g] = a.plan.expert_off[g];
+    t->off[g] = a.plan.expert_off[min(max(g, a.first), a.end)];
   sync_cta();
   int mine = 0, all;
   for (int g = lo; g < lo + each && g < EXPERTS; ++g) mine += div_up(t->off[g + 1] - t->off[g], a.N);
@@ -98,12 +98,15 @@ __global__ void scatter_kernel(const __grid_constant__ MoeArgs a) {
     int sorted[TOPK];
 #pragma unroll
     for (int j = 0; j < TOPK; ++j) {
-      const int g = a.ids[tok * TOPK + j], row = route_row(a.plan, tok, j, g);
-      *reinterpret_cast<uint2*>(a.xr + int64_t(row) * DIM + c) = q;
-      const int n = row - t->off[g];
-      if (id % 4 == 0) a.xr_sf[scale_at(t->mb[g] + n / a.N, n % a.N, kb, K128, atoms)] = code;
+      const int g = a.ids[tok * TOPK + j];
+      const int row = g >= a.first && g < a.end ? route_row(a.plan, tok, j, g) : -1;
+      if (row >= 0) {
+        *reinterpret_cast<uint2*>(a.xr + int64_t(row) * DIM + c) = q;
+        const int n = row - t->off[g];
+        if (id % 4 == 0) a.xr_sf[scale_at(t->mb[g] + n / a.N, n % a.N, kb, K128, atoms)] = code;
+        if (id == 0) a.row_w[row] = a.w[tok * TOPK + j];
+      }
       if (id == 0) {
-        a.row_w[row] = a.w[tok * TOPK + j];
         int at = j;
         while (at > 0 && sorted[at - 1] > row) { sorted[at] = sorted[at - 1]; --at; }
         sorted[at] = row;
@@ -187,7 +190,7 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
     for (int64_t i = t0; i < t1; ++i) {
       const Tile t = tile_at(&s->tiles, EXPERTS, N, p.tiles_m, i);
       const QW w = p.w[PHASE == 0 ? r / 64 : 0];
-      const int row = t.g * w.n16 * 16 + (PHASE == 0 ? t.m * 64 + r % 64 : t.m * 128 + r);
+      const int row = (t.g - a.first) * w.n16 * 16 + (PHASE == 0 ? t.m * 64 + r % 64 : t.m * 128 + r);
       const int rg = row / 16;
       const uint2* wp = reinterpret_cast<const uint2*>(w.w) + (rg & ~1) * w.kb * 32 + lane;
       const uint32_t* sp = reinterpret_cast<const uint32_t*>(w.s) + rg * pad8(w.kb) * 4 + row % 16 * 2;
@@ -310,6 +313,7 @@ template <int N> void run_grouped(Rank& R, const LayerW& L, int m, int il) {
   auto& b = *R.experts;
   MoeArgs a{};
   a.T = m; a.N = N;
+  a.first = R.first_expert; a.end = a.first + R.local_experts;
   a.ids = R.ridx; a.w = R.rwt; a.x8 = R.a1; a.x8_sf = R.sa1;
   a.xr = b.xr; a.xr_sf = b.xr_sf; a.h = b.h; a.h_sf = b.h_sf;
   a.row_w = b.row_w; a.tokslot = R.tokslot; a.d2 = R.ex;

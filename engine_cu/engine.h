@@ -1,7 +1,7 @@
 // Engine state: one Rank per GPU, tensor-parallel over all layers.
 //
-// Each rank holds its slice of every layer: attention heads, output groups and hidden units of every
-// expert are split evenly; norms, routing, index and caches are replicated. A layer therefore needs
+// Each rank holds its slice of every layer: attention heads, output groups and expert weights
+// are split evenly (whole routed experts on eight ranks); norms, routing, index and caches are replicated. A layer therefore needs
 // two reductions, one after attention and one after the experts, read directly from peer memory.
 #pragma once
 #include <atomic>
@@ -51,6 +51,8 @@ struct LayerW {
 
 struct Shape {
   int tp, hl, gl, il, vl;  // heads, output groups, expert hidden units and vocab rows per rank
+  int expert_width() const { return tp == 8 ? INTER : il; }
+  int expert_count() const { return tp == 8 ? EXPERTS / 8 : EXPERTS; }
   explicit Shape(int tp) : tp(tp), hl(HEADS / tp), gl(OGROUPS / tp), il(INTER / tp), vl(VOCAB / tp) {}
 };
 
@@ -60,7 +62,7 @@ struct PrefillLt;
 struct Rank {
   ExpertScratch* experts = nullptr;
   PrefillLt* lt = nullptr;
-  int r = 0, gpu = 0;
+  int r = 0, gpu = 0, first_expert = 0, local_experts = EXPERTS;
   cudaStream_t s = nullptr;
   std::vector<void*> dev, host;
   size_t bytes = 0;

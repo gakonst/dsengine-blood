@@ -39,7 +39,7 @@ typedef struct ds_engine_config {
   const char *model_dir;     /* directory holding config.json and *.safetensors */
   const char *token_map;     /* tables/token_map.bin; default: next to the library */
   int32_t gpus[8];           /* device ordinals, used when num_gpus > 0 */
-  int32_t num_gpus;          /* 1, 2 or 4; default 4 (devices 0-3) */
+  int32_t num_gpus;          /* 1, 2, 4 or 8; default 4 (devices 0-3) */
   int32_t max_seqs;          /* default 4 */
   int32_t max_seq_len;       /* default 65536 */
   int32_t max_batch_tokens;  /* tokens per internal prefill chunk; default 4096 */

@@ -7,7 +7,7 @@ DeepSeek-V4.1-Flash-1214 in C++ and CUDA: `libds_engine.so`, driven through the 
     .venv/bin/python tools/probe.py       # three prompts, greedy
     tools/test.sh                         # end-to-end checks on real weights
 
-The weights are split evenly over 1, 2 or 4 GPUs: attention heads, output groups and the hidden units of every expert. All 40 layers with the n-gram tables need 4 GPUs and use about 135 GB of each at the default capacities. GPUs read and write each other's memory directly, so peer access is required.
+The weights are split evenly over 1, 2, 4 or 8 GPUs. Attention heads, output groups and the shared expert are tensor-parallel. Eight GPUs each own 48 complete routed experts; smaller groups split every expert across ranks. All 40 layers with the n-gram tables need 4 GPUs and use about 135 GB of each at the default capacities. GPUs read and write each other's memory directly, so peer access is required.
 
 | File | Contents |
 |---|---|

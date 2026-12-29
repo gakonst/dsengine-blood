@@ -10,7 +10,7 @@
 namespace ds {
 namespace {
 
-constexpr int NT = 512, NW = NT / 32, MAXP = 160;
+constexpr int NT = 512, NW = NT / 32, MAXP = 168;
 constexpr int LAND = 60 * (8 * 256 + 128);  // landing area for weights: 60 FP4 or 30 FP8 chunks
 
 struct Smem {
@@ -268,12 +268,12 @@ DEV void dots(Ctx& c, int n, R row, F emit) {
 DEV void absorb(Ctx& c, int which, int next) {
   float mix[MIX];
   for (int i = 0; i < MIX / 4; ++i) *(float4*)(mix + i * 4) = ((const float4*)c.g.mix[which])[i];
-  float4 y[3][4];  // tp <= 4
+  float4 y[3][8];
 #pragma unroll
   for (int j = 0; j < 3; ++j)
     if (c.tid + j * NT < DIM / 4)
 #pragma unroll
-      for (int k = 0; k < 4; ++k)
+      for (int k = 0; k < 8; ++k)
         if (k < c.a.tp) y[j][k] = ((const float4*)c.g.recv[which][k])[c.tid + j * NT];
 #ifdef DS_PROFILE
   { float z = mix[0] + mix[23]; for (auto& p : y) for (int k = 0; k < c.a.tp; ++k) z += p[k].x; if (z == 1.2345e33f) c.g.error = 2; }
@@ -286,7 +286,7 @@ DEV void absorb(Ctx& c, int which, int next) {
     if (i >= DIM / 4) continue;
     float4 s = y[j][0];
 #pragma unroll
-    for (int k = 1; k < 4; ++k)
+    for (int k = 1; k < 8; ++k)
       if (k < c.a.tp) s.x += y[j][k].x, s.y += y[j][k].y, s.z += y[j][k].z, s.w += y[j][k].w;
     const float v[4] = {rb(s.x), rb(s.y), rb(s.z), rb(s.w)};
     float r[HC][4];
@@ -482,6 +482,7 @@ DEV void attn_scores(Ctx& c, const DecLayer& L, int npos, int nwin, bool sel) {
   auto& s = c.m.sc;
   const int hl = c.a.hl;
   for (int i = c.tid; i < hl * HD / 8; i += NT) ((uint4*)s.q)[i] = ((const uint4*)c.g.q)[i];
+  if (hl == 8) ((uint4*)s.q[8])[c.tid] = uint4{};
   for (int n0 = c.b * 8; n0 < npos; n0 += c.nb * 8) {
     for (int i = c.tid; i < 8 * HD / 8; i += NT) {
       int n = n0 + i / (HD / 8);
@@ -489,7 +490,7 @@ DEV void attn_scores(Ctx& c, const DecLayer& L, int npos, int nwin, bool sel) {
     }
     __syncthreads();
     const int lane = c.tid & 31, warp = c.tid >> 5, r = lane >> 2, q = lane & 3;
-    for (int hg = 0; hg < hl / 16; ++hg) {
+    for (int hg = 0; hg * 16 < hl; ++hg) {
       float x[4] = {0, 0, 0, 0};
       const bf16(*qh)[HD] = s.q + hg * 16;
 #pragma unroll
@@ -508,7 +509,7 @@ DEV void attn_scores(Ctx& c, const DecLayer& L, int npos, int nwin, bool sel) {
         float v = 0;
 #pragma unroll
         for (int w = 0; w < NW; ++w) v += c.m.v[c.tid * 16 + w];
-        if (n0 + j < npos) c.g.score[hg * 16 + h][n0 + j] = v * (1.f / sqrtf((float)HD));
+        if (hg * 16 + h < hl && n0 + j < npos) c.g.score[hg * 16 + h][n0 + j] = v * (1.f / sqrtf((float)HD));
       }
       __syncthreads();
     }
@@ -822,20 +823,33 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
     for (int j = 0; j < TOPK; ++j) k += e[j] < e[i];
     ord[k] = i;
   }
+  // Eight ranks own disjoint ranges of complete experts. Compact only after
+  // routing so score normalization still covers all six winners.
+  int local = TOPK;
+  if (a.tp == 8) {
+    local = 0;
+    for (int i = 0; i < TOPK; ++i) {
+      const int k = ord[i];
+      if (e[k] / (EXPERTS / 8) == a.rank) ord[local++] = k;
+      e[k] %= EXPERTS / 8;
+    }
+  }
+  const int width = a.tp == 8 ? INTER : il;
+  const int rgx = width / 16, kbx = width / 32;
   __syncthreads();
   LAP(11);
   if (b < nb - 1) {
     const int nb = c.nb - 1;
-    const int all = 2 * TOPK * irg, n = (all - b + nb - 1) / nb;
+    const int all = 2 * local * rgx, n = (all - b + nb - 1) / nb;
     for (int j0 = 0; j0 < n; j0 += 8) {
       const int nj = min(8, n - j0);
       gemv<true>(c, nj, DIM / 32, [&](int j) {
-        const int i = b + (j0 + j) * nb, k = i / (2 * irg), r = i % (2 * irg), v = r < irg ? 0 : 2;
-        return rg_job(L.ex[v] + e[k] * L.ex_w_bytes[v], L.ex_s[v] + e[k] * L.ex_s_bytes[v], r % irg, DIM / 32, true, m.a, m.sa);
+        const int i = b + (j0 + j) * nb, k = ord[i / (2 * rgx)], r = i % (2 * rgx), v = r < rgx ? 0 : 2;
+        return rg_job(L.ex[v] + e[k] * L.ex_w_bytes[v], L.ex_s[v] + e[k] * L.ex_s_bytes[v], r % rgx, DIM / 32, true, m.a, m.sa);
       }, m.out);
       for (int t = tid; t < nj * 16; t += NT) {
-        const int i = b + (j0 + t / 16) * nb, k = i / (2 * irg), r = i % (2 * irg);
-        (r < irg ? c.g.gate : c.g.up)[k][(r % irg) * 16 + t % 16] = f2b(m.out[t]);
+        const int i = b + (j0 + t / 16) * nb, k = ord[i / (2 * rgx)], r = i % (2 * rgx);
+        (r < rgx ? c.g.gate : c.g.up)[k][(r % rgx) * 16 + t % 16] = f2b(m.out[t]);
       }
     }
   }
@@ -845,8 +859,8 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
   LAP(0);
 
   // Phase 2: activation and output product; one partial sum per GPU
-  for (int i = tid >> 2; i < (TOPK + 1) * ikb; i += NT / 4) {  // four threads per block of 32 values
-    const int k = i / ikb, o = (i % ikb) * 32, q = tid & 3;
+  for (int i = tid >> 2; i < local * kbx + ikb; i += NT / 4) {  // four threads per block of 32 values
+    const int k = i < local * kbx ? ord[i / kbx] : TOPK, o = (i % kbx) * 32, q = tid & 3;
     const float wt = k < TOPK ? w[k] : 1.f;
     float v[8], up[8], m0 = 0;
     const uint4 gw = ((const uint4*)(c.g.gate[k] + o))[q], uw = ((const uint4*)(c.g.up[k] + o))[q];
@@ -876,17 +890,17 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
   {
     const int n = (DIM / 16 - b + nb - 1) / nb;  // at most 3 row groups
     float* ex = m.v;                             // [row group][expert][16]
-    gemv<true>(c, n * TOPK, ikb, [&](int j) {
-      const int k = ord[j % TOPK];
-      return rg_job(L.ex[1] + e[k] * L.ex_w_bytes[1], L.ex_s[1] + e[k] * L.ex_s_bytes[1], b + j / TOPK * nb, ikb, true,
-                    m.a + k * ikb * 32, m.sa + k * ikb);
+    gemv<true>(c, n * local, kbx, [&](int j) {
+      const int k = ord[j % local];
+      return rg_job(L.ex[1] + e[k] * L.ex_w_bytes[1], L.ex_s[1] + e[k] * L.ex_s_bytes[1], b + j / local * nb, kbx, true,
+                    m.a + j % local * kbx * 32, m.sa + j % local * kbx);
     }, ex);
     gemv<false>(c, n, ikb, [&](int j) {
-      return rg_job(L.sh[1], L.sh_s[1], b + j * nb, ikb, false, m.a + TOPK * ikb * 32, m.sa + TOPK * ikb);
+      return rg_job(L.sh[1], L.sh_s[1], b + j * nb, ikb, false, m.a + local * kbx * 32, m.sa + local * kbx);
     }, m.out);
     for (int i = tid; i < n * 16; i += NT) {
       float s = 0;
-      for (int k = 0; k < TOPK; ++k) s += ex[(i / 16 * TOPK + k) * 16 + i % 16];
+      for (int k = 0; k < local; ++k) s += ex[(i / 16 * local + k) * 16 + i % 16];
       m.out[i] += s;
     }
     __syncthreads();

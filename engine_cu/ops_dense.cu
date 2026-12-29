@@ -383,7 +383,8 @@ void reduce_slice(const float* const* parts, bf16* const* outputs, int rank, int
   for (int i = 0; i < tp; ++i) ps.p[i] = parts[i], ys.p[i] = outputs[i];
   size_t count = n / (tp * 4);
   int blocks = (count + 255) / 256;
-  if (tp == 4) reduce_slice_kernel<4><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
+  if (tp == 8) reduce_slice_kernel<8><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
+  else if (tp == 4) reduce_slice_kernel<4><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
   else if (tp == 2) reduce_slice_kernel<2><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
   else throw std::runtime_error("unsupported reduction group");
   DS_LAUNCHED();
