@@ -24,26 +24,28 @@ A DeepSeek-V4.1-Flash-1214 inference engine written in [Blood](https://github.co
 
 ## Verified 8x B200 Benchmarks
 
-Measured on 8x NVIDIA B200 SXM (192 GB HBM3e, NVLink-5, CUDA 13.3 + `libcublasLt.so.13`, `sm_100a`) against all 48 real `DeepSeek-V4.1-Flash-1214` safetensors shards (510.8 GB), with CUDA-graphed batched decode, TMA-streamed native FP4 MoE, paired dense projections, exact SWA prefix-KV truncation, and multi-token batched DSpark (`ds_engine_decode_step_multi`).
+Measured on 8x NVIDIA B200 SXM (192 GB HBM3e, NVLink-5, CUDA 13.3 + `libcublasLt.so.13`, `sm_100a`) against all 48 real `DeepSeek-V4.1-Flash-1214` safetensors shards (510.8 GB), with **8-way Data-Parallel Attention + 8-way Expert-Parallel NVLink-5 All-to-All** (`seq % 8` local KV/attention, zero attention all-reduce, GPU-side tagged P2P FP8 dispatch / FP32 combine, CUDA-graphed TMA native FP4 MoE, multi-token batched DSpark `ds_engine_decode_step_multi`, and batched prefill `ds_engine_prefill_batch`).
 
-### Engine C ABI (independent mixed code + prose streams, 8x B200)
+### Engine C ABI — DP8 Attention + EP8 All-to-All (8x B200, independent streams, real greedy acceptance)
 
-| Concurrency | 512 ctx (no-draft) | 512 ctx (multi DSpark) | 8K ctx (no-draft) | 8K ctx (multi DSpark) |
+| Concurrency | 512 ctx mixed | 512 ctx code | 8K ctx mixed | 8K ctx code |
 |---:|---:|---:|---:|---:|
-| `c=1` | 188.7 tok/s (5.30 ms) | 426.9 tok/s (solo code chat: 523.3) | 171.1 tok/s (5.85 ms) | 383.6 tok/s |
-| `c=4` | 120.7/u · 483 agg | 259.3/u · 1,037 agg | 107.0/u · 428 agg | 344.8/u · 1,379 agg |
-| `c=8` | 88.6/u · 709 agg | 236.6/u · 1,892 agg | 75.6/u · 605 agg | 275.3/u · 2,202 agg |
-| `c=16` | 81.2/u · 1,299 agg | 197.3/u · 3,157 agg | 80.0/u · 1,279 agg | 231.2/u · 3,699 agg |
-| `c=32` | 72.2/u · 2,311 agg | 155.1/u · 4,962 agg | 70.8/u · 2,266 agg | 180.7/u · 5,781 agg |
-| `c=64` | 64.7/u · 4,143 agg | 115.8/u · 7,410 agg | 61.0/u · 3,907 agg | 127.3/u · 8,149 agg |
-| `c=128` | 55.0/u · 7,036 agg | 93.9/u · 12,022 agg | 51.8/u · 6,627 agg | 102.1/u · 13,064 agg |
-| `c=256` | 42.4/u · 10,853 agg | 61.8/u · 15,828 agg (code: 17,404) | 39.5/u · 10,100 agg | 65.9/u · 16,881 agg |
+| `c=1` | 327.0 tok/s | 328.4 tok/s | 351.0 tok/s | 350.4 tok/s |
+| `c=4` | 251.7/u · 1,007 agg | 282.7/u · 1,131 agg | 311.9/u · 1,248 agg | 282.7/u · 1,131 agg |
+| `c=8` | 231.3/u · 1,851 agg | 283.2/u · 2,266 agg | 294.3/u · 2,355 agg | 269.2/u · 2,153 agg |
+| `c=16` | 229.4/u · 3,670 agg | 260.3/u · 4,165 agg | 265.6/u · 4,249 agg | 255.7/u · 4,091 agg |
+| `c=32` | 218.2/u · 6,981 agg | 246.4/u · 7,883 agg | **246.4/u · 7,886 agg** | 233.7/u · 7,480 agg |
+| `c=64` | 193.5/u · 12,385 agg | 216.4/u · 13,852 agg | **218.6/u · 13,990 agg** | 210.0/u · 13,442 agg |
+| `c=128` | 169.2/u · 21,654 agg | 193.6/u · 24,780 agg | **196.2/u · 25,118 agg** | 188.8/u · 24,161 agg |
+| `c=256` | 131.2/u · 33,597 agg | 147.7/u · 37,814 agg | **150.0/u · 38,398 agg** | 143.2/u · 36,665 agg |
+| `c=512` | 93.3/u · 47,752 agg | 104.1/u · 53,289 agg | **106.8/u · 54,687 agg** | 101.0/u · 51,690 agg |
 
-- **8K Prefill (8 GPUs, 8192-token chunk):** `252.8 ms` warm median (**32,407 tok/s**).
-- **Correctness:** 0 mismatches across 109,941 overlapping multi-token vs. no-draft greedy predictions (`c=1..128`), `kv_cache/test_truncate` 28/28 bit-identical (4 & 8 GPUs), exact needle recall up to 120K tokens (`stress/run_stress.py`).
+- **Batched Prefill (`ds_engine_prefill_batch`, DP8+EP8):** `8 x 8192` in **`652.9 ms` (`100,381 tok/s` node)**; `128 x 32`-token burst in **`45.7 ms` (`89,676 tok/s`, 36.5x faster than serial)**; single 8K warm median `349.7 ms` (DP8) / `275.0 ms` (`DS_DP_ATTN=0` TP8).
+- **VRAM (DP8+EP8):** `73.1 GB` weights/GPU; full **512-slot x 8K** DSpark sweep used `99.1 / 178.3 GiB` per B200.
+- **Correctness:** 0 mismatches across 651,455 multi-token vs. `DS_ENGINE_NO_DRAFT` predictions (`c=1..512`), decode-vs-prefill max relative logit diff `5.5e-6`, `kv_cache/test_truncate` 28/28 bit-identical (stock + rotating across all 8 owner ranks), TP4 & `DS_DP_ATTN=0` TP8 regressions passing, `sm_100a` and `sm_103a` clean builds.
 
-### Live OpenAI HTTP/SSE (`dshost`, 8x B200, 128 slots x 64K ctx)
+### Live OpenAI HTTP/SSE (`dshost`, 8x B200, prior TP8 build `178f79c`)
 
 - **Solo code continuation (256t, `temperature=0`):** **495.2 tok/s** (`21 ms` TTFT).
 - **8K Prefix KV Cache (`--suite kvcache --require-cache` 15/15):** `0.276 s` cold -> **`0.014 s` warm** (**19.6x** faster, 100% cache hit).
-- **Short prose E2E sweep (includes sequential prompt prefill):** `c=32` `1,740 agg`, `c=64` `2,775 agg`, `c=128` `2,998 agg`.
+- **Long context (`stress/run_stress.py`):** 100% exact needle recall at `4K`, `8K`, `16K`, `32K`, `64K`, and `120K` tokens (`120K` TTFT `6.60 s`).
