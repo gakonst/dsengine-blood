@@ -230,9 +230,11 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     project(f32, MMJob{w.w, w.s, a, sa, nullptr, out, w.n16, w.kb, m, stride}, s);
   };
 
-  auto pair = [&](const QW& w, int n, bf16* out) {
+  static const bool allow_pairs = !getenv("DS_DUMP");
+  auto pair = [&](const QW& w, int n, bf16* out, bool query = false) {
 #ifdef DS_PREFILL_LT
-    return R.lt && lt_dense(R.lt, {w.w, w.s, R.a1, R.sa1, nullptr, out, n / 16, w.kb, m, n}, false, s);
+    return allow_pairs && R.lt && lt_dense(R.lt, {w.w, w.s, query ? R.aq : R.a1, query ? R.saq : R.sa1,
+                                            nullptr, out, n / 16, w.kb, m, n}, false, s);
 #else
     return false;
 #endif
@@ -270,11 +272,12 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     // Attention
     const int ratio = b.draft ? 0 : ratio_of(l), src = kv_src(l);
     const float2* rope = R.rope[ratio ? 1 : 0];
-    hc_mix(R.h, m, L.hc_fn[0], L.hc_base[0], L.hc_scale[0], mixA, R.shout, s);
+    hc_project(R.h, m, L.hc_fn[0], R.shout, s);
     lap("hc_mix");
-    hc_pre_norm(R.h, pre, MIX, m, L.attn_norm, R.x, R.a1, R.sa1, s);
+    hc_pre_norm(R.h, pre, MIX, m, L.attn_norm, R.x, R.a1, R.sa1, s,
+                {R.shout, L.hc_base[0], L.hc_scale[0], mixA});
     lap("hc_pre");
-    const bool qkv = !getenv("DS_DUMP") && pair(L.wq_a, QLORA + HD, R.qa);
+    const bool qkv = pair(L.wq_a, QLORA + HD, R.qa);
     if (!qkv) {
       dense(false, L.wq_a, R.a1, R.sa1, R.qa, QLORA);
       dense(false, L.wkv, R.a1, R.sa1, R.kvr, HD);
@@ -282,7 +285,9 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     norm_quant(R.qa, m, QLORA, L.q_norm, nullptr, R.aq, R.saq, s, qkv ? QLORA + HD : QLORA);
     kv_post(qkv ? R.qa + QLORA : R.kvr, L.kv_norm, R.st, m, RopeTab{rope},
             b.draft ? R.kvr : R.win[l], b.draft ? 0 : ring, s, qkv ? QLORA + HD : HD);
-    dense(false, L.wq_b, R.aq, R.saq, R.q, sh.hl * HD);
+    const int qcols = sh.hl * HD, both = qcols + IDX_H * IDX_D;
+    const bool indexed = L.idx_wq_b.w && visible / ratio > IDX_TOPK && pair(L.wq_b, both, R.q, true);
+    if (!indexed) dense(false, L.wq_b, R.aq, R.saq, R.q, qcols);
     lap("q,kv");
     if (L.comp_wkv) {
       bf_project(R.x, m, DIM, L.comp_wkv, HD, R.ckv, ratio == 1, s);
@@ -298,9 +303,10 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
       if (have_topk) {
         const int vis = visible / ratio;
         const bool cands = visible > CAND_BLOCKS * CAND_SIZE;
-        dense(false, L.idx_wq_b, R.aq, R.saq, R.iq, IDX_H * IDX_D);
+        if (!indexed) dense(false, L.idx_wq_b, R.aq, R.saq, R.iq, IDX_H * IDX_D);
         bf_project(R.x, m, DIM, L.idx_wproj, IDX_H, R.wproj, true, s);
-        index_topk(IndexArgs{R.iq, R.wproj, R.keys[src], R.st, rope, R.scores, R.cand, R.topk, m, clen[src], ratio,
+        index_topk(IndexArgs{indexed ? R.q + qcols : R.iq, R.wproj, R.keys[src], R.st, rope, R.scores, R.cand, R.topk,
+                             indexed ? both : IDX_H * IDX_D, m, clen[src], ratio,
                              pad8(vis), (clen[3] / CAND_SIZE + 31) / 32,
                              l == CAND_SRC && cands ? 1 : l > CAND_SRC && cands ? 2 : 0}, s);
       }
@@ -311,7 +317,8 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     dump(R, "wq_b" + std::to_string(l), R.q, (size_t)m * sh.hl * HD * 2);
     lap("index");
     attention(AttnArgs{R.q, R.win[l], ratio ? R.comp[src] : nullptr, have_topk ? R.topk : nullptr, L.sink, R.st, rope,
-                       R.ao, R.sao, m, sh.hl, ring, ratio ? clen[src] : 0, ratio, b.draft ? R.kvr : nullptr}, s);
+                       R.ao, R.sao, m, sh.hl, ring, ratio ? clen[src] : 0, ratio, b.draft ? R.kvr : nullptr,
+                       indexed ? both : qcols}, s);
     lap("attention");
     dump(R, "win" + std::to_string(l), R.win[l], (size_t)std::min(m, ring) * HD * 2);
     if (ratio) dump(R, "comp" + std::to_string(l), R.comp[src], (size_t)m / ratio * HD * 2);
@@ -338,9 +345,10 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     lap("reduce,post");
 
     // Experts
-    hc_mix(R.h, m, L.hc_fn[1], L.hc_base[1], L.hc_scale[1], mixF, R.shout, s);
+    hc_project(R.h, m, L.hc_fn[1], R.shout, s);
     lap("hc_mix");
-    hc_pre_norm(R.h, mixA, MIX, m, L.ffn_norm, R.x, R.a1, R.sa1, s);
+    hc_pre_norm(R.h, mixA, MIX, m, L.ffn_norm, R.x, R.a1, R.sa1, s,
+                {R.shout, L.hc_base[1], L.hc_scale[1], mixF});
     lap("hc_pre");
     pre = mixF;
     bf_project(R.x, m, DIM, L.gate, b.draft ? MTP_EXPERTS : EXPERTS, R.glog, false, s);
@@ -676,7 +684,7 @@ void ds_engine::alloc_buffers(Rank& R) {
   R.a1 = R.alloc<uint8_t>(m * DIM), R.sa1 = R.alloc<uint8_t>(m * DIM / 32);
   R.qa = R.alloc<bf16>(m * (QLORA + HD)), R.kvr = R.alloc<bf16>(m * HD);
   R.aq = R.alloc<uint8_t>(m * QLORA), R.saq = R.alloc<uint8_t>(m * QLORA / 32);
-  R.q = R.alloc<bf16>(m * sh.hl * HD);
+  R.q = R.alloc<bf16>(m * (sh.hl * HD + IDX_H * IDX_D));
   R.ao = R.alloc<uint8_t>(m * sh.hl * HD), R.sao = R.alloc<uint8_t>(m * sh.hl * HD / 32);
   R.o1 = R.alloc<bf16>(m * sh.gl * OLORA);
   R.a2 = R.alloc<uint8_t>(m * sh.gl * OLORA), R.sa2 = R.alloc<uint8_t>(m * sh.gl * OLORA / 32);

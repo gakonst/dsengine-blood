@@ -58,7 +58,7 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   const SeqTok st = a.st[t];
   const float2* rt = a.rope + (size_t)st.pos * (RD / 2);
   {
-    const uint4* src = (const uint4*)(a.q + (size_t)t * a.hl * HD);
+    const uint4* src = (const uint4*)(a.q + (size_t)t * a.q_stride);
     for (int i = tid; i < HL * HD / 8; i += nt) ((uint4*)qs[i / (HD / 8)])[i % (HD / 8)] = i < a.hl * HD / 8 ? src[i] : uint4{};
     __syncthreads();
     for (int i = tid; i < HL * RD / 2; i += nt) {
@@ -297,7 +297,7 @@ __global__ void index_score_kernel(IndexArgs a) {
   const float2* rt = a.rope + (size_t)st.pos * (RD / 2);
   // Two lanes per FP4 scale. Keep the RoPE and round trip in registers.
   const int h = tid / 8, d = tid % 8 * 16;
-  const bf16* src = a.q + ((size_t)t * IDX_H + h) * IDX_D + d;
+  const bf16* src = a.q + (size_t)t * a.q_stride + h * IDX_D + d;
   float x[16], peak = 6.f * 0x1p-126f;
 #pragma unroll
   for (int i = 0; i < 16; i += 2) {

@@ -240,8 +240,9 @@ __global__ void hc_partial(const bf16* h, int rows, const float* fn, float* part
   }
 }
 
-__global__ void hc_finish(const float* partial, const float* base, const float* scale, float* mix) {
-  const int lane = threadIdx.x, t = blockIdx.x;
+DEV void hc_finish(int t, const MixFinish& args) {
+  const int lane = threadIdx.x & 31;
+  const auto& [partial, base, scale, mix] = args;
   float v = 0;
 #pragma unroll
   for (int i = 0; i < HC_SPLITS; ++i)
@@ -267,12 +268,10 @@ __global__ void hc_finish(const float* partial, const float* base, const float* 
   }
   if (lane < 16) out[8 + e] = c;
 }
-void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix,
-            float* partial, cudaStream_t s) {
+void hc_project(const bf16* h, int m, const float* fn, float* partial, cudaStream_t s) {
   static_assert(HC_SPLITS * 32 <= DIM);
   if (m >= 32) hc_partial<4><<<dim3((m + 3) / 4, HC_SPLITS), 256, 0, s>>>(h, m, fn, partial);
   else hc_partial<1><<<dim3(m, HC_SPLITS), 256, 0, s>>>(h, m, fn, partial);
-  hc_finish<<<m, 32, 0, s>>>(partial, base, scale, mix);
   DS_LAUNCHED();
 }
 
@@ -291,9 +290,16 @@ DEV void norm_store(float* buf, float* red, int k, float ss, const bf16* w, bf16
 }
 
 __global__ void hc_pre_norm_kernel(const bf16* h, const float* pre, int stride, const bf16* w, bf16* x, uint8_t* a,
-                                   uint8_t* sa) {
+                                   uint8_t* sa, int rows, int extra, MixFinish finish) {
+  // The residual collapse reads the preceding mix, not the mix being
+  // calculated here. Run its norm alongside the independent Sinkhorn work.
+  if (blockIdx.x < extra) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (row < rows) hc_finish(row, finish);
+    return;
+  }
   __shared__ float buf[DIM], red[8];
-  const size_t t = blockIdx.x;
+  const size_t t = blockIdx.x - extra;
   const float* p = pre + t * stride;
   const bf16* ht = h + t * HC * DIM;
   float ss = 0;
@@ -307,8 +313,9 @@ __global__ void hc_pre_norm_kernel(const bf16* h, const float* pre, int stride, 
   norm_store(buf, red, DIM, ss, w, x + t * DIM, a ? a + t * DIM : nullptr, sa ? sa + t * (DIM / 32) : nullptr);
 }
 void hc_pre_norm(const bf16* h, const float* pre, int stride, int m, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa,
-                 cudaStream_t s) {
-  hc_pre_norm_kernel<<<m, 256, 0, s>>>(h, pre, stride, w, x, a, sa);
+                 cudaStream_t s, MixFinish finish) {
+  int extra = finish.mix ? (m + 7) / 8 : 0;
+  hc_pre_norm_kernel<<<m + extra, 256, 0, s>>>(h, pre, stride, w, x, a, sa, m, extra, finish);
   DS_LAUNCHED();
 }
 
@@ -400,10 +407,12 @@ void reduce_slice(const float* const* parts, bf16* const* outputs, int rank, int
   Outputs ys{};
   for (int i = 0; i < tp; ++i) ps.p[i] = parts[i], ys.p[i] = outputs[i];
   size_t count = n / (tp * 4);
-  int blocks = (count + 255) / 256;
-  if (tp == 8) reduce_slice_kernel<8><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
-  else if (tp == 4) reduce_slice_kernel<4><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
-  else if (tp == 2) reduce_slice_kernel<2><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
+  // Spread short peer reads across enough SMs to cover link latency.
+  int threads = count < 32768 ? 64 : 256;
+  int blocks = (count + threads - 1) / threads;
+  if (tp == 8) reduce_slice_kernel<8><<<blocks, threads, 0, s>>>(ps, ys, count * rank, count);
+  else if (tp == 4) reduce_slice_kernel<4><<<blocks, threads, 0, s>>>(ps, ys, count * rank, count);
+  else if (tp == 2) reduce_slice_kernel<2><<<blocks, threads, 0, s>>>(ps, ys, count * rank, count);
   else throw std::runtime_error("unsupported reduction group");
   DS_LAUNCHED();
 }
@@ -582,7 +591,8 @@ void init_lt(Rank& R, int max_m) {
     };
     pair(L.wq_a, L.wkv);
     pair(L.sh[0], L.sh[2]);
-    for (QW q : {L.wq_b, L.wo_a, L.wo_b, L.idx_wq_b, L.eng_wkv, L.sh[1],
+    if (L.idx_wq_b.w) pair(L.wq_b, L.idx_wq_b);
+    for (QW q : {L.idx_wq_b.w ? QW{} : L.wq_b, L.wo_a, L.wo_b, L.eng_wkv, L.sh[1],
                  &L == R.L ? R.main_proj : QW{}}) {
       if (!q.w) continue;
       int n = q.n16 * 16, k = q.kb * 32;

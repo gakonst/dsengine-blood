@@ -1,7 +1,7 @@
-// Grouped tcgen05 prefill from the same packed fragments used for decode.
-// The tile scheduler and two-buffer epilogue follow the standalone
-// kernels_opt/fused_mxfp4_moe_cutlass.cu kernel. Instead of a second copy of
-// the expert weights, four producer warps expand FP4 directly into MMA tiles.
+// Grouped tcgen05 prefill and verification. The scheduler and two-buffer
+// epilogue follow kernels_opt/fused_mxfp4_moe_cutlass.cu. Eight-rank
+// streaming uses native E2M1 TMA loads; the low-memory path expands
+// mma.sync fragments into E4M3 tiles in four producer warps.
 #include "engine.h"
 #define KX_PLAN_FROM_IDS
 #include "route_plan.cuh"

@@ -112,7 +112,7 @@ DEV uint8_t quant32(const float* x, uint8_t* dst) {
 DEV void quant_lane(const float (&v)[8], int lane, uint8_t* dst, uint8_t* scale) {
   float mx = 0.f;
   for (float x : v) mx = fmaxf(mx, fabsf(x));
-  unsigned mask = __activemask();
+  unsigned mask = 0xfu << (threadIdx.x & 28);
   mx = fmaxf(mx, __shfl_xor_sync(mask, mx, 1));
   mx = fmaxf(mx, __shfl_xor_sync(mask, mx, 2));
   int e = fp8_scale_exp(mx);
@@ -208,9 +208,13 @@ void mm_run(bool fp4, bool f32_out, const MMJob* host_jobs, int njobs, MMJob* de
 void mm_dense(bool f32_out, const MMJob& j, cudaStream_t s);
 void quant_rows(const bf16* x, int m, int k, uint8_t* a, uint8_t* sa, cudaStream_t s);
 void fmm_bf16(const bf16* x, int m, int k, const bf16* w, int n, float* out, bool round, cudaStream_t s);
-void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix, float* partial, cudaStream_t s);
+struct MixFinish {
+  const float *partial, *base, *scale;
+  float* mix;
+};
+void hc_project(const bf16* h, int m, const float* fn, float* partial, cudaStream_t s);
 void hc_pre_norm(const bf16* h, const float* pre, int stride, int m, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa,
-                 cudaStream_t s);
+                 cudaStream_t s, MixFinish finish = {});
 void hc_post(bf16* h, const float* mix, const bf16* y, int m, cudaStream_t s);
 void norm_quant(const bf16* in, int m, int k, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa, cudaStream_t s, int stride = 0);
 void all_reduce(const float* const* parts, int tp, bf16* y, size_t n, cudaStream_t s);
@@ -229,6 +233,7 @@ struct AttnArgs {
   uint8_t *a, *sa;     // [group * m + t][...]: quantised output per output group
   int m, hl, ring, clen, ratio;
   const bf16* noise = nullptr;  // temporary MTP positions outside the committed ring
+  int q_stride;
 };
 void attention(const AttnArgs& a, cudaStream_t s);
 struct CompArgs {
@@ -251,6 +256,7 @@ struct IndexArgs {
   float* scores;        // scratch [m][smax]
   uint32_t* cand;       // [m][cand_words] block mask
   int* topk;
+  int q_stride = IDX_H * IDX_D;
   int m, clen, ratio, smax, cand_words, mode;  // mode: 0 plain, 1 write candidates, 2 read candidates
 };
 void index_topk(const IndexArgs& a, cudaStream_t s);
