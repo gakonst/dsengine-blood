@@ -303,17 +303,19 @@ __global__ void index_score_kernel(IndexArgs a) {
   const float* wp = a.wproj + (size_t)t * IDX_H;
   const float ws = 1.f / sqrtf((float)IDX_D) / sqrtf((float)IDX_H);
   // Each warp reuses a query for every eight-key strip of this segment.
+  // Give both operands the same permutation inside each 16-wide MMA
+  // so each lane can fetch four adjacent BF16 key values in one load.
   uint32_t fa[8][2][4];
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
-    const int k0 = k * 16 + c * 2;
+    const int k0 = k * 16 + c * 4;
 #pragma unroll
     for (int g = 0; g < 2; ++g) {
       const auto* qg = qb + g * 16;
       fa[k][g][0] = *(const uint32_t*)&qg[r][k0];
       fa[k][g][1] = *(const uint32_t*)&qg[r + 8][k0];
-      fa[k][g][2] = *(const uint32_t*)&qg[r][k0 + 8];
-      fa[k][g][3] = *(const uint32_t*)&qg[r + 8][k0 + 8];
+      fa[k][g][2] = *(const uint32_t*)&qg[r][k0 + 2];
+      fa[k][g][3] = *(const uint32_t*)&qg[r + 8][k0 + 2];
     }
   }
   for (int j = begin + (tid >> 5) * 8; j < min(len, begin + SEG); j += (nt >> 5) * 8) {
@@ -321,8 +323,9 @@ __global__ void index_score_kernel(IndexArgs a) {
     const bf16* kr = keys + (size_t)min(j + r, len - 1) * IDX_D;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-      const int k0 = k * 16 + c * 2;
-      uint32_t fb[2] = {*(const uint32_t*)&kr[k0], *(const uint32_t*)&kr[k0 + 8]};
+      const int k0 = k * 16 + c * 4;
+      uint2 key = *(const uint2*)&kr[k0];
+      uint32_t fb[2] = {key.x, key.y};
       mma_bf16(acc[0], fa[k][0], fb);
       mma_bf16(acc[1], fa[k][1], fb);
     }
