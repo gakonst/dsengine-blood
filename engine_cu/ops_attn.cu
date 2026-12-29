@@ -36,9 +36,9 @@ void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt,
 // with a running softmax maximum.
 template <int HG>
 struct AttnSmem {
-  bf16 qs[HG * 16][HD];
-  bf16 kv[64][HD];
-  float sc[HG * 16][64];
+  bf16 qs[HG * 16][HD + 8];
+  bf16 kv[64][HD + 8];
+  float sc[HG * 16][64 + 8];
   bool ok[64];
 };
 template <int HG>
@@ -56,7 +56,7 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   const float2* rt = a.rope + (size_t)st.pos * (RD / 2);
   {
     const uint4* src = (const uint4*)(a.q + (size_t)t * a.hl * HD);
-    for (int i = tid; i < HL * HD / 8; i += nt) ((uint4*)qs)[i] = src[i];
+    for (int i = tid; i < HL * HD / 8; i += nt) ((uint4*)qs[i / (HD / 8)])[i % (HD / 8)] = src[i];
     __syncthreads();
     for (int i = tid; i < HL * RD / 2; i += nt) {
       int h = i / (RD / 2), p = i % (RD / 2);
@@ -91,7 +91,7 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
     }
     __syncthreads();
     {
-      const bf16(*qh)[HD] = qs + hg * 16;
+      const bf16(*qh)[HD + 8] = qs + hg * 16;
       float c[2][4] = {};
       for (int k = 0; k < HD; k += 16) {
         const int k0 = k + q * 2, k1 = k0 + 8;
@@ -132,12 +132,17 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
     for (int k = 0; k < 4; ++k) {
       uint32_t fa[4] = {pack_b(p[2 * k][0], p[2 * k][1]), pack_b(p[2 * k][2], p[2 * k][3]),
                         pack_b(p[2 * k + 1][0], p[2 * k + 1][1]), pack_b(p[2 * k + 1][2], p[2 * k + 1][3])};
-      const int k0 = k * 16 + q * 2;
-      for (int d = 0; d < 16; ++d) {
-        int n = warp * 128 + d * 8 + r;
-        uint32_t fb[2] = {(uint32_t)kv[k0][n] | ((uint32_t)kv[k0 + 1][n] << 16),
-                          (uint32_t)kv[k0 + 8][n] | ((uint32_t)kv[k0 + 9][n] << 16)};
+      // Transpose two 16x8 value tiles directly into B fragments. The
+      // eight-element skew makes each eight-row shared load conflict free.
+#pragma unroll
+      for (int d = 0; d < 16; d += 2) {
+        const bf16* src = &kv[k * 16 + lane % 16][warp * 128 + d * 8 + lane / 16 * 8];
+        uint32_t fb[4];
+        asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(fb[0]), "=r"(fb[1]), "=r"(fb[2]), "=r"(fb[3])
+            : "r"(uint32_t(__cvta_generic_to_shared(src))));
         mma_bf16(acc[d], fa, fb);
+        mma_bf16(acc[d + 1], fa, fb + 2);
       }
     }
     __syncthreads();
@@ -157,7 +162,7 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   constexpr int KB = 8 * HD / 32;  // one output group = 8 heads
   for (int i = tid; i < HL * HD / 32; i += nt) {
     float v[32];
-    const bf16* src = &qs[0][0] + i * 32;
+    const bf16* src = qs[i / (HD / 32)] + i % (HD / 32) * 32;
     for (int e = 0; e < 32; ++e) v[e] = b2f(src[e]);
     size_t row = (size_t)(i / KB) * a.m + t;
     a.sa[row * KB + i % KB] = quant32(v, a.a + (row * KB + i % KB) * 32);
