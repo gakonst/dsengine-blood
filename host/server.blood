@@ -16,7 +16,8 @@ priv struct Args {
     @cli.Command(default: "/data/models/DeepSeek-V4.1-Flash-1214", value_name: "DIR", help: "safetensors directory") model_dir: str,
     @cli.Command(value_name: "FILE", help: "serve the whole model through this libds_engine.so instead of kernel plugins") engine_lib: Option<str>,
     @cli.Command(default: "/data/models/DeepSeek-V4.1-Flash-1214/tokenizer.json", value_name: "FILE", help: "tokenizer.json, used with --engine-lib") tokenizer: str,
-    @cli.Command(default: "0,1,2,3", value_name: "LIST", help: "CUDA devices of --engine-lib: 1, 2 or 4 of them") gpus: str,
+    @cli.Command(default: "0,1,2,3", value_name: "LIST", help: "CUDA devices of --engine-lib: 1, 2, 4 or 8 of them") gpus: str,
+    @cli.Command(default: "4096", value_name: "N", help: "with --engine-lib, max prompt tokens per prefill chunk (smaller lowers concurrent decode pauses)") prefill_chunk: u32,
     @cli.Command(help: "with --engine-lib, keep ordinary tokens away from the experts that serve the begin-of-sentence token") bos_expert_guard: bool,
     @cli.Command(help: "with --engine-lib, compute every prompt in full instead of reusing what earlier requests left") no_prefix_cache: bool,
     @cli.Command(value_name: "A-B", help: "layers to load; 20-21 by default, all with --engine-lib; 0-42 includes the draft layers") layers: Option<str>,
@@ -565,6 +566,7 @@ priv fn print_plan(a: Args) needs { std.sys.Fs, std.sys.Stdio } fails { ShardErr
 
 priv fn check_args(a: Args) fails { Stop } {
     if a.max_seqs == 0 || a.max_seqs > 1024 { fail Stop { message: "--max-seqs must be 1 to 1024" } }
+    if a.prefill_chunk < 64 || a.prefill_chunk > 16384 { fail Stop { message: "--prefill-chunk must be 64 to 16384" } }
     if a.max_seq_len == 0 || a.max_seq_len % PAGE_TOKENS != 0 { fail Stop { message: "--max-seq-len must be a multiple of $PAGE_TOKENS" } }
     if a.gpu > 7 { fail Stop { message: "--gpu must be 0 to 7" } }
 }
@@ -684,7 +686,7 @@ priv fn serve_library(a: Args, library: str)
     fails { Stop, NumaError, dstok.LoadError, std.sys.IoError } {
     let o = EngineOptions {
         library: library.clone(), model_dir: a.model_dir.clone(), gpus: parse_gpus(a.gpus)?, max_seqs: a.max_seqs,
-        max_seq_len: a.max_seq_len, prefill_chunk: MAX_PREFILL_TOKENS, bos_expert_guard: a.bos_expert_guard, prefix_cache: !a.no_prefix_cache,
+        max_seq_len: a.max_seq_len, prefill_chunk: a.prefill_chunk, bos_expert_guard: a.bos_expert_guard, prefix_cache: !a.no_prefix_cache,
     }
     if a.layers is .Some(range) { o.layers = .Some(parse_range("--layers", range, NUM_LAYERS - 1)?) }
     // Devices 0-3 sit on NUMA node 0 and 4-7 on node 1. An engine on both stays unbound.

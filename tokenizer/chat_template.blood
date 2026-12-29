@@ -477,7 +477,7 @@ priv fn read_effort(e: std.json.DocNode, mut o: ChatOptions) fails { ChatError }
 priv fn read_message(m: std.json.DocNode) -> Message fails { ChatError } {
     let name = text_field(m, "role")
     let role: Role = match name {
-        "system" => .System
+        "system" | "developer" => .System
         "user" => .User
         "assistant" => .Assistant
         "tool" => .Tool

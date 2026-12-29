@@ -68,6 +68,7 @@ struct Rank {
   bf16* win[LAYERS] = {};            // [seq][ring][HD]
   bf16 *comp[4] = {}, *keys[4] = {};  // [seq][clen][HD], [seq][clen][IDX_D]
   float* comp_state[4] = {};
+  bf16* ckpt = nullptr;  // window copies: [seq][slot][layer][WIN][HD], see truncate.cu
 
   // per-batch buffers
   int *tok, *topk, *ridx, *col, *wsel, *tokslot, *offs, *best_i;
@@ -204,6 +205,17 @@ struct ds_engine {
   void each_rank(const std::function<void(ds::Rank&)>& f);
   // Append tokens (already validated) and run them. best/logits are per out_row.
   void run(ds::Batch& b, int* best, float* logits);
+  void run_batch(ds::Batch& b, int* best, float* logits);
+
+  // truncate.cu
+  struct Kept {
+    int lo = 0;    // window positions from lo on are still in the ring
+    int mark = 0;  // where the copy in slot 0 ends, 0 if there is none
+  };
+  std::vector<Kept> kept;
+  int truncate(int seq, int n);
+  int ckpt_slots() const;
+  void alloc_ckpt(ds::Rank& R);
   void forward(ds::Rank& R, const ds::Batch& b);
   void forward_one(ds::Rank& R, const ds::Batch& b);  // single token, fused kernel
   void setup_fused(ds::Rank& R);

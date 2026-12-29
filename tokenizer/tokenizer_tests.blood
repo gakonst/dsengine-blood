@@ -6,7 +6,9 @@
 /// blood test --skip-tag model.
 namespace dstok
 
-const FIXTURES: str = "fixtures"
+priv fn fixtures_dir() -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists("fixtures/encode.json")) is .Ok(true) { "fixtures" } else { "tokenizer/fixtures" }
+}
 
 priv fn load() -> Tokenizer needs { std.sys.Fs } fails { LoadError, std.sys.IoError } { Tokenizer.open(DEFAULT_TOKENIZER)? }
 
@@ -29,7 +31,8 @@ test "known prompts encode to the reference ids" {
 test "encoding matches the reference" {
     provide { std.sys.Host } {
         let t = load()?
-        let cases = std.json.decode_bytes<Vec<EncodeCase>>(std.sys.Fs.read("$FIXTURES/encode.json")?)?
+        let dir = fixtures_dir()
+        let cases = std.json.decode_bytes<Vec<EncodeCase>>(std.sys.Fs.read("$dir/encode.json")?)?
         assert cases.len() == 310
         for c in cases {
             assert t.encode(c.text) == c.ids
@@ -43,7 +46,8 @@ test "encoding matches the reference" {
 test "decoding matches the reference, at once and one token at a time" {
     provide { std.sys.Host } {
         let t = load()?
-        let cases = std.json.decode_bytes<Vec<DecodeCase>>(std.sys.Fs.read("$FIXTURES/decode.json")?)?
+        let dir = fixtures_dir()
+        let cases = std.json.decode_bytes<Vec<DecodeCase>>(std.sys.Fs.read("$dir/decode.json")?)?
         assert cases.len() == 180
         for c in cases {
             assert t.decode(c.ids, false) == c.text
@@ -56,7 +60,8 @@ test "decoding matches the reference, at once and one token at a time" {
 test "chat prompts match the reference" {
     provide { std.sys.Host } {
         let t = load()?
-        let doc = std.json.Doc.parse(std.sys.Fs.read_text("$FIXTURES/chat.json")?)?
+        let dir = fixtures_dir()
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("$dir/chat.json")?)?
         let root = doc.root()
         assert root.len() == 92
         let it = root.elems()
@@ -167,6 +172,7 @@ test "bad chat requests are refused" {
     assert (try chat(r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":101}"#)) is .Err(_)
     assert (try chat(r#"{"messages":[{"role":"user","content":"x"}],"tools":[{"function":{"name":"a::b::c"}}]}"#)) is .Err(_)
     assert (try chat(r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":"low","tools":null}"#)) is .Ok(_)
+    assert (try chat(r#"{"messages":[{"role":"developer","content":"be brief"},{"role":"user","content":"hi"}]}"#)) is .Ok(_)
 }
 
 // Sampling.

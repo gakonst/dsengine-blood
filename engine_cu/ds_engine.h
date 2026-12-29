@@ -83,6 +83,11 @@ DS_ENGINE_API int32_t ds_engine_decode_step(ds_engine *engine, int32_t n, const 
 DS_ENGINE_API int32_t ds_engine_seq_len(const ds_engine *engine, int32_t seq);
 /* Empties seq so it can be reused. */
 DS_ENGINE_API int32_t ds_engine_seq_reset(ds_engine *engine, int32_t seq);
+/* Cuts seq back to at most new_len tokens, so that a prompt with the same start can go on from there.
+ * Returns the length kept, or a negative code. It can be less than new_len, even 0: an engine may only be
+ * able to go back to some positions. The caller appends whatever is missing. A new_len beyond the end
+ * changes nothing. Libraries from before this call lack the symbol, so look it up as optional. */
+DS_ENGINE_API int32_t ds_engine_seq_truncate(ds_engine *engine, int32_t seq, int32_t new_len);
 
 DS_ENGINE_API void ds_engine_get_stats(const ds_engine *engine, ds_engine_stats *out);
 DS_ENGINE_API const char *ds_engine_last_error(const ds_engine *engine);

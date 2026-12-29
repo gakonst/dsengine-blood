@@ -408,7 +408,7 @@ void ds_engine::each_rank(const std::function<void(Rank&)>& f) {
   if (!err.empty()) throw std::runtime_error(err);
 }
 
-void ds_engine::run(Batch& b, int* best, float* logits) {
+void ds_engine::run_batch(Batch& b, int* best, float* logits) {
   const int m = b.tok.size();
   for (int i = 0; i < m; ++i) {
     auto& h = hist[b.st[i].seq];
@@ -578,7 +578,7 @@ void ds_engine::create(const ds_engine_config& c) {
     CK(cudaStreamCreateWithFlags(&R.s, cudaStreamNonBlocking));
   });
   load_weights();
-  each_rank([&](Rank& R) { alloc_buffers(R); });
+  each_rank([&](Rank& R) { alloc_buffers(R), alloc_ckpt(R); });
   if (sh.tp > 1 && !getenv("DS_NO_FUSED")) {
     each_rank([&](Rank& R) { setup_fused(R); });
     fused = true;
