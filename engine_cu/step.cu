@@ -1,10 +1,10 @@
-// Fused decode of one token.
+// One resident grid, partitioned across the active tokens.
 //
 // One block per SM stays resident for the whole step. Every block keeps its own copy of the residual
 // stream in shared memory and repeats the cheap vector work (norms, quantisation, hyper-connection
 // mixing); only the matrix products are divided between blocks. Blocks meet at counters in device
 // memory, and GPUs exchange partial sums by writing them straight into each other's DecShared.
-#include "decode.h"
+#include "step.h"
 #include "select.h"
 
 namespace ds {
@@ -268,26 +268,13 @@ DEV void dots(Ctx& c, int n, R row, F emit) {
 DEV void absorb(Ctx& c, int which, int next) {
   float mix[MIX];
   for (int i = 0; i < MIX / 4; ++i) *(float4*)(mix + i * 4) = ((const float4*)c.g.mix[which])[i];
-  float4 y[3][8];
-#pragma unroll
-  for (int j = 0; j < 3; ++j)
-    if (c.tid + j * NT < DIM / 4)
-#pragma unroll
-      for (int k = 0; k < 8; ++k)
-        if (k < c.a.tp) y[j][k] = ((const float4*)c.g.recv[which][k])[c.tid + j * NT];
-#ifdef DS_PROFILE
-  { float z = mix[0] + mix[23]; for (auto& p : y) for (int k = 0; k < c.a.tp; ++k) z += p[k].x; if (z == 1.2345e33f) c.g.error = 2; }
-#endif
-  LAP(20);
+  const float4* y = (const float4*)c.g.reduced[which];
   float ss = 0;
 #pragma unroll
   for (int j = 0; j < 3; ++j) {
     const int i = c.tid + j * NT;
     if (i >= DIM / 4) continue;
-    float4 s = y[j][0];
-#pragma unroll
-    for (int k = 1; k < 8; ++k)
-      if (k < c.a.tp) s.x += y[j][k].x, s.y += y[j][k].y, s.z += y[j][k].z, s.w += y[j][k].w;
+    const float4 s = y[i];
     const float v[4] = {rb(s.x), rb(s.y), rb(s.z), rb(s.w)};
     float r[HC][4];
     for (int k = 0; k < HC; ++k) {
@@ -334,20 +321,22 @@ DEV void collapse(Ctx& c, const float* pre, const bf16* w) {
 // This block's part of the hyper-connection projection: 160 inputs of all 24 rows.
 DEV void mix_project(Ctx& c, const DecLayer& L, int which) {
   constexpr int SPAN = HC * DIM / 128;
-  if (c.b < 128 && c.tid < MIX * 20) {
-    int row = c.tid / 20, k = c.tid % 20;
-    const float* f = L.hc_fn[which] + (size_t)row * HC * DIM + c.b * SPAN + k * 8;
-    const bf16* x = c.m.h[0] + c.b * SPAN + k * 8;
-    float4 f0 = ((const float4*)f)[0], f1 = ((const float4*)f)[1];
-    float v = f0.x * b2f(x[0]) + f0.y * b2f(x[1]) + f0.z * b2f(x[2]) + f0.w * b2f(x[3]) + f1.x * b2f(x[4]) +
-              f1.y * b2f(x[5]) + f1.z * b2f(x[6]) + f1.w * b2f(x[7]);
-    c.m.out[c.tid] = v;
-  }
-  __syncthreads();
-  if (c.b < 128 && c.tid < MIX) {
-    float v = 0;
-    for (int k = 0; k < 20; ++k) v += c.m.out[c.tid * 20 + k];
-    c.g.mix_raw[which][c.b][c.tid] = v;
+  for (int b = c.b; b < 128; b += c.nb) {
+    if (c.tid < MIX * 20) {
+      int row = c.tid / 20, k = c.tid % 20;
+      const float* f = L.hc_fn[which] + (size_t)row * HC * DIM + b * SPAN + k * 8;
+      const bf16* x = c.m.h[0] + b * SPAN + k * 8;
+      float4 f0 = ((const float4*)f)[0], f1 = ((const float4*)f)[1];
+      c.m.out[c.tid] = f0.x * b2f(x[0]) + f0.y * b2f(x[1]) + f0.z * b2f(x[2]) + f0.w * b2f(x[3]) +
+                       f1.x * b2f(x[4]) + f1.y * b2f(x[5]) + f1.z * b2f(x[6]) + f1.w * b2f(x[7]);
+    }
+    __syncthreads();
+    if (c.tid < MIX) {
+      float v = 0;
+      for (int k = 0; k < 20; ++k) v += c.m.out[c.tid * 20 + k];
+      c.g.mix_raw[which][b][c.tid] = v;
+    }
+    __syncthreads();
   }
 }
 // One block turns the projections into mixing coefficients.
@@ -520,7 +509,6 @@ DEV void attn_values(Ctx& c, const DecLayer& L, int npos, int nwin, bool sel) {
   auto& s = c.m.at;
   const int hl = c.a.hl, tid = c.tid;
   if (c.b >= 64) return;
-  const int d0 = c.b * 8;
   for (int h = tid >> 5; h < hl; h += NW) {  // one warp per head
     float m = -1e30f, sum = 0;
     for (int i = tid & 31; i < npos; i += 32) m = fmaxf(m, s.s[h][i] = c.g.score[h][i]);
@@ -533,23 +521,26 @@ DEV void attn_values(Ctx& c, const DecLayer& L, int npos, int nwin, bool sel) {
     for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
     if ((tid & 31) == 0) c.m.out[h] = sum + expf(L.sink[h] - m);
   }
-  for (int n = tid; n < npos; n += NT) *(uint4*)s.kv[n] = *(const uint4*)(kv_row(c, L, n, nwin, sel) + d0);
-  __syncthreads();
-  const float2* rt = L.rope + (size_t)c.a.pos * (RD / 2);
-  // 8 lanes per (head, pair of dims).
-  for (int i = tid >> 3; i < hl * 4; i += NT / 8) {
-    const int h = i >> 2, p = i & 3;
-    float x = 0, y = 0;
-    for (int n = tid & 7; n < npos; n += 8) {
-      uint32_t u = ((const uint32_t*)s.kv[n])[p];
-      x += s.s[h][n] * lo_f(u), y += s.s[h][n] * hi_f(u);
+  for (int d0 = c.b * 8; d0 < HD; d0 += c.nb * 8) {
+    for (int n = tid; n < npos; n += NT) *(uint4*)s.kv[n] = *(const uint4*)(kv_row(c, L, n, nwin, sel) + d0);
+    __syncthreads();
+    const float2* rt = L.rope + (size_t)c.a.pos * (RD / 2);
+    // 8 lanes per (head, pair of dims).
+    for (int i = tid >> 3; i < hl * 4; i += NT / 8) {
+      const int h = i >> 2, p = i & 3;
+      float x = 0, y = 0;
+      for (int n = tid & 7; n < npos; n += 8) {
+        uint32_t u = ((const uint32_t*)s.kv[n])[p];
+        x += s.s[h][n] * lo_f(u), y += s.s[h][n] * hi_f(u);
+      }
+      for (int o = 1; o < 8; o <<= 1) x += __shfl_xor_sync(~0u, x, o), y += __shfl_xor_sync(~0u, y, o);
+      if (tid & 7) continue;
+      x = rb(x / c.m.out[h]), y = rb(y / c.m.out[h]);
+      const int d = d0 + p * 2;
+      if (d >= HD - RD) rope_inv(x, y, rt[(d - (HD - RD)) / 2]);
+      ((uint32_t*)c.g.o)[(h * HD + d) / 2] = pack_b(x, y);
     }
-    for (int o = 1; o < 8; o <<= 1) x += __shfl_xor_sync(~0u, x, o), y += __shfl_xor_sync(~0u, y, o);
-    if (tid & 7) continue;
-    x = rb(x / c.m.out[h]), y = rb(y / c.m.out[h]);
-    const int d = d0 + p * 2;
-    if (d >= HD - RD) rope_inv(x, y, rt[(d - (HD - RD)) / 2]);
-    ((uint32_t*)c.g.o)[(h * HD + d) / 2] = pack_b(x, y);
+    __syncthreads();
   }
 }
 
@@ -628,6 +619,46 @@ DEV void top6(Ctx& c, int* e, float* w) {
   for (int k = 0; k < TOPK; ++k) w[k] = w[k] / (sum + 1e-20f) * ROUTE_SCALE;
 }
 
+// A single naturally aligned system-scope transfer contains the complete
+// float and its generation. Blocks split the local fold over output dimensions.
+// The next exchange depends on the local barrier, preventing slot reuse
+// while a peer is still consuming this one.
+DEV void exchange(Ctx& c, int which, int layer, int first, int n) {
+  const unsigned tag = (c.a.step << 8) | unsigned(layer + 1);
+  for (int i = c.tid; i < n * 16; i += NT) {
+    int at = (first + i / 16 * c.nb) * 16 + i % 16;
+    uint64_t value = (uint64_t(tag) << 32) | __float_as_uint(c.m.out[i]);
+    for (int r = 0; r < c.a.tp; ++r) {
+      auto* dst = &c.a.peer[r]->recv[which][c.a.rank][at];
+      asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(dst), "l"(value) : "memory");
+    }
+  }
+}
+DEV void collect(Ctx& c, int which, int layer) {
+  const unsigned tag = (c.a.step << 8) | unsigned(layer + 1);
+  const long long start = clock64();
+  __syncthreads();
+  for (int i = c.b * NT + c.tid; i < DIM; i += c.nb * NT) {
+    float sum = 0;
+    for (int r = 0; r < c.a.tp; ++r) {
+      uint64_t value;
+      auto* src = &c.g.recv[which][r][i];
+      for (;;) {
+        asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(value) : "l"(src) : "memory");
+        if (unsigned(value >> 32) == tag) break;
+        if (clock64() - start > 4000000000LL || *(volatile unsigned*)&c.g.error) {
+          *(volatile unsigned*)&c.g.error = 1;
+          value = 0x7fc00000u;
+          break;
+        }
+      }
+      sum += __uint_as_float(unsigned(value));
+    }
+    c.g.reduced[which][i] = sum;
+  }
+  barrier(c, layer, which ? 10 : 7);
+}
+
 DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool& sel) {
   const DecArgs& a = c.a;
   Smem& m = c.m;
@@ -642,13 +673,17 @@ DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool
   quant_vec(c, m.v, DIM, m.a, m.sa);
   LAP(3);
   constexpr int QA = QLORA / 16, KV = HD / 16;
-  const int n0 = b < QA + KV ? 1 : 0;
-  if (n0) {
-    const bool is_kv = b >= QA;
-    gemv<false>(c, 1, DIM / 32, [&](int) {
-      return is_kv ? rg_job(L.wkv, L.wkv_s, b - QA, DIM / 32, false, m.a, m.sa) : rg_job(L.wq_a, L.wq_a_s, b, DIM / 32, false, m.a, m.sa);
+  for (int j = b; j < QA + KV; j += nb * 8) {
+    const int n = min(8, (QA + KV - j + nb - 1) / nb);
+    gemv<false>(c, n, DIM / 32, [&](int i) {
+      const int k = j + i * nb;
+      return k >= QA ? rg_job(L.wkv, L.wkv_s, k - QA, DIM / 32, false, m.a, m.sa)
+                     : rg_job(L.wq_a, L.wq_a_s, k, DIM / 32, false, m.a, m.sa);
     }, m.out);
-    if (tid < 16) (is_kv ? c.g.kv + (b - QA) * 16 : c.g.qa + b * 16)[tid] = f2b(m.out[tid]);
+    if (tid < n * 16) {
+      const int k = j + tid / 16 * nb;
+      (k >= QA ? c.g.kv + (k - QA) * 16 : c.g.qa + k * 16)[tid % 16] = f2b(m.out[tid]);
+    }
   }
   if (comp_src || indexing) {
     const int ncv = comp_src ? (L.ratio == 2 ? 2 * HD : HD) : 0, n = ncv + (indexing ? IDX_H : 0);
@@ -764,13 +799,17 @@ DEV void attention_half(Ctx& c, const DecLayer& L, int l, const float* pre, bool
       load_vec(c, c.g.o1 + DIM, k - DIM, m.v);
       quant_vec(c, m.v, k - DIM, m.a + DIM, m.sa + DIM / 32);
     }
-    gemv<false>(c, n, k / 32, [&](int j) { return rg_job(L.wo_b, L.wo_b_s, b + j * nb, k / 32, false, m.a, m.sa); }, m.out);
-    for (int i = tid; i < n * 4; i += NT)
-      for (int r = 0; r < a.tp; ++r)
-        ((float4*)a.peer[r]->recv[0][a.rank])[(b + i / 4 * nb) * 4 + i % 4] = ((const float4*)m.out)[i];
+    for (int j = 0; j < n; j += 8) {
+      const int nj = min(n - j, 8), first = b + j * nb;
+      gemv<false>(c, nj, k / 32, [&](int i) {
+        return rg_job(L.wo_b, L.wo_b_s, first + i * nb, k / 32, false, m.a, m.sa);
+      }, m.out);
+      exchange(c, 0, l, first, nj);
+      __syncthreads();
+    }
   }
   LAP(0);
-  xbarrier(c, l, 7);
+  collect(c, 0, l);
   LAP(7);
   absorb(c, 0, 1);
   LAP(8);
@@ -791,14 +830,14 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
        [&](int i, float v) { c.g.glog[b + i * nb] = v; });
   LAP(9);
   {
-    const int n = (2 * irg - b + nb - 1) / nb;
-    if (n > 0) {
+    for (int j0 = b; j0 < 2 * irg; j0 += nb * 8) {
+      const int n = min(8, (2 * irg - j0 + nb - 1) / nb);
       gemv<false>(c, n, DIM / 32, [&](int j) {
-        const int rg = b + j * nb, w = rg < irg ? 0 : 2;
+        const int rg = j0 + j * nb, w = rg < irg ? 0 : 2;
         return rg_job(L.sh[w], L.sh_s[w], rg % irg, DIM / 32, false, m.a, m.sa);
       }, m.out);
       for (int i = tid; i < n * 16; i += NT) {
-        const int rg = b + i / 16 * nb;
+        const int rg = j0 + i / 16 * nb;
         (rg < irg ? c.g.gate : c.g.up)[TOPK][(rg % irg) * 16 + i % 16] = f2b(m.out[i]);
       }
     }
@@ -888,39 +927,41 @@ DEV void expert_half(Ctx& c, const DecLayer& L, int l) {
   __syncthreads();
   LAP(13);
   {
-    const int n = (DIM / 16 - b + nb - 1) / nb;  // at most 3 row groups
-    float* ex = m.v;                             // [row group][expert][16]
-    gemv<true>(c, n * local, kbx, [&](int j) {
-      const int k = ord[j % local];
-      return rg_job(L.ex[1] + e[k] * L.ex_w_bytes[1], L.ex_s[1] + e[k] * L.ex_s_bytes[1], b + j / local * nb, kbx, true,
-                    m.a + j % local * kbx * 32, m.sa + j % local * kbx);
-    }, ex);
-    gemv<false>(c, n, ikb, [&](int j) {
-      return rg_job(L.sh[1], L.sh_s[1], b + j * nb, ikb, false, m.a + local * kbx * 32, m.sa + local * kbx);
-    }, m.out);
-    for (int i = tid; i < n * 16; i += NT) {
-      float s = 0;
-      for (int k = 0; k < local; ++k) s += ex[(i / 16 * local + k) * 16 + i % 16];
-      m.out[i] += s;
+    const int tiles = max(1, min(16, MAXP / max(1, local * ((kbx + 7) / 8))));
+    for (int first = b; first < DIM / 16; first += nb * tiles) {
+      const int n = min(tiles, (DIM / 16 - first + nb - 1) / nb);
+      float* ex = m.v;
+      gemv<true>(c, n * local, kbx, [&](int j) {
+        const int k = ord[j % local];
+        return rg_job(L.ex[1] + e[k] * L.ex_w_bytes[1], L.ex_s[1] + e[k] * L.ex_s_bytes[1],
+                      first + j / local * nb, kbx, true, m.a + j % local * kbx * 32, m.sa + j % local * kbx);
+      }, ex);
+      gemv<false>(c, n, ikb, [&](int j) {
+        return rg_job(L.sh[1], L.sh_s[1], first + j * nb, ikb, false, m.a + local * kbx * 32, m.sa + local * kbx);
+      }, m.out);
+      for (int i = tid; i < n * 16; i += NT) {
+        float s = 0;
+        for (int k = 0; k < local; ++k) s += ex[(i / 16 * local + k) * 16 + i % 16];
+        m.out[i] += s;
+      }
+      exchange(c, 1, l, first, n);
+      __syncthreads();
     }
-    __syncthreads();
-    for (int i = tid; i < n * 4; i += NT)
-      for (int r = 0; r < a.tp; ++r)
-        ((float4*)a.peer[r]->recv[1][a.rank])[(b + i / 4 * nb) * 4 + i % 4] = ((const float4*)m.out)[i];
   }
   LAP(14);
-  xbarrier(c, l, 10);
+  collect(c, 1, l);
   LAP(7);
   absorb(c, 1, 0);
   LAP(8);
 }
 
 // 128 registers is all a 512-thread block can have; the default for that width is half of it and spills.
-__global__ __maxnreg__(128) void decode_kernel(const DecArgs args) {
+__global__ __maxnreg__(128) void decode_kernel(const __grid_constant__ StepArgs batch) {
   extern __shared__ __align__(16) char raw[];
   Smem& m = *(Smem*)raw;
   const int tid = threadIdx.x;
-  if (tid == 0) m.args = args;
+  const auto& row = batch.row[blockIdx.y];
+  if (tid < sizeof(DecArgs) / 8) ((uint64_t*)&m.args)[tid] = ((const uint64_t*)&row)[tid];
   __syncthreads();
   const DecArgs& a = m.args;
   for (int i = tid; i < 80; i += NT)
@@ -969,9 +1010,14 @@ __global__ __maxnreg__(128) void decode_kernel(const DecArgs args) {
 
 }  // namespace
 
-void decode_fused(const DecArgs& a, cudaStream_t s) {
+void decode_step(const StepArgs& args, int rows, cudaStream_t s) {
+  const auto& a = args.row[0];
+  // A cohort's size can change on every call. Its arrival counters count
+  // blocks, so start them at zero before admitting another generation.
+  auto* g = a.peer[a.rank];
+  CK(cudaMemset2DAsync(g->count, sizeof(DecShared), 0, sizeof(g->count), rows, s));
   CK(cudaFuncSetAttribute(decode_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem)));
-  decode_kernel<<<a.blocks, NT, sizeof(Smem), s>>>(a);
+  decode_kernel<<<dim3(a.blocks, rows), NT, sizeof(Smem), s>>>(args);
   DS_LAUNCHED();
 }
 

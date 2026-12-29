@@ -1,4 +1,4 @@
-// Fused single-token decode: one kernel per GPU runs every layer (see decode.cu).
+// Resident decode: one grid per GPU, one block cohort per token.
 #pragma once
 #include "common.h"
 
@@ -21,10 +21,12 @@ struct alignas(16) DecLayer {
   int ratio, clen, eng_id;
 };
 
+constexpr int STEP_MAX = 32;
 constexpr int DEC_NB_MAX = 160, DEC_BAR = 16;
-// Buffers written by one phase and read by the next. One instance per GPU; peers write recv/ekv/flag.
+// Buffers written by one phase and read by the next. One instance per token per GPU; peers write recv/ekv/flag.
 struct DecShared {
-  float recv[2][8][DIM];  // partial sums pushed by each rank: after attention, after the experts
+  uint64_t recv[2][8][DIM];  // partial sums pushed by each rank: after attention, after the experts
+  float reduced[2][DIM];
   bf16 ekv[ENG_N];
   unsigned flag[8];       // last cross-GPU barrier each peer has passed into
   unsigned count[LAYERS + 1][DEC_BAR];
@@ -63,6 +65,7 @@ struct DecArgs {
   int tok, seq, pos, blocks;
   unsigned step;  // counts from 1, the same on every GPU
 };
-void decode_fused(const DecArgs& a, cudaStream_t s);
+struct StepArgs { DecArgs row[STEP_MAX]; };
+void decode_step(const StepArgs& a, int rows, cudaStream_t s);
 
 }  // namespace ds

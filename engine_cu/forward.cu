@@ -325,8 +325,9 @@ void ds_engine::setup_fused(Rank& R) {
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, R.gpu));
   R.dec_blocks = std::min(sms, DEC_NB_MAX);
-  R.dec = R.alloc<DecShared>(1);
-  CK(cudaMemset(R.dec, 0, sizeof(DecShared)));
+  const int rows = std::min(max_out, STEP_MAX);
+  R.dec = R.alloc<DecShared>(rows);
+  CK(cudaMemset(R.dec, 0, rows * sizeof(DecShared)));
   R.p_dec_best = R.pin<float>(DEC_NB_MAX), R.p_dec_best_i = R.pin<int>(DEC_NB_MAX);
   std::vector<DecLayer> v(LAYERS);
   for (int l = lb; l < le; ++l) {
@@ -367,23 +368,30 @@ void ds_engine::setup_fused(Rank& R) {
   CK(cudaMemcpy(R.dec_layers, v.data(), LAYERS * sizeof(DecLayer), cudaMemcpyHostToDevice));
 }
 
-void ds_engine::forward_one(Rank& R, const Batch& b) {
-  DecArgs a{};
-  a.L = R.dec_layers;
-  for (int k = 0; k < sh.tp; ++k) a.peer[k] = ranks[k]->dec;
-  a.embed = R.embed, a.norm = R.norm, a.head = R.head;
-  if (!cfg.no_engram)
-    for (int i = 0; i < 2; ++i) std::copy(b.erows[i].begin(), b.erows[i].end(), a.erows[i]);
-  a.best = R.p_dec_best, a.best_i = R.p_dec_best_i;
-  a.idx_scores = R.scores, a.idx_cand = R.cand, a.logits = b.want_logits ? R.logits : nullptr;
-  a.rank = R.r, a.tp = sh.tp, a.hl = sh.hl, a.gl = sh.gl, a.il = sh.il, a.vl = sh.vl, a.ring = ring, a.lb = lb, a.le = le;
-  a.cand_words = (clen[3] / CAND_SIZE + 31) / 32;
-  a.tok = b.tok[0], a.seq = b.st[0].seq, a.pos = b.st[0].pos, a.blocks = R.dec_blocks, a.step = dec_step;
+void ds_engine::forward_step(Rank& R, const Batch& b) {
+  StepArgs args{};
+  const int rows = b.tok.size(), blocks = R.dec_blocks / rows;
+  for (int t = 0; t < rows; ++t) {
+    auto& a = args.row[t];
+    a.L = R.dec_layers;
+    for (int k = 0; k < sh.tp; ++k) a.peer[k] = ranks[k]->dec + t;
+    a.embed = R.embed, a.norm = R.norm, a.head = R.head;
+    if (!cfg.no_engram)
+      for (int i = 0; i < 2; ++i) std::copy_n(b.erows[i].data() + t * ENG_COLS, ENG_COLS, a.erows[i]);
+    a.best = R.p_dec_best + t * blocks, a.best_i = R.p_dec_best_i + t * blocks;
+    a.cand_words = (clen[3] / CAND_SIZE + 31) / 32;
+    a.idx_scores = R.scores + size_t(t) * pad8(cfg.max_seq_len);
+    a.idx_cand = R.cand + size_t(t) * (a.cand_words + 1);
+    a.logits = b.want_logits ? R.logits + size_t(t) * sh.vl : nullptr;
+    a.rank = R.r, a.tp = sh.tp, a.hl = sh.hl, a.gl = sh.gl, a.il = sh.il, a.vl = sh.vl;
+    a.ring = ring, a.lb = lb, a.le = le;
+    a.tok = b.tok[t], a.seq = b.st[t].seq, a.pos = b.st[t].pos, a.blocks = blocks, a.step = dec_step;
+  }
 #ifdef DS_PROFILE
   CK(cudaMemset(R.dec->lap, 0, sizeof R.dec->lap));
 #endif
-  decode_fused(a, R.s);
-  if (b.want_logits) CK(cudaMemcpyAsync(R.p_logits, R.logits, (size_t)sh.vl * 4, cudaMemcpyDeviceToHost, R.s));
+  decode_step(args, rows, R.s);
+  if (b.want_logits) CK(cudaMemcpyAsync(R.p_logits, R.logits, (size_t)rows * sh.vl * 4, cudaMemcpyDeviceToHost, R.s));
   CK(cudaStreamSynchronize(R.s));
 #ifdef DS_PROFILE
   if (R.r == 0 && b.st[0].pos % 64 == 40) {
@@ -412,14 +420,17 @@ void ds_engine::forward_one(Rank& R, const Batch& b) {
     for (int k : order) if (work[k] > 0) fprintf(stderr, "  barrier %2d: work %7.1f us  wait %7.1f us\n", k, work[k] * us, idle[k] * us);
   }
 #endif
-  R.p_best_v[0] = -INFINITY;
-  for (int i = 0; i < R.dec_blocks; ++i)
-    if (R.p_dec_best[i] > R.p_best_v[0] || (R.p_dec_best[i] == R.p_best_v[0] && R.p_dec_best_i[i] < R.p_best_i[0]))
-      R.p_best_v[0] = R.p_dec_best[i], R.p_best_i[0] = R.p_dec_best_i[i];
-  if (!std::isfinite(R.p_best_v[0])) {
-    unsigned e = 0;
-    CK(cudaMemcpy(&e, &R.dec->error, 4, cudaMemcpyDeviceToHost));
-    throw std::runtime_error(e ? "fused decode timed out at a barrier" : "fused decode produced no finite logit");
+  for (int t = 0; t < rows; ++t) {
+    R.p_best_v[t] = -INFINITY;
+    const auto& a = args.row[t];
+    for (int i = 0; i < blocks; ++i)
+      if (a.best[i] > R.p_best_v[t] || (a.best[i] == R.p_best_v[t] && a.best_i[i] < R.p_best_i[t]))
+        R.p_best_v[t] = a.best[i], R.p_best_i[t] = a.best_i[i];
+    if (!std::isfinite(R.p_best_v[t])) {
+      unsigned error = 0;
+      CK(cudaMemcpy(&error, &R.dec[t].error, 4, cudaMemcpyDeviceToHost));
+      throw std::runtime_error(error ? "resident decode timed out at a barrier" : "resident decode produced no finite logit");
+    }
   }
 }
 
@@ -466,9 +477,9 @@ void ds_engine::run_batch(Batch& b, int* best, float* logits) {
       }
     }
   }
-  const bool one = fused && m == 1;
+  const bool one = fused && (m == 1 || (b.decode && m <= STEP_MAX && ranks[0]->dec_blocks >= 4 * m));
   if (one) ++dec_step;
-  each_rank([&](Rank& R) { one ? forward_one(R, b) : forward(R, b); });
+  each_rank([&](Rank& R) { one ? forward_step(R, b) : forward(R, b); });
   for (size_t i = 0; i < b.out_rows.size(); ++i) {
     float v = -INFINITY;
     for (auto& R : ranks) {
@@ -704,6 +715,7 @@ int32_t ds_engine_decode_step(ds_engine* e, int32_t n, const int32_t* seqs, cons
   return guarded(e, [&]() -> int32_t {
     if (n < 1 || n > e->cfg.max_seqs || !seqs || !tokens || !next) return bad(e, DS_ENGINE_ERR_ARG, "bad argument");
     Batch b;
+    b.decode = true;
     std::vector<bool> seen(e->cfg.max_seqs);
     for (int i = 0; i < n; ++i) {
       if (seqs[i] < 0 || seqs[i] >= e->cfg.max_seqs || seen[seqs[i]] || tokens[i] < 0 || tokens[i] >= VOCAB)

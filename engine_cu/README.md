@@ -12,9 +12,9 @@ The weights are split evenly over 1, 2, 4 or 8 GPUs. Attention heads, output gro
 | File | Contents |
 |---|---|
 | weights.cu | memory-maps the checkpoint, slices it, reorders it on the GPU into the layout in common.h |
-| forward.cu | the batched forward pass (prefill, multi-sequence decode), construction, C ABI |
+| forward.cu | the batched forward pass (prefill, decode dispatch), construction, C ABI |
 | ops_*.cu | its kernels |
-| decode.cu | single-token decode: one kernel per GPU runs all layers, synchronising on the GPU |
+| step.cu | resident decode for 1–32 tokens: one kernel per GPU runs all layers, synchronising on the GPU |
 | cli_probe.cpp | ds_probe, which loads the library with dlopen |
 | tools/ref_check.py | compares each layer with the checkpoint's own inference/model.py (needs torch) |
 | tools/gen_tables.py | regenerates tables/ |
@@ -32,5 +32,4 @@ The released 1214 weights can collapse on short prompts: some early tokens are r
 ## Limits
 
 - Text only. The vision encoder and the DSpark draft layers are not loaded.
-- Batches of more than one sequence use the batched path, which is several times slower per step than the fused one.
 - Compressed KV and window KV are kept as bf16 after their FP4 or FP8 round trip, not packed.

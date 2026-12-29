@@ -12,7 +12,7 @@
 #include <thread>
 #include <vector>
 #include "common.h"
-#include "decode.h"
+#include "step.h"
 #include "ds_engine.h"
 
 namespace ds {
@@ -197,7 +197,7 @@ struct Batch {
   std::vector<int> out_rows;  // rows whose logits are wanted
   std::vector<int64_t> erows[2];
   int max_visible[3] = {0, 0, 0};  // most compressed positions any token sees, by ratio
-  bool want_logits = false;
+  bool want_logits = false, decode = false;
 };
 
 }  // namespace ds
@@ -235,6 +235,6 @@ struct ds_engine {
   int ckpt_slots() const;
   void alloc_ckpt(ds::Rank& R);
   void forward(ds::Rank& R, const ds::Batch& b);
-  void forward_one(ds::Rank& R, const ds::Batch& b);  // single token, fused kernel
+  void forward_step(ds::Rank& R, const ds::Batch& b);  // one resident grid for the batch
   void setup_fused(ds::Rank& R);
 };
