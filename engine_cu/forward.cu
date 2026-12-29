@@ -92,13 +92,22 @@ void ds_engine::forward(Rank& R, const Batch& b) {
   auto reduce = [&](int layer, int k) {
     const float* parts[8];
     for (int i = 0; i < tp; ++i) parts[i] = ranks[i]->part[k];
-    if (tp > 1) {
-      CK(cudaEventRecord(R.ev[layer * 2 + k], s));
+    auto sync = [&](int event) {
+      CK(cudaEventRecord(R.ev[event], s));
       gate->wait();
       for (int i = 0; i < tp; ++i)
-        if (i != r) CK(cudaStreamWaitEvent(s, ranks[i]->ev[layer * 2 + k], 0));
+        if (i != r) CK(cudaStreamWaitEvent(s, ranks[i]->ev[event], 0));
+    };
+    if (tp > 1) sync(layer * 2 + k);
+    if (m >= 128 && (tp == 4 || tp == 2)) {
+      bf16* outputs[8];
+      for (int i = 0; i < tp; ++i) outputs[i] = ranks[i]->y;
+      reduce_slice(parts, outputs, r, tp, (size_t)m * DIM, s);
+      // No rank can consume its local output until every writer finishes.
+      sync(LAYERS * 2 + layer * 2 + k);
+    } else {
+      all_reduce(parts, tp, R.y, (size_t)m * DIM, s);
     }
-    all_reduce(parts, tp, R.y, (size_t)m * DIM, s);
   };
   auto project = [&](bool f32, const MMJob& job, cudaStream_t stream) {
 #ifdef DS_PREFILL_LT
@@ -537,7 +546,7 @@ void ds_engine::alloc_buffers(Rank& R) {
   if (!getenv("DS_NO_LT")) init_lt(R, max_m);
 #endif
   init_experts(R, max_m, sh.il);
-  R.ev.resize(LAYERS * 2);
+  R.ev.resize(LAYERS * 4);
   for (auto& e : R.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
 }
 

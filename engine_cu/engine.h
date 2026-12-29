@@ -54,6 +54,7 @@ struct Shape {
   explicit Shape(int tp) : tp(tp), hl(HEADS / tp), gl(OGROUPS / tp), il(INTER / tp), vl(VOCAB / tp) {}
 };
 
+void reduce_slice(const float* const* parts, bf16* const* outputs, int rank, int tp, size_t n, cudaStream_t s);
 struct ExpertScratch;
 struct PrefillLt;
 struct Rank {

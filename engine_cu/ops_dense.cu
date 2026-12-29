@@ -355,6 +355,40 @@ void all_reduce(const float* const* parts, int tp, bf16* y, size_t n, cudaStream
   DS_LAUNCHED();
 }
 
+// The owner of each slice reads peers in rank order, rounds only once,
+// and broadcasts the same BF16 result to every peer over NVLink.
+struct Outputs {
+  bf16* p[8];
+};
+template <int TP>
+__global__ void reduce_slice_kernel(Parts ps, Outputs ys, size_t start, size_t count) {
+  size_t j = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= count) return;
+  size_t i = start + j;
+  float4 u[TP];
+#pragma unroll
+  for (int r = 0; r < TP; ++r) u[r] = ((const float4*)ps.p[r])[i];
+  float4 v = u[0];
+#pragma unroll
+  for (int r = 1; r < TP; ++r) {
+    v.x += u[r].x; v.y += u[r].y; v.z += u[r].z; v.w += u[r].w;
+  }
+  uint2 result{pack_b(v.x, v.y), pack_b(v.z, v.w)};
+#pragma unroll
+  for (int r = 0; r < TP; ++r) ((uint2*)ys.p[r])[i] = result;
+}
+void reduce_slice(const float* const* parts, bf16* const* outputs, int rank, int tp, size_t n, cudaStream_t s) {
+  Parts ps{};
+  Outputs ys{};
+  for (int i = 0; i < tp; ++i) ps.p[i] = parts[i], ys.p[i] = outputs[i];
+  size_t count = n / (tp * 4);
+  int blocks = (count + 255) / 256;
+  if (tp == 4) reduce_slice_kernel<4><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
+  else if (tp == 2) reduce_slice_kernel<2><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
+  else throw std::runtime_error("unsupported reduction group");
+  DS_LAUNCHED();
+}
+
 __global__ void embed_kernel(const bf16* table, const int* tok, bf16* h, float* mix) {
   size_t t = blockIdx.x;
   const uint4* e = (const uint4*)(table + (size_t)tok[t] * DIM);
