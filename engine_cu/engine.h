@@ -73,7 +73,9 @@ struct Graph {
 };
 struct EpBuffers {
   int *start = nullptr, *ids = nullptr;
-  float *weights = nullptr, *partial = nullptr;
+  float *weights = nullptr;
+  bf16 *partial = nullptr;
+  int partial_stride = 0;
   uint8_t *x = nullptr, *scales = nullptr;
 };
 struct Rank {
@@ -81,8 +83,9 @@ struct Rank {
   int* p_start = nullptr;
   ExpertScratch* experts = nullptr;
   PrefillLt* lt = nullptr;
-  int r = 0, gpu = 0, first_expert = 0, local_experts = EXPERTS;
-  cudaStream_t s = nullptr;
+  int r = 0, gpu = 0, first_expert = 0, local_experts = EXPERTS, last_draft_stride = 0;
+  cudaStream_t s = nullptr, s_sh = nullptr;
+  cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
   std::vector<void*> dev, host;
   size_t bytes = 0;
   LayerW L[LAYERS + MTP];

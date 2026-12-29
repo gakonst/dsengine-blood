@@ -210,32 +210,43 @@ __global__ void hc_partial(const bf16* h, int rows, const float* fn, float* part
   constexpr int K = HC * DIM, Span = K / (4 * HC_SPLITS);
   const int t = blockIdx.x * Rows, split = blockIdx.y;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  __shared__ uint2 hs[Rows][32];
   float acc[Rows][3] = {}, ss[Rows] = {};
 #pragma unroll
   for (int j = 0; j < Span; j += 32) {
-    int i = split * Span + j + lane;
+    const int i = split * Span + j + lane;
+    // Load each row of h ONCE across the 8 warps into shared memory (8x less HBM/L2 traffic).
+    for (int n = warp; n < Rows; n += 8) {
+      const bf16* x = h + (size_t)min(t + n, rows - 1) * K;
+      uint2 u = ((const uint2*)x)[i];
+      hs[n][lane] = u;
+      float v0 = lo_f(u.x), v1 = hi_f(u.x), v2 = lo_f(u.y), v3 = hi_f(u.y);
+      ss[n] += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+    }
+    __syncthreads();
     float4 w[3];
+#pragma unroll
     for (int r = 0; r < 3; ++r) w[r] = ((const float4*)(fn + (size_t)(warp * 3 + r) * K))[i];
 #pragma unroll
     for (int n = 0; n < Rows; ++n) {
-      const bf16* x = h + (size_t)min(t + n, rows - 1) * K;
-      uint2 u = ((const uint2*)x)[i];
-      float v[4] = {lo_f(u.x), hi_f(u.x), lo_f(u.y), hi_f(u.y)};
+      uint2 u = hs[n][lane];
+      float v0 = lo_f(u.x), v1 = hi_f(u.x), v2 = lo_f(u.y), v3 = hi_f(u.y);
+#pragma unroll
       for (int r = 0; r < 3; ++r)
-        acc[n][r] += v[0] * w[r].x + v[1] * w[r].y + v[2] * w[r].z + v[3] * w[r].w;
-      if (warp == 0) ss[n] += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+        acc[n][r] += v0 * w[r].x + v1 * w[r].y + v2 * w[r].z + v3 * w[r].w;
     }
+    __syncthreads();
   }
 #pragma unroll
   for (int n = 0; n < Rows; ++n) {
     for (int o = 16; o; o >>= 1) {
       for (int r = 0; r < 3; ++r) acc[n][r] += __shfl_down_sync(~0u, acc[n][r], o);
-      ss[n] += __shfl_down_sync(~0u, ss[n], o);
+      if ((n & 7) == warp) ss[n] += __shfl_down_sync(~0u, ss[n], o);
     }
     if (lane == 0 && t + n < rows) {
       float* p = partial + ((size_t)(t + n) * HC_SPLITS + split) * 32;
       for (int r = 0; r < 3; ++r) p[warp * 3 + r] = acc[n][r];
-      if (!warp) p[MIX] = ss[n];
+      if ((n & 7) == warp) p[MIX] = ss[n];
     }
   }
 }
@@ -268,10 +279,45 @@ DEV void hc_finish(int t, const MixFinish& args) {
   }
   if (lane < 16) out[8 + e] = c;
 }
+template<int Rows>
+__global__ void hc_partial_direct(const bf16* h, int rows, const float* fn, float* partial) {
+  constexpr int K = HC * DIM, Span = K / (4 * HC_SPLITS);
+  const int t = blockIdx.x * Rows, split = blockIdx.y;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  float acc[Rows][3] = {}, ss[Rows] = {};
+#pragma unroll
+  for (int j = 0; j < Span; j += 32) {
+    int i = split * Span + j + lane;
+    float4 w[3];
+    for (int r = 0; r < 3; ++r) w[r] = ((const float4*)(fn + (size_t)(warp * 3 + r) * K))[i];
+#pragma unroll
+    for (int n = 0; n < Rows; ++n) {
+      const bf16* x = h + (size_t)min(t + n, rows - 1) * K;
+      uint2 u = ((const uint2*)x)[i];
+      float v[4] = {lo_f(u.x), hi_f(u.x), lo_f(u.y), hi_f(u.y)};
+      for (int r = 0; r < 3; ++r)
+        acc[n][r] += v[0] * w[r].x + v[1] * w[r].y + v[2] * w[r].z + v[3] * w[r].w;
+      if (warp == 0) ss[n] += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+    }
+  }
+#pragma unroll
+  for (int n = 0; n < Rows; ++n) {
+    for (int o = 16; o; o >>= 1) {
+      for (int r = 0; r < 3; ++r) acc[n][r] += __shfl_down_sync(~0u, acc[n][r], o);
+      ss[n] += __shfl_down_sync(~0u, ss[n], o);
+    }
+    if (lane == 0 && t + n < rows) {
+      float* p = partial + ((size_t)(t + n) * HC_SPLITS + split) * 32;
+      for (int r = 0; r < 3; ++r) p[warp * 3 + r] = acc[n][r];
+      if (!warp) p[MIX] = ss[n];
+    }
+  }
+}
 void hc_project(const bf16* h, int m, const float* fn, float* partial, cudaStream_t s) {
   static_assert(HC_SPLITS * 32 <= DIM);
-  if (m >= 32) hc_partial<4><<<dim3((m + 3) / 4, HC_SPLITS), 256, 0, s>>>(h, m, fn, partial);
-  else hc_partial<1><<<dim3(m, HC_SPLITS), 256, 0, s>>>(h, m, fn, partial);
+  if (m >= 256) hc_partial<8><<<dim3((m + 7) / 8, HC_SPLITS), 256, 0, s>>>(h, m, fn, partial);
+  else if (m >= 32) hc_partial_direct<4><<<dim3((m + 3) / 4, HC_SPLITS), 256, 0, s>>>(h, m, fn, partial);
+  else hc_partial_direct<1><<<dim3(m, HC_SPLITS), 256, 0, s>>>(h, m, fn, partial);
   DS_LAUNCHED();
 }
 
@@ -338,25 +384,48 @@ void norm_quant(const bf16* in, int m, int k, const bf16* w, bf16* x, uint8_t* a
   DS_LAUNCHED();
 }
 
-// h[t][c] = post[c] * y[t] + sum_j comb[j][c] * h[t][j]
-__global__ void hc_post_kernel(bf16* h, const float* mix, const bf16* y, size_t total) {
+// h[t][c] = post[c] * y[t] + sum_j comb[j][c] * h[t][j] (8 bf16 / uint4 per thread)
+__global__ void hc_post_kernel(bf16* h, const float* mix, const bf16* y, size_t total_u4) {
+  constexpr int W = DIM / 8;
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= total) return;
-  size_t t = i / DIM;
-  int d = i % DIM;
+  if (i >= total_u4) return;
+  size_t t = i / W;
+  int d = int(i % W);
   const float* p = mix + t * MIX;
-  bf16* ht = h + t * HC * DIM + d;
-  float r[HC], yv = b2f(y[i]);
-  for (int c = 0; c < HC; ++c) r[c] = b2f(ht[c * DIM]);
+  uint4 y4 = reinterpret_cast<const uint4*>(y)[i];
+  auto* hp = reinterpret_cast<uint4*>(h + t * HC * DIM) + d;
+  uint32_t hw[HC][4];
+#pragma unroll
   for (int c = 0; c < HC; ++c) {
-    float v = 0;
-    for (int j = 0; j < HC; ++j) v += p[8 + j * HC + c] * r[j];
-    ht[c * DIM] = f2b(p[4 + c] * yv + v);
+    uint4 u = hp[c * W];
+    hw[c][0] = u.x; hw[c][1] = u.y; hw[c][2] = u.z; hw[c][3] = u.w;
   }
+  uint32_t yw[4] = {y4.x, y4.y, y4.z, y4.w};
+  uint32_t out[HC][4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    float yl = lo_f(yw[k]), yh = hi_f(yw[k]);
+    float rl[HC], rh[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) { rl[c] = lo_f(hw[c][k]); rh[c] = hi_f(hw[c][k]); }
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+      float vl = 0, vh = 0;
+#pragma unroll
+      for (int j = 0; j < HC; ++j) {
+        float w = p[8 + j * HC + c];
+        vl += w * rl[j];
+        vh += w * rh[j];
+      }
+      out[c][k] = pack_b(p[4 + c] * yl + vl, p[4 + c] * yh + vh);
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < HC; ++c) hp[c * W] = {out[c][0], out[c][1], out[c][2], out[c][3]};
 }
 void hc_post(bf16* h, const float* mix, const bf16* y, int m, cudaStream_t s) {
-  size_t total = (size_t)m * DIM;
-  hc_post_kernel<<<(total + 255) / 256, 256, 0, s>>>(h, mix, y, total);
+  size_t total_u4 = (size_t)m * (DIM / 8);
+  hc_post_kernel<<<(total_u4 + 255) / 256, 256, 0, s>>>(h, mix, y, total_u4);
   DS_LAUNCHED();
 }
 
@@ -499,6 +568,7 @@ __global__ void lt_round(float* y, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) y[i] = rb(y[i]);
 }
+
 struct LtPlan {
   cublasLtMatrixLayout_t w{}, x{}, y{};
   cublasLtMatmulDesc_t op{};
@@ -574,7 +644,7 @@ void init_lt(Rank& R, int max_m) {
   lt.sf = R.alloc<uint32_t>(std::max<size_t>(size_t((max_m + 127) / 128) * widest,
                                              size_t((std::min(max_m, 512) + 127) / 128) * OGROUPS * 8 * HD));
   for (auto& L : R.L) if (L.loaded) {
-    // Place paired projections next to each other. Keep the individual
+// Place paired projections next to each other. Keep the individual
     // pointers for the fallback and DSpark seed projection.
     auto pair = [&](QW a, QW b) {
       int offset = (a.n16 * 16 + 127) & ~127;

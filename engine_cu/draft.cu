@@ -185,9 +185,9 @@ void ds_engine::speculate(Batch& b, int* next, int count, int stride, int* count
       int at[8] = {};
       for (int j = 0; j < n; ++j) {
         const int r = draft.st[j * DRAFT].seq % 8;
-        const int rows = local[r].st.size() / DRAFT;
+        const int stride_r = ranks[r]->last_draft_stride;
         for (int p = 0; p < count; ++p) {
-          const int k = p * rows + at[r];
+          const int k = p * stride_r + at[r];
           if (!std::isfinite(ranks[r]->p_best_v[k])) throw std::runtime_error("non-finite draft logits");
           ids[j][p + 1] = ranks[r]->p_best_i[k];
         }

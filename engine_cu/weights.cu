@@ -323,7 +323,8 @@ void ds_engine::load_weights() {
           QW q = L.ex[i];
           q.w += e * L.ex_w[i];
           q.s += e * L.ex_s[i];
-          std::string b = ff + "experts." + std::to_string(e + first) + ".w" + std::to_string(i + 1);
+          const int ge = sh.dp ? e * 8 + R.r : e + first;
+          std::string b = ff + "experts." + std::to_string(ge) + ".w" + std::to_string(i + 1);
           if (i == 1) put(b, true, DIM, INTER, 0, DIM, (r * width) % INTER, width, q);
           else put(b, true, INTER, DIM, (r * width) % INTER, width, 0, DIM, q);
         }

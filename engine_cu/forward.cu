@@ -115,7 +115,20 @@ void ds_engine::forward(Rank& R, const Batch& b) {
   // The miss count changes on almost every speculative call. Bucket
   // those graphs only; ordinary decode stays exact. Extra target queries
   // read the last real row but never write its caches or half-pair state.
-  if (!sh.dp && !b.exact_rows && (b.draft || b.batched)) {
+  if (sh.dp && rows > 0 && (b.draft || b.decode)) {
+    const int group = b.draft ? DRAFT : 1;
+    static constexpr int kDpDraftBuckets[] = {5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100, 120, 160, 200, 240, 320, 400, 480, 640};
+    static constexpr int kDpDecodeBuckets[] = {1, 2, 4, 6, 12, 18, 24, 30, 36, 48, 60, 72, 96, 120, 144, 192, 240, 288, 384, 480, 576, 768};
+    int bucket = 0;
+    if (b.draft) {
+      for (int c : kDpDraftBuckets) if (c >= rows) { bucket = c; break; }
+      if (!bucket) bucket = ((rows + 19) / 20) * 20;
+    } else {
+      for (int c : kDpDecodeBuckets) if (c >= rows) { bucket = c; break; }
+      if (!bucket) bucket = ((rows + 23) / 24) * 24;
+    }
+    m = std::min(bucket, max_out / group * group);
+  } else if (!sh.dp && !b.exact_rows && (b.draft || b.batched)) {
     const int group = b.draft ? DRAFT : 1;
     static constexpr int kDraftBuckets[] = {15, 20, 30, 40, 60, 80, 120, 160, 240, 320, 480, 640, 960, 1280};
     static constexpr int kVerifyBuckets[] = {16, 24, 32, 48, 64, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024, 1536, 2048};
@@ -184,7 +197,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
       auto result = cudaGraphInstantiate(&exec, graph, 0);
       cudaGraphDestroy(graph);
       CK(result);
-      if (cache.size() == 16) {
+      if (cache.size() == 256) {
         CK(cudaGraphExecDestroy(cache.front().exec));
         cache.erase(cache.begin());
       }
@@ -198,7 +211,8 @@ void ds_engine::forward(Rank& R, const Batch& b) {
   }
   const size_t no = b.out_rows.size();
   if (sh.dp && b.draft && m) {
-    const int predictions = m / DRAFT * b.proposals;
+    R.last_draft_stride = m / DRAFT;
+    const int predictions = R.last_draft_stride * b.proposals;
     CK(cudaMemcpyAsync(R.p_best_i, R.best_i, predictions * sizeof(int), cudaMemcpyDeviceToHost, s));
     CK(cudaMemcpyAsync(R.p_best_v, R.best_v, predictions * sizeof(float), cudaMemcpyDeviceToHost, s));
   }
@@ -281,6 +295,22 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
   // Every rank, including a rank with no local queries, participates in
   // exactly these two rendezvous per layer. The next dispatch fence also
   // protects return slots while a slower owner finishes reading them.
+  auto launch_shared = [&](const LayerW& L, cudaStream_t st) {
+    const int up = (sh.il + 127) & ~127;
+    bool paired_sh = false;
+#ifdef DS_PREFILL_LT
+    paired_sh = allow_pairs && R.lt &&
+                lt_dense(R.lt, {L.sh[0].w, L.sh[0].s, R.a1, R.sa1, nullptr, R.g, (up + sh.il) / 16,
+                                L.sh[0].kb, m, up + sh.il}, false, st);
+#endif
+    if (!paired_sh) {
+      project(false, MMJob{L.sh[0].w, L.sh[0].s, R.a1, R.sa1, nullptr, R.g, L.sh[0].n16, L.sh[0].kb, m, sh.il}, st);
+      project(false, MMJob{L.sh[2].w, L.sh[2].s, R.a1, R.sa1, nullptr, R.u, L.sh[2].n16, L.sh[2].kb, m, sh.il}, st);
+    }
+    swiglu_quant(R.g, paired_sh ? R.g + up : R.u, nullptr, nullptr, m, sh.il, R.ae, R.sae, st,
+                 paired_sh ? up + sh.il : sh.il);
+    project(true, MMJob{L.sh[1].w, L.sh[1].s, R.ae, R.sae, nullptr, R.shout, L.sh[1].n16, L.sh[1].kb, m, DIM}, st);
+  };
   auto exchange = [&](const LayerW& L) {
     if (m) {
       if (b.draft)
@@ -288,6 +318,12 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
       else
         ep_dispatch<EXPERTS / 8, TOPK><<<dim3(m, TOPK), 128, 0, s>>>(ep, r, R.ridx, R.rwt, R.a1, R.sa1);
       DS_LAUNCHED();
+      // Fork shared expert AFTER ep_dispatch so NVLink pushes start with zero SM contention,
+      // and shared expert overlaps with sync + grouped_experts + ep_return + sync.
+      CK(cudaEventRecord(R.ev_fork, s));
+      CK(cudaStreamWaitEvent(R.s_sh, R.ev_fork, 0));
+      launch_shared(L, R.s_sh);
+      CK(cudaEventRecord(R.ev_join, R.s_sh));
     }
     sync();
     lap("dispatch");
@@ -295,8 +331,10 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     lap("experts");
     ep_return<<<b.start[8], 256, 0, s>>>(ep, r, R.tokslot, R.ex);
     DS_LAUNCHED();
+    lap("ep_ret_k");
     sync();
-    lap("return");
+    lap("ep_ret_sync");
+    if (m) CK(cudaStreamWaitEvent(s, R.ev_join, 0));
   };
   bool have_topk = false;
   const int begin = b.draft ? LAYERS : lb, end = b.draft ? LAYERS + MTP : le;
@@ -412,6 +450,12 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     const int il = sh.expert_width();
     if (sh.dp) {
       exchange(L);
+      if (b.draft)
+        ep_finish<MTP_EXPERTS / 8, MTP_TOPK><<<m, 256, 0, s>>>(R.ridx, R.ep.partial, R.ep.partial_stride, R.shout, R.y);
+      else
+        ep_finish<EXPERTS / 8, TOPK><<<m, 256, 0, s>>>(R.ridx, R.ep.partial, R.ep.partial_stride, R.shout, R.y);
+      DS_LAUNCHED();
+      lap("shared,sum");
     } else if (R.experts) {
       grouped_experts(R, L, m, il);
       lap("experts");
@@ -469,26 +513,20 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
              R.p_offs + 2 * EXPERTS, s);
       lap("experts out");
     }
-    const int up = (sh.il + 127) & ~127;
-    const bool paired = pair(L.sh[0], up + sh.il, R.g);
-    if (!paired) {
-      dense(false, L.sh[0], R.a1, R.sa1, R.g, sh.il);
-      dense(false, L.sh[2], R.a1, R.sa1, R.u, sh.il);
-    }
-    swiglu_quant(R.g, paired ? R.g + up : R.u, nullptr, nullptr, m, sh.il, R.ae, R.sae, s,
-                  paired ? up + sh.il : sh.il);
-    dense(true, L.sh[1], R.ae, R.sae, R.shout, DIM);
-    if (sh.dp) {
-      if (b.draft)
-        ep_finish<MTP_EXPERTS / 8, MTP_TOPK><<<m, 256, 0, s>>>(R.ridx, R.ep.partial, R.shout, R.y);
-      else
-        ep_finish<EXPERTS / 8, TOPK><<<m, 256, 0, s>>>(R.ridx, R.ep.partial, R.shout, R.y);
-      DS_LAUNCHED();
-    } else {
+    if (!sh.dp) {
+      const int up = (sh.il + 127) & ~127;
+      const bool paired = pair(L.sh[0], up + sh.il, R.g);
+      if (!paired) {
+        dense(false, L.sh[0], R.a1, R.sa1, R.g, sh.il);
+        dense(false, L.sh[2], R.a1, R.sa1, R.u, sh.il);
+      }
+      swiglu_quant(R.g, paired ? R.g + up : R.u, nullptr, nullptr, m, sh.il, R.ae, R.sae, s,
+                    paired ? up + sh.il : sh.il);
+      dense(true, L.sh[1], R.ae, R.sae, R.shout, DIM);
       moe_sum(R.ex, R.tokslot, R.shout, m, R.part[1], s);
       reduce(1);
+      lap("shared,sum");
     }
-    lap("shared,sum");
     trace(R, "moe", l, R.y, false, (size_t)m * DIM);
     dump(R, "moe" + std::to_string(l), R.y, (size_t)m * DIM * 2);
     hc_post(R.h, mixF, R.y, m, s);
@@ -696,9 +734,14 @@ std::array<Batch, 8> ds_engine::partition(const Batch& b) const {
   // Bucket only the total EP extent. Real local query grids stay exact:
   // no padded row can ever read or update a cache. Unused inbox metadata
   // stays in group zero, so no tile or return is issued for that suffix.
-  if ((b.decode || b.draft) && start[8] > 64) {
-    const int align = start[8] <= 512 ? 32 : 128;
-    start[8] = std::min(max_m * std::min(8, cfg.max_seqs), (start[8] + align - 1) & -align);
+  if ((b.decode || b.draft) && start[8] > 0) {
+    static constexpr int kEpBuckets[] = {
+        32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096};
+    const int cap = max_m * std::min(8, cfg.max_seqs);
+    int bkt = 0;
+    for (int c : kEpBuckets) if (c >= start[8]) { bkt = c; break; }
+    if (!bkt) bkt = (start[8] + 511) & ~511;
+    start[8] = std::min(cap, bkt);
   }
   for (auto& q : local) {
     q.start = start;
@@ -797,7 +840,8 @@ void ds_engine::alloc_buffers(Rank& R) {
     R.ep.weights = R.alloc<float>(routed * TOPK);
     R.ep.x = R.alloc<uint8_t>(routed * DIM);
     R.ep.scales = R.alloc<uint8_t>(routed * DIM / 32);
-    R.ep.partial = R.alloc<float>(m * 8 * DIM);
+    R.ep.partial = R.alloc<bf16>(8 * m * DIM);
+    R.ep.partial_stride = int(m);
   }
   if (drafts) {
     R.hidden = R.alloc<bf16>(m * MTP * DIM);
@@ -932,6 +976,9 @@ void ds_engine::create(const ds_engine_config& c) {
         else CK(e);
       }
     CK(cudaStreamCreateWithFlags(&R.s, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&R.s_sh, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&R.ev_fork, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&R.ev_join, cudaEventDisableTiming));
   });
   load_weights();
   each_rank([&](Rank& R) { alloc_buffers(R), alloc_ckpt(R), init_stream(R); });
@@ -946,6 +993,7 @@ ds_engine::~ds_engine() {
   for (auto& R : ranks) {
     if (cudaSetDevice(R->gpu) != cudaSuccess) continue;
     if (R->s) cudaStreamSynchronize(R->s);
+    if (R->s_sh) cudaStreamSynchronize(R->s_sh);
 #ifdef DS_PREFILL_LT
     destroy_lt(R->lt);
 #endif
@@ -953,6 +1001,9 @@ ds_engine::~ds_engine() {
     for (auto& g : R->graphs) cudaGraphExecDestroy(g.exec);
     for (void* p : R->dev) cudaFree(p);
     for (void* p : R->host) cudaFreeHost(p);
+    if (R->ev_fork) cudaEventDestroy(R->ev_fork);
+    if (R->ev_join) cudaEventDestroy(R->ev_join);
+    if (R->s_sh) cudaStreamDestroy(R->s_sh);
     if (R->s) cudaStreamDestroy(R->s);
   }
 }

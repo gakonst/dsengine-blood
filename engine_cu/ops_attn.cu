@@ -157,9 +157,9 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
     for (int h = 0; h < 2; ++h) {
       nm[h] = fmaxf(nm[h], __shfl_xor_sync(~0u, nm[h], 1));
       nm[h] = fmaxf(nm[h], __shfl_xor_sync(~0u, nm[h], 2));
-      float f = expf(mx[h] - nm[h]), add = 0;
+      float f = __expf(mx[h] - nm[h]), add = 0;
       for (int n = 0; n < 8; ++n)
-        for (int i = h * 2; i < h * 2 + 2; ++i) add += p[n][i] = expf(p[n][i] - nm[h]);
+        for (int i = h * 2; i < h * 2 + 2; ++i) add += p[n][i] = __expf(p[n][i] - nm[h]);
       add += __shfl_xor_sync(~0u, add, 1);
       add += __shfl_xor_sync(~0u, add, 2);
       sum[h] = sum[h] * f + add;

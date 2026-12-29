@@ -14,17 +14,20 @@ template<int Local, int K>
 static __global__ void ep_dispatch(EpPeers peers, int rank, const int* ids, const float* weights,
                                    const uint8_t* x, const uint8_t* scales) {
   const int row = blockIdx.x, k = blockIdx.y, lane = threadIdx.x;
+  const int local_rows = peers.rank[rank].start[rank + 1] - peers.rank[rank].start[rank];
+  if (row >= local_rows) return;
   ids += row * TOPK;
-  const int dst = ids[k] / Local;
+  const int dst = ids[k] & 7;
   for (int j = 0; j < k; ++j)
-    if (ids[j] / Local == dst) return;
+    if ((ids[j] & 7) == dst) return;
 
   const auto& out = peers.rank[dst];
   const size_t slot = peers.rank[rank].start[rank] + row;
   if (lane < TOPK) {
     // Group zero is a sink: it gets no GEMM tiles. The route planner
     // counts at most one occurrence of that group per token.
-    const int g = ids[lane] - dst * Local;
+    const int id = ids[lane];
+    const int g = (id & 7) == dst ? (id >> 3) : -1;
     out.ids[slot * TOPK + lane] = lane < K && unsigned(g) < Local ? g + 1 : 0;
     out.weights[slot * TOPK + lane] = weights[row * TOPK + lane];
   }
@@ -36,8 +39,8 @@ static __global__ void ep_dispatch(EpPeers peers, int rank, const int* ids, cons
         reinterpret_cast<const uint4*>(scales)[row * (words / 32) + lane];
 }
 
-// Return one FP32 partial per receiving rank. Slots are ordered by expert,
-// independent of the CTA scheduling order of the grouped GEMMs.
+// Return one BF16 partial per receiving rank in contiguous [rank][row][DIM] layout.
+// Local experts on this rank are summed in FP32 in expert order before packing to BF16.
 static __global__ void ep_return(EpPeers peers, int rank, const int* slots, const float* ex) {
   // Long prompt batches are packed by owner. Phase-shift the grids so
   // all eight senders do not saturate the same destination in lockstep.
@@ -50,38 +53,46 @@ static __global__ void ep_return(EpPeers peers, int rank, const int* slots, cons
 #pragma unroll
   for (int i = 1; i < 8; ++i) owner += t >= start[i];
   const int row = t - start[owner];
-  constexpr int words = DIM / 4;
-  auto* dst = reinterpret_cast<float4*>(peers.rank[owner].partial) + (size_t(row) * 8 + rank) * words;
-  for (int d = threadIdx.x; d < words; d += blockDim.x) {
-    float4 v{};
+  constexpr int words8 = DIM / 8;
+  const auto& dst_ep = peers.rank[owner];
+  auto* dst = reinterpret_cast<uint4*>(dst_ep.partial) +
+              (size_t(rank) * dst_ep.partial_stride + row) * words8;
+  for (int d = threadIdx.x; d < words8; d += blockDim.x) {
+    float4 v0{}, v1{};
 #pragma unroll
     for (int j = 0; j < TOPK; ++j) {
       const int slot = slots[j];
       if (slot < 0) continue;
-      const float4 u = reinterpret_cast<const float4*>(ex)[size_t(slot) * words + d];
-      v.x += u.x; v.y += u.y; v.z += u.z; v.w += u.w;
+      const auto* base = reinterpret_cast<const float4*>(ex) + size_t(slot) * (words8 * 2) + d * 2;
+      const float4 u0 = base[0], u1 = base[1];
+      v0.x += u0.x; v0.y += u0.y; v0.z += u0.z; v0.w += u0.w;
+      v1.x += u1.x; v1.y += u1.y; v1.z += u1.z; v1.w += u1.w;
     }
-    dst[d] = v;
+    dst[d] = {pack_b(v0.x, v0.y), pack_b(v0.z, v0.w), pack_b(v1.x, v1.y), pack_b(v1.z, v1.w)};
   }
 }
 
 // Read only the partials selected by this token's own gate. No need to
-// clear the large return buffer or send a zero for an unselected expert.
+// clear the return buffer or send a zero for an unselected expert.
 template<int Local, int K>
-static __global__ void ep_finish(const int* ids, const float* partial, const float* shared, bf16* y) {
+static __global__ void ep_finish(const int* ids, const bf16* partial, int partial_stride,
+                                 const float* shared, bf16* y) {
   const int t = blockIdx.x;
   unsigned mask = 0;
 #pragma unroll
-  for (int k = 0; k < K; ++k) mask |= 1u << (ids[t * TOPK + k] / Local);
-  constexpr int words = DIM / 4;
-  for (int d = threadIdx.x; d < words; d += blockDim.x) {
-    float4 v = reinterpret_cast<const float4*>(shared)[size_t(t) * words + d];
+  for (int k = 0; k < K; ++k) mask |= 1u << (ids[t * TOPK + k] & 7);
+  constexpr int words8 = DIM / 8;
+  for (int d = threadIdx.x; d < words8; d += blockDim.x) {
+    const auto* sb = reinterpret_cast<const float4*>(shared) + size_t(t) * (words8 * 2) + d * 2;
+    float4 v0 = sb[0], v1 = sb[1];
     for (unsigned left = mask; left; left &= left - 1) {
       const int r = __ffs(left) - 1;
-      const float4 u = reinterpret_cast<const float4*>(partial)[(size_t(t) * 8 + r) * words + d];
-      v.x += u.x; v.y += u.y; v.z += u.z; v.w += u.w;
+      const uint4 u = reinterpret_cast<const uint4*>(partial)[(size_t(r) * partial_stride + t) * words8 + d];
+      v0.x += lo_f(u.x); v0.y += hi_f(u.x); v0.z += lo_f(u.y); v0.w += hi_f(u.y);
+      v1.x += lo_f(u.z); v1.y += hi_f(u.z); v1.z += lo_f(u.w); v1.w += hi_f(u.w);
     }
-    reinterpret_cast<uint2*>(y)[size_t(t) * words + d] = {pack_b(v.x, v.y), pack_b(v.z, v.w)};
+    reinterpret_cast<uint4*>(y)[size_t(t) * words8 + d] = {
+        pack_b(v0.x, v0.y), pack_b(v0.z, v0.w), pack_b(v1.x, v1.y), pack_b(v1.z, v1.w)};
   }
 }
 }  // namespace ds

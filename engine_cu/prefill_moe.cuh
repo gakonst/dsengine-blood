@@ -13,9 +13,11 @@ constexpr int kMoeThreads = 320, kMaxGroups = EXPERTS, kMaxStages = 11;
 // ---- tile shapes
 DS_HD constexpr int atoms_of(int N) { return (N + 127) / 128; }
 DS_HD constexpr int stage_bytes(int N) { return (128 * 128 + N * 128 + (1 + atoms_of(N)) * 512 + 1023) / 1024 * 1024; }
-DS_HD constexpr int stages_of(int N) { return N == 16 ? 11 : (N == 64 ? 8 : (N == 128 ? 6 : 5)); }
+DS_HD constexpr int stages_of(int N) { return N == 16 ? 11 : (N == 32 ? 10 : (N == 64 ? 8 : (N == 128 ? 6 : 5))); }
 DS_HD constexpr int acc_cols(int N) { return 2 * N + 4 + 4 * atoms_of(N); }
-DS_HD constexpr int tmem_cols(int N) { return acc_cols(N) <= 64 ? 64 : (acc_cols(N) <= 256 ? 256 : 512); }
+DS_HD constexpr int tmem_cols(int N) {
+  return acc_cols(N) <= 64 ? 64 : (acc_cols(N) <= 128 ? 128 : (acc_cols(N) <= 256 ? 256 : 512));
+}
 
 struct Tiles {  // shared memory: where each group's rows and token tiles start
   int off[kMaxGroups + 1], mb[kMaxGroups + 1];
@@ -30,7 +32,7 @@ template <int N> struct MoeSmem {
     return size_t(stage_bytes(N)) * stages + sizeof(MoeSmem);
   }
 };
-static_assert(MoeSmem<16>::bytes() <= kMaxDynSmem && MoeSmem<64>::bytes() <= kMaxDynSmem, "shared memory");
+static_assert(MoeSmem<16>::bytes() <= kMaxDynSmem && MoeSmem<32>::bytes() <= kMaxDynSmem && MoeSmem<64>::bytes() <= kMaxDynSmem, "shared memory");
 static_assert(MoeSmem<128>::bytes() <= kMaxDynSmem && MoeSmem<192>::bytes() <= kMaxDynSmem, "shared memory");
 
 struct Phase {
@@ -374,8 +376,9 @@ void init_experts(Rank& R, int m, int il) {
   CK(cudaDeviceGetAttribute(&a.sms, cudaDevAttrMultiProcessorCount, R.gpu));
   int kp = (il + 127) & ~127;
   size_t rows = (size_t)m * TOPK;
-  // The 16-column path only handles batches up to 512 rows.
-  size_t tiles = EXPERTS + std::max(std::min<size_t>(rows, 512 * TOPK) / 16, rows / 64) + 1;
+  // The 16-column path handles up to 512 rows; 32-column handles up to 2048 rows.
+  size_t tiles = EXPERTS + std::max({std::min<size_t>(rows, 512 * TOPK) / 16,
+                                     std::min<size_t>(rows, 2048 * TOPK) / 32, rows / 64}) + 1;
   a.rank = R.alloc<int>(rows);
   a.block_off = R.alloc<int>((m + 127) / 128 * EXPERTS);
   a.expert_off = R.alloc<int>(EXPERTS + 1);

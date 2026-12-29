@@ -44,23 +44,35 @@ Measured on 8x NVIDIA B200 SXM (192 GB HBM3e, NVLink-5, CUDA 13.3 + `libcublasLt
 - **VRAM (DP8+EP8):** `73.1 GB` weights/GPU; full **512-slot x 8K** DSpark sweep used `99.1 / 178.3 GiB` per B200.
 - **Correctness:** 0 mismatches across 651,455 multi-token vs. `DS_ENGINE_NO_DRAFT` predictions (`c=1..512`), decode-vs-prefill max relative logit diff `5.5e-6`, `kv_cache/test_truncate` 28/28 bit-identical (stock + rotating across all 8 owner ranks), TP4 & `DS_DP_ATTN=0` TP8 regressions passing, `sm_100a` and `sm_103a` clean builds.
 
-### Live OpenAI HTTP/SSE (`dshost`, 8x B200, DP8+EP8)
+### Live OpenAI HTTP/SSE (`dshost`, 8x B200, DP8+EP8, `--max-seqs 512`)
 
-Served via `dshost` (`--gpus 0..7 --max-seqs 256 --max-seq-len 65536 --prefill-chunk 4096 --bos-expert-guard`) with DP8 rank-balanced `PrefixCache` slot allocation and per-rank `prefill_batch` packing. Blood host overhead across `c=1..256` is `1.9–21.7 ms` (`<0.6%` of wall time).
+Served via `dshost` (`--gpus 0..7 --max-seqs 512 --max-seq-len 65536 --prefill-chunk 4096 --bos-expert-guard`, `118.2 / 183.4 GiB` VRAM per GPU) with DP8 rank-balanced `PrefixCache` slot allocation, per-rank `prefill_batch` packing, contiguous BF16 EP8 return, secondary-stream shared-expert overlap, strided `e % 8` expert sharding, and coarse DP8 CUDA-graph bucketing (256-entry cache).
 
-- **Solo code continuation (`/completions`, 256t, `temperature=0`, SSE):** **433.5 tok/s** p50 (`420.7` agg, `15.7 ms` TTFT).
-- **8K Prefix KV Cache (`stress/run_stress.py --suite correctness,kvcache --require-cache` — 31/31 PASS):** `0.352 s` cold -> **`0.015 s` warm** (**24.0x** faster, 100% cache hit, `268/268` eviction recall, `0/8` diffs).
-- **Concurrent code sweep (4 distinct languages, 256 out, `temperature=0`, SSE):** `c=1` `389.0/u` (`14.6 ms` TTFT), `c=32` `220.5/u` · `5,422 agg` (`38.3 ms` TTFT), `c=64` `163.4/u` · `7,315 agg`, `c=128` `156.5/u` · `12,208 agg`, **`c=256` `122.0/u` · `17,989 tok/s` HTTP agg (`18,949 tok/s` engine decode, `$0.969 / 1M output tokens` at `$62.73/hr`)**.
-- **Batched 8K cold prefill over HTTP/SSE (`benches/e2e_tic_bench.py`, 0% cache, 128 out, 5/5 correctness gates):**
+- **Solo code continuation (`/completions`, 256t, `temperature=0`, SSE):** **439.6 tok/s** (`14.0 ms` TTFT); C ABI solo code chat `435.6 tok/s`, single-8K prefill `301.8 ms`, batched `8 x 8192` `605.9 ms` (**`108,163 tok/s`**; `16 x 8192` **`114,088 tok/s`**), `128 x 32` `42.3 ms` (**`96,785 tok/s`**), `c=256` 8K code **`153.1/u · 39,190 agg`**, `c=512` 8K code **`107.7/u · 55,116 agg`**, decode-vs-prefill max relative logit diff `5.50e-6`.
+- **Correctness & 8K Prefix KV Cache (`stress/run_stress.py --suite correctness,kvcache --require-cache` — 32/32 PASS, 0 failed):** `0.343 s` cold -> **`0.014 s` warm** (**24.5x** faster, `8,168 / 8,171` cached, 12-turn conversation exact recall).
+- **Live HTTP/SSE `/v1/completions` code sweep (independent `model.py` prefixes, 256 out, `temperature=0`, `ignore_eos=true`, SSE, `$62.73/hr`):**
+
+| Concurrency | Per-user p50 (max) | Live HTTP/SSE agg | Engine decode agg | Step latency | Host ovh | $/1M output |
+|---:|---:|---:|---:|---:|---:|---:|
+| `c=1` | `323.4` tok/s | `316.7` tok/s | `322.5` tok/s | `11.6 ms` | `2.6 ms` | — |
+| `c=8` | **`304.1`** (`368.4`) | `2,073.3` tok/s | `2,163.1` tok/s | `13.3 ms` | `6.4 ms` | `$8.40` |
+| `c=32` | **`268.4`** (`314.5`) | `6,324.4` tok/s | `6,755.7` tok/s | `15.1 ms` | `14.9 ms` | `$2.76` |
+| `c=64` | **`211.9`** (`269.3`) | `10,059.7` tok/s | `10,840.2` tok/s | `16.7 ms` | `21.4 ms` | `$1.73` |
+| `c=128` | **`204.4`** (`258.3`) | **`15,428.2`** tok/s | `17,155.4` tok/s | `17.6 ms` | `33.7 ms` | `$1.13` |
+| `c=256` | **`153.5`** (`202.1`) | **`24,766.6`** tok/s | `29,106.6` tok/s | `21.0 ms` | `58.9 ms` | **`$0.704`** |
+| `c=512` | **`100.2`** (`143.1`) | **`32,602.8`** tok/s | **`40,175.4`** tok/s | `29.3 ms` | `110.3 ms` | **`$0.534`** |
+
+- **Live HTTP/SSE prose & batched 8K cold prefill (`benches/e2e_tic_bench.py`, 0% cache, 128 out, 5/5 correctness gates):**
 
 | Wave | Prompt tokens | Prefill tok/s | TTFT p50 / p95 | Output agg |
 |---|---:|---:|---:|---:|
-| `8K cold` (`c=1`) | 8,305 | 22,623 | 0.367 s / 0.367 s | 124.2 tok/s |
-| `8K warm` (`c=1`, 100% hit) | 8,305 | 512,169 | 0.016 s / 0.016 s | 193.8 tok/s |
-| `8K c=8` | 66,456 | **77,550** | 0.851 s / 0.857 s | 484.8 tok/s |
-| `8K c=32` | 265,824 | **70,436** | 1.944 s / 3.773 s | 742.7 tok/s |
-| `8K c=64` | 531,648 | **67,341** | 3.991 s / 7.887 s | 753.0 tok/s |
-| `8K c=128` | 1,063,296 | **67,443** | 7.890 s / 15.755 s | 821.4 tok/s |
-| Short prose `c=128` / `c=256` | 3,456 / 6,912 | 82,374 / 35,187 | 27.0 ms / 32.6 ms | 5,802 / 8,692 tok/s |
+| `8K cold` (`c=1`) | 8,305 | 24,843 | 0.334 s / 0.334 s | 126.7 tok/s |
+| `8K warm` (`c=1`, 100% hit) | 8,305 | 549,188 | 0.015 s / 0.015 s | 190.3 tok/s |
+| `8K c=8` | 66,456 | **84,534** | 0.778 s / 0.786 s | 665.7 tok/s |
+| `8K c=32` | 265,824 | **85,282** | 1.699 s / 3.115 s | 984.0 tok/s |
+| `8K c=64` | 531,648 | **84,745** | 3.256 s / 6.269 s | 1,081.7 tok/s |
+| `8K c=128` | 1,063,296 | **84,204** | 6.409 s / 12.614 s | 1,133.4 tok/s |
+| Short prose `c=64` / `c=128` | 1,728 / 3,456 | 51,970 / 86,717 | 27 ms / 25 ms | **6,717** / **11,150** tok/s |
+| Short prose `c=256` / `c=512` | 6,912 / 13,824 | 57,003 / 38,249 | 26 ms / 31 ms | **15,004** / **16,323** tok/s |
 
 - **Long context (`stress/run_stress.py`, prior TP8 build `178f79c`):** 100% exact needle recall at `4K`, `8K`, `16K`, `32K`, `64K`, and `120K` tokens (`120K` TTFT `6.60 s`).
