@@ -555,6 +555,18 @@ void init_lt(Rank& R, int max_m) {
         lt.weights[q.w + o * k] = {w + o * k / 8, sf + o * words};
     }
   }
+  // Resolve the two library kernel families during model initialization.
+  // Otherwise lazy module loading lands on the first request's critical path.
+  for (const auto& L : R.L) if (L.loaded) {
+    CK(cudaMemsetAsync(R.x, 0, size_t(max_m) * DIM * sizeof(bf16), R.s));
+    lt_bf16(&lt, R.x, max_m, DIM, L.gate, EXPERTS, R.glog, false, R.s);
+    CK(cudaMemsetAsync(R.a1, 0, size_t(max_m) * DIM, R.s));
+    CK(cudaMemsetAsync(R.sa1, 127, size_t(max_m) * (DIM / 32), R.s));
+    const QW& q = L.wq_a;
+    lt_dense(&lt, {q.w, q.s, R.a1, R.sa1, nullptr, R.qa, q.n16, q.kb, max_m, QLORA}, false, R.s);
+    CK(cudaStreamSynchronize(R.s));
+    break;
+  }
 }
 void destroy_lt(PrefillLt* lt) {
   if (!lt) return;
