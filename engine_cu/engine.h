@@ -1,9 +1,8 @@
-// Engine state: one Rank per GPU, tensor-parallel over all layers.
-//
-// Each rank holds its slice of every layer: attention heads, output groups and expert weights
-// are split evenly (whole routed experts on eight ranks); norms, routing, index and caches are replicated. A layer therefore needs
-// two reductions, one after attention and one after the experts, read directly from peer memory.
+// Eight-rank DP: sequence-local attention and dense weights, whole experts
+// sharded across ranks. TP fallback: slice the dense weights and reduce twice
+// per layer. Engram storage is sharded in both modes.
 #pragma once
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -50,10 +49,14 @@ struct LayerW {
 };
 
 struct Shape {
+  bool dp;
   int tp, hl, gl, il, vl;  // heads, output groups, expert hidden units and vocab rows per rank
   int expert_width() const { return tp == 8 ? INTER : il; }
   int expert_count() const { return tp == 8 ? EXPERTS / 8 : EXPERTS; }
-  explicit Shape(int tp) : tp(tp), hl(HEADS / tp), gl(OGROUPS / tp), il(INTER / tp), vl(VOCAB / tp) {}
+  explicit Shape(int tp, bool dp = false) : dp(dp), tp(tp) {
+    const int slices = dp ? 1 : tp;
+    hl = HEADS / slices; gl = OGROUPS / slices; il = INTER / slices; vl = VOCAB / slices;
+  }
 };
 
 void reduce_slice(const float* const* parts, bf16* const* outputs, int rank, int tp, size_t n, cudaStream_t s);
@@ -65,10 +68,17 @@ struct PeerFence {
   unsigned failed;
 };
 struct Graph {
-  int rows, visible;
+  int rows, visible, routed, proposals;
   cudaGraphExec_t exec;
 };
+struct EpBuffers {
+  int *start = nullptr, *ids = nullptr;
+  float *weights = nullptr, *partial = nullptr;
+  uint8_t *x = nullptr, *scales = nullptr;
+};
 struct Rank {
+  EpBuffers ep;
+  int* p_start = nullptr;
   ExpertScratch* experts = nullptr;
   PrefillLt* lt = nullptr;
   int r = 0, gpu = 0, first_expert = 0, local_experts = EXPERTS;
@@ -138,6 +148,9 @@ void free_experts(ExpertScratch*);
 void grouped_experts(Rank&, const LayerW&, int m, int il);
 
 #ifdef DS_PREFILL_LT
+bool lt_markov(Rank&, int n, float* row);
+void grouped_wo(Rank&, const void* w, const void* ws, uint32_t* xs, int m);
+bool lt_wo(Rank&, const QW&, int m);
 void init_lt(Rank&, int max_m);
 void destroy_lt(PrefillLt*);
 bool lt_dense(PrefillLt*, const MMJob&, bool f32, cudaStream_t);
@@ -187,9 +200,12 @@ class Workers {
 struct Batch {
   std::vector<int> tok;
   std::vector<SeqTok> st;
+  std::array<int, 9> start{};  // rank offsets in the packed EP inbox
+  std::vector<int> output_index;  // optional permutation back to caller order
   std::vector<int> out_rows;  // rows whose logits are wanted
   std::vector<int64_t> erows[2];
   bool exact_rows = false;  // multi: verify a stable, full batch, not a bucket of misses
+  int proposals = 0;  // Markov positions needed from the five-row MTP group
   int visible = 0;  // largest position plus one
   bool want_logits = false, decode = false, draft = false, verify = false, batched = false;
 };
@@ -213,6 +229,8 @@ struct ds_engine {
   struct Prediction { int input, output, slot; bool batched; };
   std::vector<std::vector<Prediction>> queue;
   bool resident(int n) const;
+  int local_seqs() const { return sh.dp ? (cfg.max_seqs + 7) / 8 : cfg.max_seqs; }
+  std::array<ds::Batch, 8> partition(const ds::Batch& b) const;
   void seed_draft(ds::Rank& R, int rows);
   void speculate(ds::Batch& b, int* next, int count, int stride = 1, int* counts = nullptr);
   void checkpoint(const ds::Batch& b);

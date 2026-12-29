@@ -82,3 +82,6 @@ void moe_sum(const float* ex, const int* ts, const float* sh, int m, float* y, c
 }  // namespace ds
 
 #include "prefill_moe.cuh"
+#ifdef DS_PREFILL_LT
+#include "wo_grouped.cuh"
+#endif

@@ -3,6 +3,7 @@
 // streaming uses native E2M1 TMA loads; the low-memory path expands
 // mma.sync fragments into E4M3 tiles in four producer warps.
 #include "engine.h"
+#include <algorithm>
 #define KX_PLAN_FROM_IDS
 #include "route_plan.cuh"
 
@@ -25,7 +26,9 @@ template <int N> struct MoeSmem {
   Tiles tiles;
   uint64_t full[kMaxStages], empty[kMaxStages], tfull[2], tempty[2];
   uint32_t tmem;
-  static constexpr size_t bytes() { return size_t(stage_bytes(N)) * size_t(stages_of(N)) + sizeof(MoeSmem); }
+  static constexpr size_t bytes(int stages = stages_of(N)) {
+    return size_t(stage_bytes(N)) * stages + sizeof(MoeSmem);
+  }
 };
 static_assert(MoeSmem<16>::bytes() <= kMaxDynSmem && MoeSmem<64>::bytes() <= kMaxDynSmem, "shared memory");
 static_assert(MoeSmem<128>::bytes() <= kMaxDynSmem && MoeSmem<192>::bytes() <= kMaxDynSmem, "shared memory");
@@ -92,6 +95,15 @@ __global__ void scatter_kernel(const __grid_constant__ MoeArgs a) {
   build_tiles(a, t);
   const int id = tid(), c = id * 8, kb = c / 32, atoms = atoms_of(a.N), K128 = DIM / 128;
   for (int tok = cta_id(); tok < a.T; tok += num_ctas()) {
+    if (a.first == 1) {
+      int any = 0;
+#pragma unroll
+      for (int j = 0; j < TOPK; ++j) any |= a.ids[tok * TOPK + j];
+      if (!any) {
+        if (id < TOPK) a.tokslot[tok * TOPK + id] = -1;
+        continue;
+      }
+    }
     const uint32_t* p = reinterpret_cast<const uint32_t*>(a.x8 + int64_t(tok) * DIM + kb * 32);
     const int off = (id % 4) / 2 + (id % 2) * 4;
     const uint2 q = {p[off], p[off + 2]};
@@ -118,10 +130,10 @@ __global__ void scatter_kernel(const __grid_constant__ MoeArgs a) {
   }
 }
 // ---- the grouped GEMM. PHASE 0: w1 | w3 with the SwiGLU epilogue. PHASE 1: w2.
-template <int PHASE, int N, bool Native>
+template <int PHASE, int N, bool Native, int S>
 __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_constant__ MoeArgs a) {
   constexpr int kEpi = 128, producer = Native ? 4 : 8, issuer = producer + 1;
-  constexpr int S = stages_of(N), kStage = stage_bytes(N), kAtoms = atoms_of(N), kB = 128 * 128, kSa = kB + N * 128, kSb = kSa + 512;
+  constexpr int kStage = stage_bytes(N), kAtoms = atoms_of(N), kB = 128 * 128, kSa = kB + N * 128, kSb = kSa + 512;
   uint8_t* sm = smem_base();
   auto* s = reinterpret_cast<MoeSmem<N>*>(sm + S * kStage);
   const Phase& p = a.p[PHASE];
@@ -329,7 +341,7 @@ void init_stream(Rank& R) {
     int local = l < LAYERS ? EXPERTS / 8 : MTP_EXPERTS / 8;
     bytes += size_t(local) * 3 * DIM * INTER / 32 * 17;
   }
-  if (free < bytes + (size_t(4) << 30)) return;
+  if (!R.ep.ids && free < bytes + (size_t(4) << 30)) return;
   for (int l = 0; l < LAYERS + MTP; ++l) if (R.L[l].loaded) {
     int local = l < LAYERS ? EXPERTS / 8 : MTP_EXPERTS / 8;
     for (int phase = 0; phase < 2; ++phase) {
@@ -340,6 +352,17 @@ void init_stream(Rank& R) {
       pack_stream<<<tiles, 256, 0, R.s>>>(R.L[l].ex[phase], R.L[l].ex[2], w, stream.sf, phase == 0);
       DS_LAUNCHED();
       stream.map = kx::make_map(w, 128, tiles * 128, 64, 128, 128, kx::kMapU4Unpacked);
+    }
+    // DP has no resident grid. Retire this layer's staging fragments as
+    // soon as its TMA copy is packed, rather than keeping two expert sets.
+    if (R.ep.ids) {
+      for (auto& q : R.L[l].ex) {
+        for (void* p : {q.w, q.s}) {
+          CK(cudaFreeAsync(p, R.s));
+          R.dev.erase(std::find(R.dev.begin(), R.dev.end(), p));
+        }
+        q = {};
+      }
     }
   }
   CK(cudaStreamSynchronize(R.s));
@@ -369,7 +392,7 @@ void init_experts(Rank& R, int m, int il) {
 }
 void free_experts(ExpertScratch* a) { delete a; }
 
-template <int N, bool Native> void run_grouped(Rank& R, const LayerW& L, int m, int il) {
+template <int N, bool Native, int Blocks = 1> void run_grouped(Rank& R, const LayerW& L, int m, int il) {
   using namespace kx;
   auto& b = *R.experts;
   MoeArgs a{};
@@ -379,9 +402,14 @@ template <int N, bool Native> void run_grouped(Rank& R, const LayerW& L, int m, 
   a.first = R.r * local % experts;
   a.end = a.first + local;
   a.ids = R.ridx; a.w = R.rwt; a.x8 = R.a1; a.x8_sf = R.sa1;
+  if (R.ep.ids) {
+    a.first = 1;
+    a.end = local + 1;
+    a.ids = R.ep.ids; a.w = R.ep.weights; a.x8 = R.ep.x; a.x8_sf = R.ep.scales;
+  }
   a.xr = b.xr; a.xr_sf = b.xr_sf; a.h = b.h; a.h_sf = b.h_sf;
   a.row_w = b.row_w; a.tokslot = R.tokslot; a.d2 = R.ex;
-  a.plan = {b.rank, b.block_off, b.expert_off, b.done, m, TOPK, EXPERTS};
+  a.plan = {b.rank, b.block_off, b.expert_off, b.done, m, TOPK, R.ep.ids ? a.end : EXPERTS};
   const int kp = (il + 127) & ~127;
   auto& up = a.p[0]; auto& down = a.p[1];
   up.w[0] = L.ex[0]; up.w[1] = L.ex[2]; up.K = DIM; up.tiles_m = il / 64;
@@ -399,16 +427,25 @@ template <int N, bool Native> void run_grouped(Rank& R, const LayerW& L, int m, 
   PlanArgs pa{a.plan, a.ids};
   route_plan_kernel<<<(m + 127) / 128, 128, sizeof(RouteSmem), R.s>>>(pa);
   scatter_kernel<<<std::min(m, b.sms * 3), DIM / 8, sizeof(Tiles), R.s>>>(a);
-  constexpr int bytes = MoeSmem<N>::bytes();
-  CK(cudaFuncSetAttribute(moe_gemm_kernel<0, N, Native>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-  CK(cudaFuncSetAttribute(moe_gemm_kernel<1, N, Native>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-  moe_gemm_kernel<0, N, Native><<<b.sms, Native ? 192 : kMoeThreads, bytes, R.s>>>(a);
-  moe_gemm_kernel<1, N, Native><<<b.sms, Native ? 192 : kMoeThreads, bytes, R.s>>>(a);
+  // Clear metadata after its last read and before the return fence. A
+  // sender cannot reuse this inbox until all receivers have reached it.
+  if (R.ep.ids) CK(cudaMemsetAsync(R.ep.ids, 0, size_t(m) * TOPK * sizeof(int), R.s));
+  // Small routed batches stream each expert only once. Shorter TMA
+  // pipelines let independent CTAs overlap the weight-load latency.
+  constexpr int stages = Blocks == 3 ? 3 : Blocks == 2 ? 4 : stages_of(N);
+  constexpr int bytes = MoeSmem<N>::bytes(stages);
+  static_assert(bytes * Blocks <= kMaxDynSmem);
+  CK(cudaFuncSetAttribute(moe_gemm_kernel<0, N, Native, stages>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+  CK(cudaFuncSetAttribute(moe_gemm_kernel<1, N, Native, stages>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+  moe_gemm_kernel<0, N, Native, stages><<<b.sms * Blocks, Native ? 192 : kMoeThreads, bytes, R.s>>>(a);
+  moe_gemm_kernel<1, N, Native, stages><<<b.sms * Blocks, Native ? 192 : kMoeThreads, bytes, R.s>>>(a);
   DS_LAUNCHED();
 }
 void grouped_experts(Rank& R, const LayerW& L, int m, int il) {
   if (R.experts->stream[&L - R.L][0].sf) {
-    if (m <= 512) run_grouped<16, true>(R, L, m, il);
+    if (R.ep.ids && m <= 512) run_grouped<16, true, 3>(R, L, m, il);
+    else if (R.ep.ids && m <= 16384) run_grouped<64, true, 2>(R, L, m, il);
+    else if (m <= 512) run_grouped<16, true>(R, L, m, il);
     else if (m < 2048) run_grouped<64, true>(R, L, m, il);
     else run_grouped<128, true>(R, L, m, il);
   } else if (m <= 256) run_grouped<16, false>(R, L, m, il);

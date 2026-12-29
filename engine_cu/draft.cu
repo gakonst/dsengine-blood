@@ -22,10 +22,10 @@ void draft_capture(Rank& R, int rows, int stage) {
   DS_LAUNCHED();
 }
 
-__global__ void markov_kernel(float* logits, const bf16* embed, const bf16* head, int n, const int* ids) {
+__global__ void markov_kernel(float* logits, const bf16* embed, const bf16* head, int n, const int* ids, int stride = 1) {
   const int j = blockIdx.y;
   logits += size_t(j) * DRAFT * n;
-  embed += size_t(ids[j]) * MARKOV;
+  embed += size_t(ids[j * stride]) * MARKOV;
   const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (row >= n) return;
   float v = 0;
@@ -34,6 +34,38 @@ __global__ void markov_kernel(float* logits, const bf16* embed, const bf16* head
   for (int i = lane; i < MARKOV; i += 32) v += b2f(w[i]) * b2f(embed[i]);
   for (int i = 16; i; i >>= 1) v += __shfl_down_sync(~0u, v, i);
   if (lane == 0) logits[row] += v;
+}
+
+#ifdef DS_PREFILL_LT
+__global__ void gather_markov(const bf16* embed, const int* ids, int stride, bf16* x) {
+  const int t = blockIdx.x;
+  reinterpret_cast<uint4*>(x)[t * (MARKOV / 8) + threadIdx.x] =
+      reinterpret_cast<const uint4*>(embed)[ids[t * stride] * (MARKOV / 8) + threadIdx.x];
+}
+#endif
+
+// With a full local vocabulary each Markov winner feeds the next position
+// on-device, inside the same captured graph. Only winning IDs cross PCIe.
+void draft_greedy(Rank& R, int rows, int count) {
+  const int n = rows / DRAFT;
+  for (int p = 0; p < count; ++p) {
+    float* row = R.logits + size_t(p) * VOCAB;
+    const int* ids = p ? R.best_i + (p - 1) * n : R.tok;
+    bool projected = false;
+#ifdef DS_PREFILL_LT
+    if (R.lt) {
+      gather_markov<<<n, MARKOV / 8, 0, R.s>>>(R.markov_embed, ids, p ? 1 : DRAFT, R.x);
+      DS_LAUNCHED();
+      projected = lt_markov(R, n, row);
+    }
+#endif
+    if (!projected) {
+      markov_kernel<<<dim3((VOCAB + 7) / 8, n), 256, 0, R.s>>>(
+          row, R.markov_embed, R.markov_head, VOCAB, ids, p ? 1 : DRAFT);
+      DS_LAUNCHED();
+    }
+    argmax_rows(row, n, VOCAB, R.best_v + p * n, R.best_i + p * n, R.s, DRAFT);
+  }
 }
 }  // namespace ds
 
@@ -85,9 +117,15 @@ void ds_engine::speculate(Batch& b, int* next, int count, int stride, int* count
     if (promote.empty()) return;
     each_rank([&](Rank& R) {
       for (size_t base = 0; base < promote.size(); base += 256) {
-        const int n = std::min<size_t>(256, promote.size() - base);
         Promotions p{};
-        std::copy_n(promote.data() + base, n, p.items);
+        int n = 0;
+        for (size_t i = base; i < std::min(base + 256, promote.size()); ++i) {
+          auto item = promote[i];
+          if (sh.dp && item.x % 8 != R.r) continue;
+          if (sh.dp) item.x /= 8;
+          p.items[n++] = item;
+        }
+        if (!n) continue;
         promote_kernel<<<dim3(n, 3), 256, 0, R.s>>>(p, R.shadow, R.comp_state[0], R.comp_state[1], R.comp_state[2]);
         DS_LAUNCHED();
       }
@@ -123,11 +161,12 @@ void ds_engine::speculate(Batch& b, int* next, int count, int stride, int* count
   // even when all target rows fit. Draft them together on the graph,
   // but preserve the resident target's accumulation order.
   const bool graph_draft = batch || (multi && ranks[0]->experts && int(misses.size()) * DRAFT > capacity);
-  const int width = std::min(capacity / (count + 1), (graph_draft ? max_out : capacity) / DRAFT);
+  const int width = sh.dp ? cfg.max_seqs : std::min(capacity / (count + 1), (graph_draft ? max_out : capacity) / DRAFT);
   for (int base = 0; base < int(misses.size()); base += width) {
     const int n = std::min(width, int(misses.size()) - base);
     Batch draft, verify;
     draft.draft = true;
+    draft.proposals = sh.dp ? count : 0;
     draft.exact_rows = verify.exact_rows = false;
     verify.decode = verify.verify = true;
     verify.batched = batch;
@@ -140,12 +179,28 @@ void ds_engine::speculate(Batch& b, int* next, int count, int stride, int* count
         draft.st.push_back({b.st[i].seq, b.st[i].pos + p, p});
       }
     }
-    if (!graph_draft) ++dec_step;
-    each_rank([&](Rank& R) { graph_draft ? forward(R, draft) : forward_step(R, draft); });
+    if (sh.dp) {
+      auto local = partition(draft);
+      each_rank([&](Rank& R) { forward(R, local[R.r]); });
+      int at[8] = {};
+      for (int j = 0; j < n; ++j) {
+        const int r = draft.st[j * DRAFT].seq % 8;
+        const int rows = local[r].st.size() / DRAFT;
+        for (int p = 0; p < count; ++p) {
+          const int k = p * rows + at[r];
+          if (!std::isfinite(ranks[r]->p_best_v[k])) throw std::runtime_error("non-finite draft logits");
+          ids[j][p + 1] = ranks[r]->p_best_i[k];
+        }
+        ++at[r];
+      }
+    } else {
+      if (!graph_draft) ++dec_step;
+      each_rank([&](Rank& R) { graph_draft ? forward(R, draft) : forward_step(R, draft); });
+    }
 
     // Markov correction at position p depends on the winner at p-1.
     // Only the per-rank maxima cross PCIe, not the vocabulary logits.
-    for (int p = 0; p < count; ++p) {
+    for (int p = 0; !sh.dp && p < count; ++p) {
       each_rank([&](Rank& R) {
         for (int j = 0; j < n; ++j) R.p_tok[j] = ids[j][p];
         CK(cudaMemcpyAsync(R.tok, R.p_tok, n * sizeof(int), cudaMemcpyHostToDevice, R.s));

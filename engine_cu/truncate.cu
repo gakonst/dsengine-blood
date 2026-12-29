@@ -38,6 +38,10 @@ static __global__ void ckpt_kernel(CkptArgs a) {
 
 // Copies the window that ends before position at to or from slot of seq, in stream order.
 static void ckpt_copy(const ds_engine& e, Rank& R, int seq, int slot, int at, bool restore) {
+  if (e.sh.dp) {
+    if (seq % 8 != R.r) return;
+    seq /= 8;
+  }
   CkptArgs a{};
   for (bf16* w : R.win)
     if (w) a.win[a.layers++] = w;
@@ -53,7 +57,7 @@ int ds_engine::ckpt_slots() const { return 1 + cfg.max_seq_len / CKPT_EVERY; }
 void ds_engine::alloc_ckpt(Rank& R) {
   size_t layers = 0;
   for (bf16* w : R.win) layers += w != nullptr;
-  R.ckpt = R.alloc<bf16>((size_t)cfg.max_seqs * ckpt_slots() * layers * WIN * HD);
+  R.ckpt = R.alloc<bf16>((size_t)local_seqs() * ckpt_slots() * layers * WIN * HD);
 }
 
 // Every batch goes through here. A batch is at most ring - WIN positions of a sequence, so the

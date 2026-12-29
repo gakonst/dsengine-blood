@@ -213,7 +213,7 @@ void ds_engine::load_weights() {
   std::vector<std::vector<Task>> tasks(tp);
   each_rank([&](Rank& R) {
     auto& T = tasks[R.r];
-    const int r = R.r;
+    const int r = sh.dp ? 0 : R.r;
     auto raw = [&](const std::string& n, const char* ty, std::vector<int64_t> shape, size_t off, size_t len) {
       const Tensor& t = ck.get(n, ty, shape);
       if (off + len > t.bytes) throw std::runtime_error("slice out of range: " + n);
@@ -269,7 +269,7 @@ void ds_engine::load_weights() {
       const bool mtp = l >= LAYERS;
       const int experts = mtp ? MTP_EXPERTS : EXPERTS;
       const int local = sh.tp == 8 ? experts / 8 : experts;
-      const int first = sh.tp == 8 ? r * local : 0;
+      const int first = sh.tp == 8 ? R.r * local : 0;
       LayerW& L = R.L[l];
       const std::string p = (mtp ? "mtp." : "layers.") + std::to_string(mtp ? l - LAYERS : l) + ".";
       const std::string at = p + "attn.", ff = p + "ffn.";
@@ -332,7 +332,7 @@ void ds_engine::load_weights() {
         if (l != ENG_LAYERS[i] || cfg.no_engram) continue;
         const std::string g = p + "engram.";
         const int64_t rows = ck.t.at(g + "embed.weight").shape.at(0), part = (rows + tp - 1) / tp;
-        const int64_t b = std::min(rows, r * part), n = std::min(rows, (r + 1) * part) - b;
+        const int64_t b = std::min(rows, R.r * part), n = std::min(rows, (R.r + 1) * part) - b;
         R.eng_w[i] = raw(g + "embed.weight", "F8_E4M3", {rows, ENG_D}, b * ENG_D, n * ENG_D);
         R.eng_s[i] = raw(g + "embed.scale", "F8_E8M0", {rows, ENG_D / 32}, b * (ENG_D / 32), n * (ENG_D / 32));
         L.eng_wkv = fp8(g + "wkv", ENG_N, ENG_K, 0, ENG_N, 0, ENG_K);

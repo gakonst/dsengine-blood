@@ -290,7 +290,7 @@ DEV void norm_store(float* buf, float* red, int k, float ss, const bf16* w, bf16
 }
 
 __global__ void hc_pre_norm_kernel(const bf16* h, const float* pre, int stride, const bf16* w, bf16* x, uint8_t* a,
-                                   uint8_t* sa, int rows, int extra, MixFinish finish) {
+                                   uint8_t* sa, int rows, int extra, MixFinish finish, const int* gather) {
   // The residual collapse reads the preceding mix, not the mix being
   // calculated here. Run its norm alongside the independent Sinkhorn work.
   if (blockIdx.x < extra) {
@@ -300,8 +300,9 @@ __global__ void hc_pre_norm_kernel(const bf16* h, const float* pre, int stride, 
   }
   __shared__ float buf[DIM], red[8];
   const size_t t = blockIdx.x - extra;
-  const float* p = pre + t * stride;
-  const bf16* ht = h + t * HC * DIM;
+  const size_t src = gather ? gather[t] : t;
+  const float* p = pre + src * stride;
+  const bf16* ht = h + src * HC * DIM;
   float ss = 0;
   for (int i = threadIdx.x; i < DIM; i += blockDim.x) {
     float v = 0;
@@ -313,9 +314,9 @@ __global__ void hc_pre_norm_kernel(const bf16* h, const float* pre, int stride, 
   norm_store(buf, red, DIM, ss, w, x + t * DIM, a ? a + t * DIM : nullptr, sa ? sa + t * (DIM / 32) : nullptr);
 }
 void hc_pre_norm(const bf16* h, const float* pre, int stride, int m, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa,
-                 cudaStream_t s, MixFinish finish) {
+                 cudaStream_t s, MixFinish finish, const int* gather) {
   int extra = finish.mix ? (m + 7) / 8 : 0;
-  hc_pre_norm_kernel<<<m + extra, 256, 0, s>>>(h, pre, stride, w, x, a, sa, m, extra, finish);
+  hc_pre_norm_kernel<<<m + extra, 256, 0, s>>>(h, pre, stride, w, x, a, sa, m, extra, finish, gather);
   DS_LAUNCHED();
 }
 
@@ -520,7 +521,7 @@ struct PrefillLt {
   std::unordered_map<const void*, std::pair<const void*,const void*>> weights;
 
   bool gemm(int m, int n, int k, int stride, const void* w, const void* x, void* y,
-            const void* sw, bool f32, cudaStream_t s) {
+            const void* sw, bool f32, cudaStream_t s, float beta = 0) {
     bool mx = sw != nullptr;
     auto [it, fresh] = plans.try_emplace(std::make_tuple(m,n,k,stride,mx,f32));
     auto& g = it->second;
@@ -557,8 +558,8 @@ struct PrefillLt {
       }
     }
     if (!g.valid) return false;
-    float one = 1, zero = 0;
-    check_lt(cublasLtMatmul(handle, g.op, &one, w, g.w, x, g.x, &zero, y, g.y, y, g.y, &g.algo, nullptr, 0, s));
+    float one = 1;
+    check_lt(cublasLtMatmul(handle, g.op, &one, w, g.w, x, g.x, &beta, y, g.y, y, g.y, &g.algo, nullptr, 0, s));
     return true;
   }
 };
@@ -567,7 +568,11 @@ void init_lt(Rank& R, int max_m) {
   auto& lt = *(R.lt = new PrefillLt);
   check_lt(cublasLtCreate(&lt.handle));
   check_lt(cublasLtMatmulPreferenceCreate(&lt.pref));
-  lt.sf = R.alloc<uint32_t>(((max_m + 127) / 128) * (R.main_proj.w ? MTP * DIM : ENG_K));
+  // The unsharded output projection is wider than the engram input
+  // even when the MTP conditioning projection is disabled.
+  const int widest = R.main_proj.w ? MTP * DIM : std::max(ENG_K, OGROUPS * OLORA);
+  lt.sf = R.alloc<uint32_t>(std::max<size_t>(size_t((max_m + 127) / 128) * widest,
+                                             size_t((std::min(max_m, 512) + 127) / 128) * OGROUPS * 8 * HD));
   for (auto& L : R.L) if (L.loaded) {
     // Place paired projections next to each other. Keep the individual
     // pointers for the fallback and DSpark seed projection.
@@ -620,6 +625,21 @@ void init_lt(Rank& R, int max_m) {
     break;
   }
 }
+// Accumulate the Markov term directly into one strided column of each
+// five-row draft. This reads each head tile once for a group of sequences.
+bool lt_markov(Rank& R, int n, float* row) {
+  return R.lt->gemm(n, VOCAB, MARKOV, DRAFT * VOCAB, R.markov_head, R.x, row, nullptr, true, R.s, 1.f);
+}
+
+bool lt_wo(Rank& R, const QW& w, int m) {
+  static const bool enabled = !getenv("DS_NO_GROUP_WO");
+  if (!enabled || !R.lt || m > 512) return false;
+  const auto it = R.lt->weights.find(w.w);
+  if (it == R.lt->weights.end()) return false;
+  grouped_wo(R, it->second.first, it->second.second, R.lt->sf, m);
+  return true;
+}
+
 void destroy_lt(PrefillLt* lt) {
   if (!lt) return;
   if (lt->pref) cublasLtMatmulPreferenceDestroy(lt->pref);

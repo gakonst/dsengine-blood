@@ -76,6 +76,14 @@ DS_ENGINE_API int32_t ds_engine_vocab_size(const ds_engine *engine);
 DS_ENGINE_API int32_t ds_engine_prefill(ds_engine *engine, int32_t seq, const int32_t *tokens, int32_t n,
                                         int32_t *next_token, float *logits);
 
+/* Optional ABI v1 symbol. Append lens[i] tokens to each distinct seqs[i].
+ * Validate the entire batch before appending. Either output may be NULL;
+ * otherwise next_tokens has n entries and logits has n * vocab_size floats. */
+DS_ENGINE_API int32_t ds_engine_prefill_batch(
+    ds_engine *engine, int32_t n, const int32_t *seqs,
+    const int32_t *const *tokens, const int32_t *lens,
+    int32_t *next_tokens, float *logits);
+
 /* Appends tokens[i] to seqs[i] for i < n; seqs must be distinct. next_tokens has n entries.
  * logits is NULL or room for n * vocab_size floats. */
 DS_ENGINE_API int32_t ds_engine_decode_step(ds_engine *engine, int32_t n, const int32_t *seqs,

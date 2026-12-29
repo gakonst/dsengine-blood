@@ -49,6 +49,14 @@ struct AttnSmem {
 template <int HG>
 __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   constexpr int HL = HG * 16, B = 64;
+  // Short DP batches have fewer rows than SMs. Split on complete head
+  // groups so each softmax sees exactly the same KV tiles in the same order.
+  const int base = blockIdx.y * HL;
+  a.q += base * HD;
+  a.sink += base;
+  a.a += size_t(base) * HD * a.m;
+  a.sa += size_t(base) * HD * a.m / 32;
+  a.hl = min(HL, a.hl);
   extern __shared__ __align__(16) char smem[];
   auto& sh = *(AttnSmem<HG>*)smem;
   auto& qs = sh.qs;
@@ -200,11 +208,14 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
 template <int HG>
 static void attn_launch(const AttnArgs& a, cudaStream_t s) {
   CK(cudaFuncSetAttribute(attn_kernel<HG>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(AttnSmem<HG>)));
-  attn_kernel<HG><<<a.m, 128 * HG, sizeof(AttnSmem<HG>), s>>>(a);
+  const int groups = (a.hl + 16 * HG - 1) / (16 * HG);
+  attn_kernel<HG><<<dim3(a.m, groups), 128 * HG, sizeof(AttnSmem<HG>), s>>>(a);
   DS_LAUNCHED();
 }
-void attention(const AttnArgs& a, cudaStream_t s) {
-  if (a.hl == 64) attn_launch<4>(a, s);
+void attention(const AttnArgs& a, cudaStream_t s, bool split_heads) {
+  if (split_heads && a.hl == 64 && a.m <= 37) attn_launch<1>(a, s);
+  else if (split_heads && a.hl == 64 && a.m <= 74) attn_launch<2>(a, s);
+  else if (a.hl == 64) attn_launch<4>(a, s);
   else if (a.hl == 32) attn_launch<2>(a, s);
   else if (a.hl == 16 || a.hl == 8) attn_launch<1>(a, s);
   else throw std::runtime_error("attention: unsupported head count per GPU");

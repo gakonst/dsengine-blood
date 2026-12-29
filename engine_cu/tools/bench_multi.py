@@ -56,6 +56,7 @@ def main(a):
             for kind in a.kinds:
                 times = []
                 for n in sorted(set(a.batches)):
+                    pending, prompts = [], []
                     for seq in range(n):
                         text = prose if kind == "mixed" and seq % 2 else code
                         if seeds[seq] and seeds[seq][0] is text:
@@ -63,12 +64,28 @@ def main(a):
                         ok(lib.ds_engine_seq_reset(engine, seq))
                         offset = seq * 7919 % len(text)
                         ids = [0] + (text * (2 + length // len(text)))[offset:offset + length - 1]
-                        tokens = (I * length)(*ids)
-                        y = I()
+                        pending.append(seq)
+                        prompts.append((I * length)(*ids))
+                        seeds[seq] = (text, None)
+                    m = len(pending)
+                    if m and a.batch_prefill:
+                        ptrs = (c.POINTER(I) * m)(*prompts)
+                        y = (I * m)()
                         start = perf_counter()
-                        ok(lib.ds_engine_prefill(engine, seq, tokens, length, c.byref(y), None))
-                        times.append(1000 * (perf_counter() - start))
-                        seeds[seq] = (text, y.value)
+                        ok(lib.ds_engine_prefill_batch(engine, m, (I * m)(*pending), ptrs,
+                                                       (I * m)(*([length] * m)), y, None))
+                        elapsed = perf_counter() - start
+                        print("batch prefill", kind, length, m, "ms", round(elapsed * 1000, 2),
+                              "tok/s", round(length * m / elapsed), flush=True)
+                        for seq, token in zip(pending, y):
+                            seeds[seq] = (seeds[seq][0], token)
+                    else:
+                        for seq, tokens in zip(pending, prompts):
+                            y = I()
+                            start = perf_counter()
+                            ok(lib.ds_engine_prefill(engine, seq, tokens, length, c.byref(y), None))
+                            times.append(1000 * (perf_counter() - start))
+                            seeds[seq] = (seeds[seq][0], y.value)
                     for stride in (range(2, 7) if a.sweep else [1 if a.reference else 6]):
                         seqs = (I * n)(*range(n))
                         x = (I * n)(*(v[1] for v in seeds[:n]))
@@ -132,6 +149,7 @@ if __name__ == "__main__":
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--reference", type=Path)
     mode.add_argument("--compare", type=Path)
+    p.add_argument("--batch-prefill", action="store_true")
     p.add_argument("--sweep", action="store_true")
     args = p.parse_args()
     if args.sweep and (args.reference or os.environ.get("DS_DRAFTS") != "5"):

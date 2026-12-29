@@ -214,7 +214,7 @@ struct MixFinish {
 };
 void hc_project(const bf16* h, int m, const float* fn, float* partial, cudaStream_t s);
 void hc_pre_norm(const bf16* h, const float* pre, int stride, int m, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa,
-                 cudaStream_t s, MixFinish finish = {});
+                 cudaStream_t s, MixFinish finish = {}, const int* gather = nullptr);
 void hc_post(bf16* h, const float* mix, const bf16* y, int m, cudaStream_t s);
 void norm_quant(const bf16* in, int m, int k, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa, cudaStream_t s, int stride = 0);
 void all_reduce(const float* const* parts, int tp, bf16* y, size_t n, cudaStream_t s);
@@ -235,7 +235,7 @@ struct AttnArgs {
   const bf16* noise = nullptr;  // temporary MTP positions outside the committed ring
   int q_stride;
 };
-void attention(const AttnArgs& a, cudaStream_t s);
+void attention(const AttnArgs& a, cudaStream_t s, bool split_heads = false);
 struct CompArgs {
   const float *kv, *score;  // [m][HD]; score is null for ratio 1
   const bf16 *norm, *wk, *knorm;
