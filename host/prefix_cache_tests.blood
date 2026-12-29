@@ -1,0 +1,151 @@
+/// Tests of the prefix cache's books against a model of the engine: one list of tokens per
+/// sequence. e2e_engine.py tests the same through HTTP and the C ABI.
+namespace dshost
+
+priv fn run_of(from: i32, n: u64) -> Vec<i32> { [from + i.to_i32() for i in 0..n] }
+
+/// a followed by b.
+priv fn joined(a: Vec<i32>, b: Vec<i32>) -> Vec<i32> {
+    let out = a.clone()
+    for x in b { out.push(x) }
+    out
+}
+
+/// What one request does to the books when its reply is the tokens of reply. Returns its claim.
+priv fn served(mut c: PrefixCache, prompt: Vec<i32>, reply: Vec<i32>) -> Claim {
+    let k = c.claim(prompt) ?? Claim { seq: -1, held: 0, keep: 0 }
+    assert k.seq >= 0
+    c.settle(k.seq, k.keep, prompt.len())
+    c.append(k.seq, prompt.view_of()[k.keep..])
+    c.append(k.seq, reply)
+    assert !c.release(k.seq)
+    k
+}
+
+test "a prompt that continues a finished reply reuses all of it, with or without cuts" {
+    for can_cut in [true, false] {
+        let c = PrefixCache.new(2, can_cut)
+        let first = run_of(0, 10)
+        assert served(mut c, first, run_of(100, 5)) == Claim { seq: 0, held: 0, keep: 0 }
+        let next = joined(joined(first, run_of(100, 5)), run_of(200, 3))
+        assert served(mut c, next, []) == Claim { seq: 0, held: 15, keep: 15 }
+        let s = c.stats()
+        assert s.lookups == 2 && s.hits == 1 && s.tokens_saved == 15 && s.prompt_tokens == 28 && s.evictions == 0 && s.warm == 1
+    }
+}
+
+test "without cuts a prompt that leaves the reply out starts over" {
+    let c = PrefixCache.new(1, false)
+    let p = run_of(0, 300)
+    served(mut c, p, run_of(900, 9))
+    assert served(mut c, p, run_of(900, 9)) == Claim { seq: 0, held: 309, keep: 0 }
+    let cut = PrefixCache.new(1, true)
+    served(mut cut, p, run_of(900, 9))
+    // The last two prompt tokens are computed again.
+    assert served(mut cut, p, run_of(900, 9)) == Claim { seq: 0, held: 309, keep: 298 }
+    assert cut.stats().hits == 1 && c.stats().hits == 0
+}
+
+test "the longest prefix wins, and a tie goes to the sequence unused for longest" {
+    let c = PrefixCache.new(4, true)
+    let shared = run_of(0, 200)
+    // All four run at once, so each gets its own sequence.
+    let seqs: Vec<i32> = []
+    for i in 0..4 {
+        let p = joined(shared, run_of(1000 * (i.to_i32() + 1), 50))
+        let k = c.claim(p) ?? Claim { seq: -1, held: 0, keep: 0 }
+        c.settle(k.seq, k.keep, p.len())
+        c.append(k.seq, p.view_of()[k.keep..])
+        seqs.push(k.seq)
+    }
+    assert seqs == [0, 1, 2, 3]
+    assert c.claim(shared) is .None
+    for s in [2i32, 0, 3, 1] { assert !c.release(s) }
+    let best = c.claim(joined(shared, run_of(4000, 60))) ?? Claim { seq: -1, held: 0, keep: 0 }
+    assert best == Claim { seq: 3, held: 250, keep: 250 }
+    let tie = c.claim(joined(shared, run_of(7000, 9))) ?? Claim { seq: -1, held: 0, keep: 0 }
+    assert tie == Claim { seq: 2, held: 250, keep: 200 }
+}
+
+test "a shared system prompt does not cost a long conversation its place" {
+    let c = PrefixCache.new(2, true)
+    let system = run_of(0, 100)
+    served(mut c, joined(system, run_of(1000, 900)), [])
+    // Only a tenth of the first prompt would be kept, so an empty sequence is taken.
+    assert served(mut c, joined(system, run_of(5000, 900)), []) == Claim { seq: 1, held: 0, keep: 0 }
+    // None is empty now: the older one goes, and what it shares is reused.
+    assert served(mut c, joined(system, run_of(8000, 900)), []) == Claim { seq: 0, held: 1000, keep: 100 }
+    assert c.stats().evictions == 1
+}
+
+test "a long reply does not count against its own conversation" {
+    let c = PrefixCache.new(2, true)
+    let ask = run_of(0, 100)
+    served(mut c, ask, run_of(1000, 5000))
+    assert served(mut c, joined(ask, run_of(9000, 20)), []) == Claim { seq: 0, held: 5100, keep: 100 }
+    assert c.stats().evictions == 0
+}
+
+test "a request that failed, or a cache that is off, leaves nothing behind" {
+    let c = PrefixCache.new(1, true)
+    let p = run_of(0, 100)
+    let k = c.claim(p) ?? Claim { seq: -1, held: 0, keep: 0 }
+    c.settle(k.seq, 0, p.len())
+    c.append(k.seq, p)
+    assert c.release(k.seq, false)
+    assert c.claim(p) == .Some(Claim { seq: 0, held: 0, keep: 0 })
+    let off = PrefixCache.new(1, true, false)
+    let o = off.claim(p) ?? Claim { seq: -1, held: 0, keep: 0 }
+    off.append(o.seq, p)
+    assert off.release(o.seq) && off.stats().warm == 0
+}
+
+test "after any mix of requests each sequence holds exactly the prompt it runs" {
+    for can_cut in [true, false] {
+        let c = PrefixCache.new(5, can_cut)
+        // The model of the engine, the requests that run, and prompts to build new ones from.
+        let engine: Vec<Vec<i32>> = [[] for _ in 0..5]
+        let running: Vec<i32> = []
+        let past: Vec<Vec<i32>> = [run_of(0, 300)]
+        let x: u64 = 7
+        let hits: u64 = 0
+        for step in 0..4000 {
+            x = std.hash.mix64(x + step)
+            if running.len() < 5 && x % 3 != 0 {
+                // Often the next turn of what a sequence holds now.
+                let base = if x % 4 == 1 { engine[(x >> 8) % 5].clone() } else { past[(x >> 8) % past.len()].clone() }
+                if x % 2 == 0 { base.truncate((x >> 16) % (base.len() + 1)) }
+                let prompt = joined(base, run_of((x >> 32).to_i32() & 0xff_ffff, 1 + (x >> 40) % 90))
+                let .Some(k) = c.claim(prompt) else { assert false; return }
+                assert !running.contains(k.seq)
+                let at = k.seq.to_u64()
+                assert engine[at].len() == k.held && k.keep < prompt.len()
+                assert k.keep == k.held || k.keep == 0 || can_cut
+                // An engine may keep less than it was asked to.
+                let kept = if k.keep < k.held && x % 5 == 0 { k.keep / 2 } else { k.keep }
+                engine[at].truncate(kept)
+                c.settle(k.seq, kept, prompt.len())
+                // A client may leave before all of the prompt is in.
+                let fed = if x % 7 == 0 { kept + (prompt.len() - kept) / 2 } else { prompt.len() }
+                c.append(k.seq, prompt.view_of()[kept..fed])
+                for t in prompt.view_of()[kept..fed] { engine[at].push(t) }
+                assert engine[at].view_of().eq(prompt.view_of()[0..fed])
+                hits += if kept > 0 { 1 } else { 0 }
+                running.push(k.seq)
+                if past.len() < 40 { past.push(prompt) } else { past[x % 40] = prompt }
+            } else if !running.is_empty() {
+                let i = (x >> 8) % running.len()
+                let seq = running[i]
+                let reply = run_of((x >> 20).to_i32() & 0xffff, (x >> 48) % 50)
+                c.append(seq, reply)
+                for t in reply { engine[seq.to_u64()].push(t) }
+                past.push(engine[seq.to_u64()].clone())
+                let failed = x % 11 == 0
+                if c.release(seq, !failed) { engine[seq.to_u64()] = [] } else { assert !failed }
+                running.remove(i) ?? 0
+            }
+        }
+        let s = c.stats()
+        assert s.hits == hits && s.hits > 100 && s.lookups > s.hits && s.tokens_saved < s.prompt_tokens
+    }
+}

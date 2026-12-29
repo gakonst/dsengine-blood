@@ -53,7 +53,9 @@ pub shareable extern service EngineCalls {
     @indirect priv fn decode_greedy(
         fp: u64, engine: u64, n: i32, @ptr seqs: [i32], @ptr tokens: [i32], @ptr mut next: [i32], no_logits: u64,
     ) -> i32
+    @indirect priv fn seq_len(fp: u64, engine: u64, seq: i32) -> i32
     @indirect priv fn seq_reset(fp: u64, engine: u64, seq: i32) -> i32
+    @indirect priv fn seq_truncate(fp: u64, engine: u64, seq: i32, new_len: i32) -> i32
     @indirect priv fn get_stats(fp: u64, engine: u64, mut out: DsEngineStats)
     @indirect priv fn last_error(fp: u64, engine: u64) -> Option<str>
 }
@@ -65,7 +67,10 @@ priv struct EngineTable {
     vocab_size: u64
     prefill: u64
     decode_step: u64
+    seq_len: u64
     seq_reset: u64
+    /// 0 when the library does not have it.
+    seq_truncate: u64
     get_stats: u64
     last_error: u64
 }
@@ -81,11 +86,16 @@ pub struct EngineOptions {
     /// First and last layer to load. Anything but the whole model is for tests.
     pub layers: Option<(u32, u32)> = .None
     pub bos_expert_guard: bool = false
+    /// Keep the tokens of finished requests for prompts that start the same.
+    pub prefix_cache: bool = true
 }
 
 /// An open engine: the library's functions and the handle they take.
 @derive(Copy)
 pub struct EngineLib { priv fns: EngineTable, priv handle: u64, pub vocab: u32 }
+
+/// Whether a sequence can be cut back to a prefix of what it holds.
+pub fn EngineLib.can_truncate(e: EngineLib) -> bool { e.fns.seq_truncate != 0 }
 
 /// A call the library refused. dead means no later call can succeed either.
 @derive(Show)
@@ -105,7 +115,9 @@ pub fn EngineLib.open(o: EngineOptions) -> EngineLib needs { Dl, EngineCalls } f
         vocab_size: find_symbol(so, o.library, "ds_engine_vocab_size")?,
         prefill: find_symbol(so, o.library, "ds_engine_prefill")?,
         decode_step: find_symbol(so, o.library, "ds_engine_decode_step")?,
+        seq_len: find_symbol(so, o.library, "ds_engine_seq_len")?,
         seq_reset: find_symbol(so, o.library, "ds_engine_seq_reset")?,
+        seq_truncate: find_symbol(so, o.library, "ds_engine_seq_truncate") ?? 0,
         get_stats: find_symbol(so, o.library, "ds_engine_get_stats")?,
         last_error: find_symbol(so, o.library, "ds_engine_last_error")?,
     }
@@ -142,6 +154,11 @@ pub service TextEngine {
     /// Appends one token to each of seqs. logits is empty or holds one row per sequence.
     fn decode(e: EngineLib, seqs: [i32], tokens: [i32], mut next: [i32], mut logits: [f32]) fails { EngineFault }
     fn reset(e: EngineLib, seq: i32)
+    /// How many tokens seq holds.
+    fn held(e: EngineLib, seq: i32) -> u64
+    /// Cuts seq back to at most len tokens and returns how many are left. That can be fewer,
+    /// because an engine may only be able to go back to some positions.
+    fn truncate(e: EngineLib, seq: i32, len: u64) -> u64
     fn stats(e: EngineLib) -> DsEngineStats
     fn close(e: EngineLib)
 }
@@ -176,6 +193,19 @@ pub layer TextEngine.Lib: TextEngine needs { EngineCalls } {
     }
 
     fn reset(e: EngineLib, seq: i32) { let _ = EngineCalls.seq_reset(e.fns.seq_reset, e.handle, seq) }
+
+    fn held(e: EngineLib, seq: i32) -> u64 {
+        std.num.max(EngineCalls.seq_len(e.fns.seq_len, e.handle, seq), 0).to_u64()
+    }
+
+    fn truncate(e: EngineLib, seq: i32, len: u64) -> u64 {
+        if e.fns.seq_truncate == 0 { return 0 }
+        if EngineCalls.seq_truncate(e.fns.seq_truncate, e.handle, seq, len.to_i32()) < 0 { return 0 }
+        // The length is read back instead of trusting the return value, which older drafts
+        // of this call used as a status.
+        let left = std.num.max(EngineCalls.seq_len(e.fns.seq_len, e.handle, seq), 0).to_u64()
+        if left > len { 0 } else { left }
+    }
 
     fn stats(e: EngineLib) -> DsEngineStats {
         let out = DsEngineStats {}

@@ -8,11 +8,20 @@
  *
  * It checks what the header asks of a caller and refuses the call otherwise: calls never
  * overlap, sequences are distinct and in range, and the token fed back is the one the
- * reply called for. DS_STUB_LOG names a file that gets one line per call.
+ * reply called for. DS_STUB_LOG names a file that gets one line per call. A prefill line has
+ * the length of the sequence after the call and a hash of all its tokens, so a test can tell
+ * whether a reused sequence holds just what a fresh one would.
+ *
+ * Built with -DSTUB_TRUNCATE it also has the optional ds_engine_seq_truncate, with the limits
+ * of a real engine: even lengths only, and further back than DS_STUB_RING tokens only to the
+ * end of the last prefill or a multiple of 4096.
  *
  *   DS_STUB_LOAD_MS   how long create takes
  *   DS_STUB_STEP_US   how long a decode step takes
+ *   DS_STUB_CHUNK_US  how long a prefill call takes
  *   DS_STUB_FAIL_AT   decode step that ends in DS_ENGINE_ERR_RUNTIME, counted from 1
+ *   DS_STUB_REFUSE    prompt length that ds_engine_prefill refuses with DS_ENGINE_ERR_ARG
+ *   DS_STUB_RING      how far back a cut can go freely, 8192 by default
  */
 #include "ds_engine.h"
 
@@ -30,10 +39,11 @@ _Static_assert(sizeof(ds_engine_stats) == 48, "DsEngineStats in host/engine_lib.
 enum { VOCAB = 129280, EOS = 1, USER = 128803, ASSISTANT = 128804, THINK = 128821, END_THINK = 128822 };
 
 struct ds_engine {
-  int max_seqs, max_seq_len, decodes, fail_at;
-  useconds_t step_us;
+  int max_seqs, max_seq_len, decodes, fail_at, refuse, ring;
+  useconds_t step_us, chunk_us;
   int32_t **tokens; /* what each sequence holds */
   int *len, *prompt; /* and how much of it is prompt */
+  int *mark;         /* where the last prefill ended, as far as a cut may go back to it */
   atomic_int busy;
   FILE *log;
   ds_engine_stats stats;
@@ -96,10 +106,14 @@ ds_engine *ds_engine_create(const ds_engine_config *c, char *err, size_t err_len
   e->max_seqs = c->max_seqs ? c->max_seqs : 4;
   e->max_seq_len = c->max_seq_len ? c->max_seq_len : 65536;
   e->step_us = (useconds_t)env_int("DS_STUB_STEP_US");
+  e->chunk_us = (useconds_t)env_int("DS_STUB_CHUNK_US");
   e->fail_at = env_int("DS_STUB_FAIL_AT");
+  e->refuse = env_int("DS_STUB_REFUSE");
+  e->ring = getenv("DS_STUB_RING") ? env_int("DS_STUB_RING") : 8192;
   e->tokens = calloc((size_t)e->max_seqs, sizeof *e->tokens);
   e->len = calloc((size_t)e->max_seqs, sizeof *e->len);
   e->prompt = calloc((size_t)e->max_seqs, sizeof *e->prompt);
+  e->mark = calloc((size_t)e->max_seqs, sizeof *e->mark);
   for (int s = 0; s < e->max_seqs; ++s) e->tokens[s] = malloc((size_t)e->max_seq_len * sizeof(int32_t));
   e->stats.load_seconds = 0.5;
   e->stats.weight_bytes = 12345;
@@ -121,21 +135,30 @@ void ds_engine_destroy(ds_engine *e) {
   free(e->tokens);
   free(e->len);
   free(e->prompt);
+  free(e->mark);
   free(e);
 }
 
 int32_t ds_engine_vocab_size(const ds_engine *e) { return (void)e, VOCAB; }
 
+static unsigned long long hash(const int32_t *t, int n) {
+  unsigned long long h = 14695981039346656037ull;
+  for (int i = 0; i < n; ++i) h = (h ^ (uint32_t)t[i]) * 1099511628211ull;
+  return h;
+}
+
 int32_t ds_engine_prefill(ds_engine *e, int32_t s, const int32_t *tokens, int32_t n, int32_t *next, float *logits) {
   ENTER(e);
-  fprintf(e->log, "prefill seq=%d n=%d logits=%d\n", s, n, logits != NULL);
   if (s < 0 || s >= e->max_seqs || n < 1) FAIL(e, DS_ENGINE_ERR_ARG, "sequence %d or length %d is out of range", s, n);
   if (e->len[s] + n > e->max_seq_len) FAIL(e, DS_ENGINE_ERR_CAPACITY, "sequence %d is full", s);
-  if (e->len[s] != e->prompt[s]) FAIL(e, DS_ENGINE_ERR_ARG, "sequence %d still holds an old reply", s);
+  if (e->chunk_us) usleep(e->chunk_us);
+  if (n == e->refuse) FAIL(e, DS_ENGINE_ERR_ARG, "injected refusal");
   for (int i = 0; i < n; ++i)
     if (tokens[i] < 0 || tokens[i] >= VOCAB) FAIL(e, DS_ENGINE_ERR_ARG, "token %d is not in the vocabulary", tokens[i]);
   memcpy(e->tokens[s] + e->len[s], tokens, (size_t)n * sizeof *tokens);
   e->prompt[s] = e->len[s] += n;
+  e->mark[s] = e->len[s] > 2 ? (e->len[s] - 2) & ~1 : 0;
+  fprintf(e->log, "prefill seq=%d n=%d logits=%d len=%d hash=%016llx\n", s, n, logits != NULL, e->len[s], hash(e->tokens[s], e->len[s]));
   *next = answer(e, s, logits);
   e->stats.prefill_tokens += (uint64_t)n;
   e->stats.prefill_seconds += n * 1e-6;
@@ -175,10 +198,29 @@ int32_t ds_engine_seq_reset(ds_engine *e, int32_t s) {
   ENTER(e);
   fprintf(e->log, "reset seq=%d\n", s);
   if (s < 0 || s >= e->max_seqs) FAIL(e, DS_ENGINE_ERR_ARG, "sequence %d is out of range", s);
-  e->len[s] = e->prompt[s] = 0;
+  e->len[s] = e->prompt[s] = e->mark[s] = 0;
   atomic_store(&e->busy, 0);
   return DS_ENGINE_OK;
 }
+
+#ifdef STUB_TRUNCATE
+DS_ENGINE_API int32_t ds_engine_seq_truncate(ds_engine *e, int32_t s, int32_t n);
+int32_t ds_engine_seq_truncate(ds_engine *e, int32_t s, int32_t n) {
+  ENTER(e);
+  if (s < 0 || s >= e->max_seqs || n < 0) FAIL(e, DS_ENGINE_ERR_ARG, "sequence %d or length %d is out of range", s, n);
+  int left = e->len[s];
+  if (n < left) {
+    left = n & ~1;
+    if (e->len[s] - n > e->ring) left = e->mark[s] <= n && e->mark[s] > n / 4096 * 4096 ? e->mark[s] : n / 4096 * 4096;
+  }
+  fprintf(e->log, "truncate seq=%d to=%d left=%d\n", s, n, left);
+  if (left < e->len[s]) e->len[s] = left;
+  if (e->prompt[s] > left) e->prompt[s] = left;
+  if (e->mark[s] > left) e->mark[s] = 0;
+  atomic_store(&e->busy, 0);
+  return left;
+}
+#endif
 
 void ds_engine_get_stats(const ds_engine *e, ds_engine_stats *out) { *out = e->stats; }
 const char *ds_engine_last_error(const ds_engine *e) { return e->error; }

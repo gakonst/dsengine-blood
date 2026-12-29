@@ -23,7 +23,15 @@ pub struct CompletionRequest {
 }
 
 @derive(std.Json, Copy, Eq)
-pub struct Usage { pub prompt_tokens: u32, pub completion_tokens: u32, pub total_tokens: u32 }
+pub struct PromptDetails { pub cached_tokens: u32 }
+
+@derive(std.Json, Copy, Eq)
+pub struct Usage {
+    pub prompt_tokens: u32
+    pub completion_tokens: u32
+    pub total_tokens: u32
+    pub prompt_tokens_details: PromptDetails
+}
 
 @derive(std.Json)
 pub struct ChatReply {
@@ -136,6 +144,7 @@ pub struct EngineStatus {
     pub decode_seconds: f64 = 0.0
     /// Tokens per second over the latest decode steps.
     pub decode_rate: f64 = 0.0
+    pub prefix_cache: CacheStats = CacheStats {}
 }
 
 @derive(std.Json)
@@ -176,6 +185,8 @@ pub struct Flight {
     pub arrived_ns: u64 = 0
     pub first_ns: u64 = 0
     pub prompt_tokens: u32
+    /// How many of them an earlier request had left in the engine.
+    pub cached_tokens: u32 = 0
     pub completion_tokens: u32 = 0
     /// The first stream event, which names the role, was sent.
     pub opened: bool = false
@@ -227,7 +238,7 @@ priv fn push_event(mut out: std.bytes.Bytes, json: str) {
 priv fn usage_of(f: Flight) -> Usage {
     Usage {
         prompt_tokens: f.prompt_tokens, completion_tokens: f.completion_tokens,
-        total_tokens: f.prompt_tokens + f.completion_tokens,
+        total_tokens: f.prompt_tokens + f.completion_tokens, prompt_tokens_details: PromptDetails { cached_tokens: f.cached_tokens },
     }
 }
 
@@ -293,7 +304,7 @@ priv fn full_reply(f: Flight, id: u64, model: str, finish: str) -> str {
 /// Turns output of the generation loop into bytes for its client. Pieces for a client
 /// that already left are dropped.
 pub fn Board.post(mut b: Board, p: Piece, now_ns: u64) {
-    let id = match p { .Token { id, .. } | .Rest { id, .. } | .Done { id, .. } | .Failed { id, .. } => id }
+    let id = match p { .Started { id, .. } | .Token { id, .. } | .Rest { id, .. } | .Done { id, .. } | .Failed { id, .. } => id }
     let model = b.model.clone()
     let first: Option<u64> = .None
     let gap: Option<u64> = .None
@@ -306,6 +317,7 @@ pub fn Board.post(mut b: Board, p: Piece, now_ns: u64) {
             }
         }
         match p {
+            .Started { cached, .. } => f.cached_tokens = cached
             .Token { channel, text, .. } | .Rest { channel, text, .. } => {
                 if text.is_empty() {
                     // The token completed no character yet, or was a control token.

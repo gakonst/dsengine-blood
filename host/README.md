@@ -17,8 +17,11 @@ The server. It runs the model in one of two ways:
 |---|---|
 | server.blood | HTTP thread: parses and encodes a request before it is queued |
 | generate.blood | engine thread: admits requests, alternates prefill chunks of 4096 tokens with decode steps, samples, ends replies |
+| prefix_cache.blood | remembers which tokens each idle sequence holds and picks one for the next prompt |
 | engine_lib.blood | calls the library |
 | openai.blood | wire format |
+
+While several prompts are being computed, chunks go by turns to the one with the least left and the one that came first.
 
 Every running sequence shares each decode step. Behaviour a client may notice:
 
@@ -27,10 +30,25 @@ Every running sequence shares each decode step. Behaviour a client may notice:
 - Stop texts are matched in the answer only, not in the reasoning.
 - Without max_tokens a chat reply may fill the rest of the sequence. A text completion stops at 256 tokens.
 - /v1/completions puts the begin-of-sentence token in front of a text prompt. Token ids are used as they are.
-- n above 1, logprobs and images are refused.
+- n above 1, several prompts in one request, and images are refused. Other fields the server does not act on, such as logprobs, metadata, store, user, the penalties and prompt_cache_key, are ignored.
+- "ignore_eos": true goes on to max_tokens.
+- A body may have up to 32 MiB, which holds a prompt of 128 Ki tokens even with every character escaped. Start with --max-seq-len 131072 or more to serve one.
 - --bos-expert-guard turns on the library option of that name. It departs from the reference model; ds_engine.h says why.
 
-/metrics has histograms and recent quantiles of time to first token (ttft_seconds, from the request's arrival) and time per token after it (tpot_seconds), and decode_tokens_per_second over the last 256 decode steps.
+### Prefix cache
+
+A finished request leaves its tokens in its sequence. The next prompt takes the idle sequence it shares the longest start with, and only the rest is computed. Tokens are compared one by one. usage.prompt_tokens_details.cached_tokens says how many were reused.
+
+- With a library that has ds_engine_seq_truncate (see ../kv_cache) any shared start of 64 tokens or more counts. Without it, only a prompt that continues everything the sequence holds: a chat with reasoning off, but not one with reasoning on, whose template drops the old reasoning, and not the same prompt again.
+- --max-seqs is also the number of conversations that stay cached. When all are taken, the one unused for longest goes.
+- A new chat takes over another chat's sequence for a common system prompt only if that is at least half of the other's prompt, or if nothing better is free.
+- Requests that run at the same time do not share. Two with the same start each compute it.
+- A client that leaves in the middle keeps what was computed for it cached.
+- --no-prefix-cache turns it off.
+
+/metrics has dshost_prefix_cache_hits_total, _lookups_total, _tokens_saved_total, _evictions_total and two ratios: _hit_ratio by requests and _token_hit_ratio by prompt tokens.
+
+/metrics also has histograms and recent quantiles of time to first token (ttft_seconds, from the request's arrival) and time per token after it (tpot_seconds), and decode_tokens_per_second over the last 256 decode steps.
 
 An engine that reports a runtime error ends the process with exit code 1, after open requests got the error. Run it under a supervisor.
 

@@ -1,0 +1,148 @@
+/// Which tokens each sequence of the engine still holds, so that a prompt which starts like
+/// an earlier one does not compute that start again.
+///
+/// A finished request leaves its sequence as it is. The next request takes the idle sequence
+/// that shares the longest prefix with its prompt, drops what differs, and computes the rest.
+/// Tokens are compared one by one, never by hash.
+///
+/// This file only keeps the books and calls nothing. generate.blood asks the engine what it
+/// really kept and tells settle.
+namespace dshost
+
+/// Cutting a sequence back for fewer tokens than this is not worth it: every chat shares a
+/// few tokens of template, and computing them takes no measurable time.
+pub const MIN_CUT: u64 = 64
+
+priv struct Slot {
+    /// What the engine holds, in order.
+    tokens: Vec<i32> = []
+    /// How many tokens the latest prompt had. What follows them is its reply.
+    prompt: u64 = 0
+    busy: bool = false
+    last_used: u64 = 0
+}
+
+/// Totals since start.
+@derive(std.Json, Copy, Eq, Show)
+pub struct CacheStats {
+    pub lookups: u64 = 0
+    /// Lookups that reused at least one token.
+    pub hits: u64 = 0
+    pub prompt_tokens: u64 = 0
+    /// Prompt tokens that were not computed again.
+    pub tokens_saved: u64 = 0
+    /// Prompts dropped to make room: less than half of them was reused.
+    pub evictions: u64 = 0
+    /// Idle sequences that hold tokens now.
+    pub warm: u64 = 0
+    /// The library can cut a sequence back. Without that only an exact continuation is reused.
+    pub can_cut: bool = false
+}
+
+pub struct PrefixCache { priv slots: Vec<Slot>, priv can_cut: bool, priv keep_idle: bool, priv clock: u64, priv totals: CacheStats }
+
+/// A sequence now reserved for one request.
+@derive(Copy, Eq, Show)
+pub struct Claim {
+    pub seq: i32
+    /// Tokens it holds from before.
+    pub held: u64
+    /// How many of those the prompt starts with and may reuse.
+    pub keep: u64
+}
+
+/// keep_idle false forgets each sequence once its request ends.
+pub fn PrefixCache.new(sequences: u32, can_cut: bool, keep_idle: bool = true) -> PrefixCache {
+    PrefixCache { slots: [Slot {} for _ in 0..sequences.to_u64()], can_cut, keep_idle, clock: 0, totals: CacheStats { can_cut } }
+}
+
+pub fn common_prefix(a: [i32], b: [i32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+/// The last prompt token is always computed, because its scores choose the first reply token.
+/// After a cut the last two are: an engine may round a single token differently from a batch,
+/// and with two the same prompt gets the same reply whether it was cached or not.
+priv fn Slot.reusable(s: Slot, prompt: [i32], can_cut: bool) -> u64 {
+    if s.tokens.is_empty() || prompt.len() < 2 { return 0 }
+    let n = common_prefix(s.tokens, prompt[0..prompt.len() - 1])
+    if n == s.tokens.len() { return n }
+    let cut = std.num.min(n, prompt.len() - 2)
+    if can_cut && cut >= MIN_CUT { cut } else { 0 }
+}
+
+/// Reserves the best idle sequence for prompt, .None if all are busy.
+///
+/// A sequence that shares only a common system prompt still holds somebody's conversation, so
+/// it is taken for that prefix only when at least half of its own prompt is kept. Otherwise an
+/// empty sequence comes first, and then the one unused for longest.
+pub fn PrefixCache.claim(mut c: PrefixCache, prompt: [i32]) -> Option<Claim> {
+    let best: Option<u64> = .None
+    let best_keep: u64 = 0
+    let empty: Option<u64> = .None
+    let oldest: Option<u64> = .None
+    let oldest_keep: u64 = 0
+    for i in 0..c.slots.len() {
+        if c.slots[i].busy { continue }
+        if c.slots[i].tokens.is_empty() {
+            if empty is .None { empty = .Some(i) }
+            continue
+        }
+        let used = c.slots[i].last_used
+        let keep = c.slots[i].reusable(prompt, c.can_cut)
+        let older = if best is .Some(b) { used < c.slots[b].last_used } else { true }
+        if keep > 0 && keep * 2 >= c.slots[i].prompt && (keep > best_keep || keep == best_keep && older) {
+            best = .Some(i)
+            best_keep = keep
+        }
+        if (if oldest is .Some(o) { used < c.slots[o].last_used } else { true }) {
+            oldest = .Some(i)
+            oldest_keep = keep
+        }
+    }
+    let (i, keep): (u64, u64) = if best is .Some(b) { (b, best_keep) } else if empty is .Some(e) { (e, 0) } else { (oldest?, oldest_keep) }
+    c.slots[i].busy = true
+    .Some(Claim { seq: i.to_i32(), held: c.slots[i].tokens.len(), keep })
+}
+
+/// Records how many tokens the engine kept for a claimed sequence, at most claim.keep, and
+/// how long the new prompt is.
+pub fn PrefixCache.settle(mut c: PrefixCache, seq: i32, kept: u64, prompt: u64) {
+    let i = seq.to_u64()
+    if !c.slots[i].tokens.is_empty() && kept * 2 < c.slots[i].prompt { c.totals.evictions += 1 }
+    c.slots[i].tokens.truncate(kept)
+    c.slots[i].prompt = prompt
+    c.totals.lookups += 1
+    c.totals.prompt_tokens += prompt
+    c.totals.tokens_saved += kept
+    if kept > 0 { c.totals.hits += 1 }
+}
+
+/// Records tokens the engine took in.
+pub fn PrefixCache.append(mut c: PrefixCache, seq: i32, tokens: [i32]) {
+    for t in tokens { c.slots[seq.to_u64()].tokens.push(t) }
+}
+
+/// Ends a request's claim. Returns whether the engine has to reset the sequence, which is so
+/// when nothing is to be kept.
+pub fn PrefixCache.release(mut c: PrefixCache, seq: i32, intact: bool = true) -> bool {
+    let i = seq.to_u64()
+    c.clock += 1
+    c.slots[i].busy = false
+    c.slots[i].last_used = c.clock
+    // A request that left early may have had only part of its prompt computed.
+    c.slots[i].prompt = std.num.min(c.slots[i].prompt, c.slots[i].tokens.len())
+    if intact && c.keep_idle { return false }
+    c.slots[i].tokens = []
+    c.slots[i].prompt = 0
+    true
+}
+
+pub fn PrefixCache.stats(c: PrefixCache) -> CacheStats {
+    let s = c.totals
+    for x in c.slots { if !x.busy && !x.tokens.is_empty() { s.warm += 1 } }
+    s
+}

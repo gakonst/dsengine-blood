@@ -18,6 +18,7 @@ priv struct Args {
     @cli.Command(default: "/data/models/DeepSeek-V4.1-Flash-1214/tokenizer.json", value_name: "FILE", help: "tokenizer.json, used with --engine-lib") tokenizer: str,
     @cli.Command(default: "0,1,2,3", value_name: "LIST", help: "CUDA devices of --engine-lib: 1, 2 or 4 of them") gpus: str,
     @cli.Command(help: "with --engine-lib, keep ordinary tokens away from the experts that serve the begin-of-sentence token") bos_expert_guard: bool,
+    @cli.Command(help: "with --engine-lib, compute every prompt in full instead of reusing what earlier requests left") no_prefix_cache: bool,
     @cli.Command(value_name: "A-B", help: "layers to load; 20-21 by default, all with --engine-lib; 0-42 includes the draft layers") layers: Option<str>,
     @cli.Command(default: "0-383", value_name: "A-B", help: "routed experts this GPU holds") experts: str,
     @cli.Command(default: "kernels", value_name: "DIR", help: "kernel plugins, watched for new builds") kernel_dir: str,
@@ -136,6 +137,10 @@ const ROUTE_MODELS: u32 = 3
 const ROUTE_HEALTH: u32 = 4
 const ROUTE_RELOAD: u32 = 5
 const ROUTE_METRICS: u32 = 6
+
+/// A prompt of 128 Ki tokens is about 0.6 MB of plain text and at most some 8 MB of JSON when
+/// every character is escaped.
+const MAX_BODY_BYTES: u64 = 32 * 1024 * 1024
 
 const DEFAULT_MAX_TOKENS: u32 = 256
 
@@ -452,7 +457,7 @@ priv fn library_status(o: EngineOptions, g: Generator) -> HostStatus needs { Tex
         running: g.running(),
         engine: .Some(EngineStatus {
             state: "ready", load_seconds: t.load_seconds, prefill_seconds: t.prefill_seconds, decode_seconds: t.decode_seconds,
-            decode_rate: g.recent.rate(), ..EngineStatus.of(o)
+            decode_rate: g.recent.rate(), prefix_cache: g.cache_stats(), ..EngineStatus.of(o)
         }),
     }
 }
@@ -571,7 +576,7 @@ priv linear struct Front { server: http.BoundServer, signals: std.sys.SignalWatc
 priv fn open_front(port: u16) -> (Front, http.ServerHandle) needs { std.sys.Net, std.sys.Signals } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     errdefer { signals.close() ?? () }
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port })?
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, config: http.Config { max_body: MAX_BODY_BYTES } })?
     (Front { server, signals }, handle)
 }
 
@@ -679,7 +684,7 @@ priv fn serve_library(a: Args, library: str)
     fails { Stop, NumaError, dstok.LoadError, std.sys.IoError } {
     let o = EngineOptions {
         library: library.clone(), model_dir: a.model_dir.clone(), gpus: parse_gpus(a.gpus)?, max_seqs: a.max_seqs,
-        max_seq_len: a.max_seq_len, prefill_chunk: MAX_PREFILL_TOKENS, bos_expert_guard: a.bos_expert_guard,
+        max_seq_len: a.max_seq_len, prefill_chunk: MAX_PREFILL_TOKENS, bos_expert_guard: a.bos_expert_guard, prefix_cache: !a.no_prefix_cache,
     }
     if a.layers is .Some(range) { o.layers = .Some(parse_range("--layers", range, NUM_LAYERS - 1)?) }
     // Devices 0-3 sit on NUMA node 0 and 4-7 on node 1. An engine on both stays unbound.

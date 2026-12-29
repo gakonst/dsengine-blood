@@ -98,6 +98,8 @@ pub fn StepWindow.rate(w: StepWindow) -> f64 {
 
 priv fn per_second(tokens: u64, seconds: f64) -> f64 { if seconds > 0.0 { tokens.to_f64() / seconds } else { 0.0 } }
 
+priv fn ratio(part: u64, all: u64) -> f64 { if all > 0 { part.to_f64() / all.to_f64() } else { 0.0 } }
+
 priv fn engine_metrics(mut out: str, e: EngineStatus, s: HostStatus, l: Latency) {
     histogram(mut out, "ttft_seconds", "Request received to first token.", l.ttft)
     histogram(mut out, "tpot_seconds", "Mean time per token after the first, per request.", l.tpot)
@@ -105,6 +107,14 @@ priv fn engine_metrics(mut out: str, e: EngineStatus, s: HostStatus, l: Latency)
     single(mut out, "prefill_tokens_per_second", "gauge", "Prompt tokens per second of prefill since start.", "${per_second(s.prefill_tokens, e.prefill_seconds)}")
     single(mut out, "prefill_seconds_total", "counter", "Time the engine spent in prefill.", "${e.prefill_seconds}")
     single(mut out, "decode_seconds_total", "counter", "Time the engine spent in decode.", "${e.decode_seconds}")
+    let c = e.prefix_cache
+    single(mut out, "prefix_cache_lookups_total", "counter", "Requests that got a sequence.", "${c.lookups}")
+    single(mut out, "prefix_cache_hits_total", "counter", "Requests that reused tokens of an earlier one.", "${c.hits}")
+    single(mut out, "prefix_cache_hit_ratio", "gauge", "Hits over lookups since start.", "${ratio(c.hits, c.lookups)}")
+    single(mut out, "prefix_cache_tokens_saved_total", "counter", "Prompt tokens reused instead of computed.", "${c.tokens_saved}")
+    single(mut out, "prefix_cache_token_hit_ratio", "gauge", "Reused over all prompt tokens since start.", "${ratio(c.tokens_saved, c.prompt_tokens)}")
+    single(mut out, "prefix_cache_evictions_total", "counter", "Cached prompts dropped for a request that reused less than half of them.", "${c.evictions}")
+    single(mut out, "prefix_cache_warm_sequences", "gauge", "Idle sequences that hold tokens.", "${c.warm}")
     single(mut out, "engine_load_seconds", "gauge", "Time the engine took to load the weights.", "${e.load_seconds}")
 }
 

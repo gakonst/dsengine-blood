@@ -492,7 +492,7 @@ test "a chat reply encodes as OpenAI clients expect" {
     b.apply(.Token { id: 7, token: 105 })
     b.apply(.Done { id: 7, reason: .Stop })
     assert sent(mut b) == (
-        "{\"id\":\"chatcmpl-7\",\"object\":\"chat.completion\",\"created\":5,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}",
+        "{\"id\":\"chatcmpl-7\",\"object\":\"chat.completion\",\"created\":5,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":0}}}",
         .Done,
     )
 }
@@ -576,8 +576,24 @@ test "generation options follow the OpenAI fields" {
     assert o.sampling.temperature == 0.5 && o.sampling.top_k == 0 && o.max_tokens == .Some(9) && o.stop == ["x"] && o.seed is .None
     let both = options_of("{\"max_tokens\":9,\"max_completion_tokens\":4,\"stop\":[\"a\",\"b\"]}")?
     assert both.max_tokens == .Some(4) && both.stop.len() == 2 && both.sampling.temperature == 1.0
-    for bad in ["{\"stop\":[1]}", "{\"top_p\":0}", "{\"max_tokens\":-1}", "{\"logprobs\":true}", "{\"n\":3}"] {
+    for bad in ["{\"stop\":[1]}", "{\"top_p\":0}", "{\"max_tokens\":-1}", "{\"n\":3}", "{\"stop\":4}", "{\"seed\":1.5}", "{\"stream_options\":[]}", "{\"ignore_eos\":1}"] {
         assert options_of(bad) is .Err(_)
+    }
+}
+
+test "fields that clients send by default are no reason to refuse a request" {
+    let o = options_of(
+        "{\"prompt_cache_key\":\"k\",\"metadata\":{\"a\":\"b\"},\"store\":true,\"stream_options\":null,\"user\":\"u\",\"seed\":-5,\"presence_penalty\":0.1,\"frequency_penalty\":-0.1,\"logprobs\":true,\"top_logprobs\":5,\"n\":1,\"stop\":null,\"temperature\":0,\"ignore_eos\":true,\"response_format\":{\"type\":\"text\"},\"parallel_tool_calls\":false}",
+    )?
+    assert o.ignore_eos && o.seed is .Some(_) && o.sampling.temperature == 0.0 && o.stop.is_empty() && !o.include_usage
+    assert options_of("{\"logprobs\":3,\"n\":null}") is .Ok(_)
+}
+
+test "cache metrics follow the engine's status" {
+    let e = EngineStatus { library: "l", state: "ready", prefix_cache: CacheStats { lookups: 4, hits: 3, prompt_tokens: 1000, tokens_saved: 250 } }
+    let text = render_metrics(HostStatus { engine: .Some(e) }, 0, Latency.new())
+    for line in ["prefix_cache_hits_total 3", "prefix_cache_hit_ratio 0.75", "prefix_cache_tokens_saved_total 250", "prefix_cache_token_hit_ratio 0.25"] {
+        assert text.contains("\ndshost_$line\n")
     }
 }
 
@@ -617,6 +633,7 @@ test "histograms count at or below each bound and keep recent quantiles" {
 test "reasoning has its own field, and usage comes last when asked for" {
     let b = Board.new("m")
     b.flights.insert(7, Flight { api: .Chat, stream: true, include_usage: true, created: 5, prompt_tokens: 3, arrived_ns: 1_000_000_000 })
+    b.post(.Started { id: 7, cached: 2 }, 1_100_000_000)
     b.post(.Token { id: 7, channel: .Reasoning, text: "hm" }, 1_500_000_000)
     b.post(.Token { id: 7, channel: .Reasoning, text: "" }, 1_600_000_000)
     b.post(.Token { id: 7, channel: .Content, text: "yes" }, 1_700_000_000)
@@ -625,6 +642,6 @@ test "reasoning has its own field, and usage comes last when asked for" {
     assert step == .Done
     assert text.contains("\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hm\"}")
     assert text.contains("\"delta\":{\"content\":\"yes\"}")
-    assert text.ends_with("\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":3,\"total_tokens\":6}}\n\ndata: [DONE]\n\n")
+    assert text.ends_with("\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":3,\"total_tokens\":6,\"prompt_tokens_details\":{\"cached_tokens\":2}}}\n\ndata: [DONE]\n\n")
     assert b.latency.ttft.quantile(0.5) == 0.5 && b.latency.tpot.quantile(0.5) == 0.1
 }

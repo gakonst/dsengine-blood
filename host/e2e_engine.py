@@ -8,6 +8,7 @@ import concurrent.futures
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -36,14 +37,35 @@ class Host:
             [HOST, "--engine-lib", stub, "--model-dir", model, "--tokenizer", f"{MODEL}/tokenizer.json", "--no-numa", "--port", str(self.port), *flags],
             stderr=self.err, env={**os.environ, "DS_STUB_LOG": self.log, **env})
 
+    def __enter__(self):
+        self.until("the engine did not start", lambda: self.get("/health")[0] == 200)
+        return self
+
+    def __exit__(self, *_):
+        self.proc.kill()
+        self.proc.wait()
+
     def calls(self):
         with open(self.log) as f:
             return f.read().splitlines()
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, headers={}):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
-        c.request(method, path, None if body is None else body if isinstance(body, str) else json.dumps(body))
+        c.request(method, path, None if body is None else body if isinstance(body, (str, bytes)) else json.dumps(body), headers)
         return c.getresponse()
+
+    def metrics(self):
+        return {k: float(v) for k, v in (l.rsplit(" ", 1) for l in self.get("/metrics")[1].splitlines() if l and l[0] != "#")}
+
+    def chat(self, text, **more):
+        """Asks one thing and returns the reply, its usage, and the engine's view of the prompt: length and hash."""
+        messages = text if isinstance(text, list) else [{"role": "user", "content": text}]
+        code, r = self.post("/v1/chat/completions", {"messages": messages, "temperature": 0, **more})
+        assert code == 200, r
+        fed = [c for c in self.calls() if c.startswith("prefill")][-1]
+        length, digest = re.search(r"len=(\d+) hash=(\w+)", fed).groups()
+        assert int(length) == r["usage"]["prompt_tokens"], (fed, r["usage"])
+        return r["choices"][0]["message"], r["usage"], digest
 
     def get(self, path):
         r = self.request("GET", path)
@@ -88,6 +110,10 @@ def chat(text, **more):
     return {"model": "m", "messages": [{"role": "user", "content": text}], **more}
 
 
+def cached(usage):
+    return usage["prompt_tokens_details"]["cached_tokens"]
+
+
 def joined(events, key):
     return "".join(e["choices"][0]["delta"].get(key) or "" for e in events if e["choices"])
 
@@ -106,9 +132,10 @@ def check_serving(h):
     m, u = r["choices"][0]["message"], r["usage"]
     assert code == 200 and m == {"role": "assistant", "content": "Hello", "reasoning_content": "Hello"}, r
     assert r["choices"][0]["finish_reason"] == "stop" and u["completion_tokens"] == 4, r
-    assert u["total_tokens"] == u["prompt_tokens"] + 4
-    assert h.calls()[1:] == [f"prefill seq=0 n={u['prompt_tokens']} logits=0"] + ["decode n=1 logits=0 seqs=0"] * 3 + ["reset seq=0"], h.calls()
-    print("ok   greedy chat: prefill, three decode steps, reset, and nothing else")
+    assert u["total_tokens"] == u["prompt_tokens"] + 4 and cached(u) == 0
+    first, *rest = h.calls()[1:]
+    assert first.startswith(f"prefill seq=0 n={u['prompt_tokens']} logits=0 ") and rest == ["decode n=1 logits=0 seqs=0"] * 3, h.calls()
+    print("ok   greedy chat: prefill, three decode steps, and nothing else")
 
     # Sampling asks for logits. The text has characters split over several tokens and a spelled-out control token.
     before = len(h.calls())
@@ -162,22 +189,53 @@ def check_serving(h):
     r.read(200)
     r.close()
     h.until("a dropped request kept running", lambda: h.health()["running"] == 0)
-    assert h.calls()[-1].startswith("reset")
+    # The part that was computed is still there for a client that tries again.
+    u = h.post("/v1/chat/completions", chat("word " * 5000, max_tokens=1))[1]["usage"]
+    assert cached(u) >= 4096, u
     assert h.post("/v1/chat/completions", chat("still here", reasoning_effort="none"))[1]["choices"][0]["message"]["content"] == "still here"
     print("ok   a client that leaves frees its sequence")
+
+    r = h.post("/v1/completions", {"prompt": [0, 19923, 14], "temperature": 0, "ignore_eos": True, "max_tokens": 9})[1]
+    assert r["choices"][0] == {"index": 0, "text": "Hello,", "finish_reason": "length"} and r["usage"]["completion_tokens"] == 9, r
+    r = h.post("/v1/chat/completions", chat("Hello", temperature=0, ignore_eos=True, max_tokens=12))[1]
+    assert r["choices"][0]["message"]["content"] == "Hello" and r["usage"]["completion_tokens"] == 12, r
+    assert h.post("/v1/completions", {"prompt": ["Hello"]})[1]["choices"][0]["text"] == "Hello"
+    assert h.post("/v1/completions", {"prompt": [[0, 19923]]})[1]["choices"][0]["text"] == "Hello"
+    extra = {"prompt_cache_key": "k", "metadata": {"a": "b"}, "store": True, "reasoning_effort": "low", "user": "u", "seed": -1,
+             "presence_penalty": 0.5, "frequency_penalty": 0.5, "logprobs": True, "top_logprobs": 5, "n": 1, "logit_bias": {},
+             "service_tier": "auto", "parallel_tool_calls": True, "response_format": {"type": "text"}, "safety_identifier": "s", "made_up": [{}]}
+    for path, body in (("/v1/chat/completions", chat("Hello")), ("/v1/completions", {"prompt": "Hello"})):
+        for options in ({}, {"stream_options": None}, {"stream_options": {"include_usage": True, "other": 1}}):
+            code, r = h.post(path, {**body, **extra, **options})
+            assert code == 200 and r["choices"][0]["finish_reason"] == "stop", r
+            h.stream(path, {**body, **extra, **options})
+    print("ok   ignore_eos, prompts in a list, and every optional field a client may send")
 
     bad = [("{", "JSON"), (chat("x", temperature=-1), "temperature"), (chat("x", top_p=2), "top_p"), (chat("x", n=2), "n must"),
            (chat("x", max_tokens=0), "max_tokens"), (chat("x", max_tokens=99999), "max_tokens"), (chat("x", stop=[""]), "stop"),
            (chat("x", stream="yes"), "stream"), ({"messages": [{"role": "king", "content": ""}]}, "role"), ({}, "messages"),
-           (chat("word " * 20000), "tokens")]
+           (chat("word " * 20000), "tokens"), (chat("x", stream_options=[]), "stream_options"), (chat("x", stop=3), "stop"),
+           (chat("x", ignore_eos="yes"), "ignore_eos"), (chat("x", seed="a"), "seed"), (chat("x", reasoning_effort="huge"), "effort"),
+           ({"messages": []}, "messages"), ({"messages": "x"}, "messages"), ({"messages": [None]}, "role"), ("[" * 100000, ""), ("", ""),
+           ("null", ""), ("[]", ""), ("3", ""), (b"\xff\xfe{}", ""), (b'{"messages":[{"role":"user","content":"\xff\xc3"}]}', ""),
+           ('{"a":' * 5000 + "1" + "}" * 5000, "")]
     for body, word in bad:
         code, r = h.post("/v1/chat/completions", body)
         assert code == 400 and word in r["error"]["message"], (body, code, r)
-    assert h.post("/v1/completions", {"prompt": [999999]})[0] == 400
+    for prompt in ([999999], [-1], [1.5], [], "", [[]], ["a", "b"], [["a"]], {}, None, 7, ["a", 1], [1, "a"]):
+        code, r = h.post("/v1/completions", {"prompt": prompt})
+        assert code == 400 and r["error"]["type"] == "invalid_request_error", (prompt, code, r)
+    for number in (1e300, -1e300, 2**64, 2**63, -2**63):
+        # top_k 1, as the stub breaks off when it gets another token than its best.
+        for key in ("temperature", "top_p", "max_tokens", "seed", "n", "presence_penalty"):
+            assert h.post("/v1/chat/completions", chat("x", **{"top_k": 1, key: number}))[0] in (200, 400), (key, number)
+    assert h.get("/health")[0] == 200
+    # Half a surrogate pair is legal JSON, and becomes U+FFFD.
+    assert h.post("/v1/chat/completions", '{"messages":[{"role":"user","content":"\\ud800"}]}')[1]["choices"][0]["message"]["content"] == "\ufffd"
     assert json.loads(h.get("/v1/models")[1])["data"][0]["id"] == "deepseek-v4.1-flash-1214"
     print("ok   bad requests get a 400 that names the field")
 
-    metrics = {k: float(v) for k, v in (l.rsplit(" ", 1) for l in h.get("/metrics")[1].splitlines() if l and l[0] != "#")}
+    metrics = h.metrics()
     assert metrics["dshost_ttft_seconds_count"] == metrics['dshost_ttft_seconds_bucket{le="+Inf"}'] > 20
     assert 0 < metrics['dshost_ttft_seconds_recent{quantile="0.5"}'] <= metrics['dshost_ttft_seconds_recent{quantile="0.99"}'] < 10
     # The stub takes 200 us per decode step, and up to 4 sequences share one.
@@ -189,6 +247,145 @@ def check_serving(h):
 
     assert h.stop() == 0 and h.calls()[-1] == "destroy"
     print("ok   SIGTERM closes the engine and exits 0")
+
+
+def same_as_cold(h, cold, *ask, **more):
+    """The reply, the text and every token in the engine must be those of a host that reuses nothing."""
+    message, usage, digest = h.chat(*ask, **more)
+    want, plain, whole = cold.chat(*ask, **more)
+    assert (message, digest, usage["prompt_tokens"]) == (want, whole, plain["prompt_tokens"]), (usage, plain)
+    assert cached(plain) == 0 and cached(usage) < usage["prompt_tokens"]
+    return usage
+
+
+def check_prefix_cache(stub, work, cuts):
+    """cuts: the library has ds_engine_seq_truncate."""
+    limits = ("--max-seqs", "4", "--max-seq-len", "32768")
+    os.mkdir(os.path.join(work, "cold"))
+    with Host(stub, work, *limits) as h, Host(stub, os.path.join(work, "cold"), "--no-prefix-cache", *limits) as cold:
+        assert h.health()["engine"]["prefix_cache"]["can_cut"] is cuts
+        base = "".join(f"line {i} of a long document. " for i in range(1150))  # 8 to 11 thousand tokens
+        used = [same_as_cold(h, cold, base) for _ in range(11)]
+        n = used[0]["prompt_tokens"]
+        assert n > 8000 and [cached(u) for u in used] == [0] + [n - 2 & ~1 if cuts else 0] * 10, used
+        print(f"ok   {'10 of 10' if cuts else 'no'} repeats of a {n} token prompt were cached, and ran on the right tokens")
+
+        used = [same_as_cold(h, cold, base + f"Question {i}: " + "why " * (i * 7 + 1)) for i in range(6)]
+        assert all(cached(u) > 8000 for u in used) if cuts else not any(cached(u) for u in used), used
+        print(f"ok   6 different endings of one prompt: {'the shared start was cached' if cuts else 'nothing was reused'}")
+
+        for effort in ("none", "high"):
+            messages, seen, before = [{"role": "system", "content": "Be brief. " * 40}], [], 0
+            for turn in range(8):
+                messages.append({"role": "user", "content": f"{effort} turn {turn}: " + "tell me more " * 20})
+                usage = same_as_cold(h, cold, messages, reasoning_effort=effort)
+                messages.append({"role": "assistant", "content": h.post("/v1/chat/completions", {"messages": messages, "temperature": 0, "reasoning_effort": effort})[1]["choices"][0]["message"]["content"]})
+                seen.append(cached(usage))
+                # The template leaves old reasoning out, so only a library with cuts can go on from there.
+                assert seen[-1] >= (before - 4 if turn and (cuts or effort == "none") else 0), (effort, turn, seen, before)
+                before = usage["prompt_tokens"]
+            assert cuts or effort == "none" or not any(seen), seen
+            print(f"ok   a chat of 8 turns, reasoning {'off' if effort == 'none' else 'on'}: cached {seen} of up to {before} tokens")
+        m, calls = h.metrics(), h.calls()
+        saved = sum(int(re.search(r"left=(\d+)", c)[1]) for c in calls if c.startswith("truncate"))
+        assert m["dshost_prefix_cache_hits_total"] > 7 and m["dshost_prefix_cache_tokens_saved_total"] >= saved
+        assert 0 < m["dshost_prefix_cache_hit_ratio"] == m["dshost_prefix_cache_hits_total"] / m["dshost_prefix_cache_lookups_total"] <= 1
+        assert cold.metrics()["dshost_prefix_cache_hits_total"] == 0
+        # Every prompt token was either computed or reused, and never both.
+        computed = sum(int(re.search(r" n=(\d+)", c)[1]) for c in calls if c.startswith("prefill"))
+        stats = h.health()["engine"]["prefix_cache"]
+        assert computed + stats["tokens_saved"] == stats["prompt_tokens"], (computed, stats)
+
+    with Host(stub, work, *limits) as h:
+        # One more conversation than there are sequences. Replies are left out of the way with one token.
+        def ask(i, turn=0):
+            return cached(h.chat(f"{i} " * 700 + "." * turn, reasoning_effort="none")[1])
+        assert [ask(i) for i in range(5)] == [0] * 5 and h.metrics()["dshost_prefix_cache_evictions_total"] == 1
+        warm = [ask(i, 1) for i in (2, 3, 4)]
+        assert all(x > 650 for x in warm) if cuts else not any(warm), warm
+        assert ask(0, 1) == 0 and h.metrics()["dshost_prefix_cache_evictions_total"] >= 2
+        again = ask(0, 2)
+        assert again > 650 if cuts else again == 0, again
+        assert h.metrics()["dshost_prefix_cache_warm_sequences"] == 4
+        print(f"ok   the conversation unused for longest was evicted{', and cached again once it was back' if cuts else ''}")
+
+        # Clients that leave at every stage: while waiting, in prefill, in the reply.
+        def leave(i):
+            r = h.request("POST", "/v1/chat/completions", chat(f"{i % 7} leaves " * 1500, stream=True))
+            r.read(1 + i * 97 % 2000)
+            r.close()
+        with concurrent.futures.ThreadPoolExecutor(12) as pool:
+            list(pool.map(leave, range(60)))
+        h.until("aborted requests kept running", lambda: h.health()["running"] == h.health()["waiting"] == 0)
+        assert h.metrics()["dshost_requests_open"] == 0
+        before = len(h.calls())
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            texts = [f"after {i} " + "abc " * 60 for i in range(4)]
+            replies = list(pool.map(lambda t: h.post("/v1/chat/completions", chat(t))[1], texts))
+            assert [r["choices"][0]["message"]["content"] for r in replies] == texts
+        assert max(int(c.split("n=")[1].split()[0]) for c in h.calls()[before:] if c.startswith("decode")) == 4
+        print("ok   60 aborted streams leaked no sequence")
+
+
+def check_fairness(stub, work):
+    with Host(stub, work, "--max-seqs", "4", "--max-seq-len", "40960", DS_STUB_CHUNK_US="30000") as h, concurrent.futures.ThreadPoolExecutor(4) as pool:
+        ask = lambda i, n: h.post("/v1/completions", {"prompt": [0, 100 + i] + [7] * n, "max_tokens": 1})[0]
+        long = [pool.submit(ask, i, 32000) for i in range(3)]
+        h.until("the long prompts did not start", lambda: h.health()["running"] == 3)
+        before = len(h.calls())
+        assert ask(9, 200) == 200 and [f.result() for f in long] == [200] * 3
+        calls = [int(re.search(r" n=(\d+)", c)[1]) for c in h.calls()[before:] if c.startswith("prefill")]
+        assert calls.index(202) <= 2 and len(calls) > 15, calls
+        print(f"ok   a short prompt waited for {calls.index(202)} chunks of 3 long ones, which all finished")
+
+
+def check_far_cut(stub, work):
+    with Host(stub, work, "--max-seqs", "2", "--max-seq-len", "32768", DS_STUB_RING="100") as h:
+        base = "".join(f"line {i} of a long document. " for i in range(1150))
+        h.chat(base + "tail " * 500)
+        usage = h.chat(base + "other")[1]
+        assert cached(usage) == 8192 < usage["prompt_tokens"], usage
+        print("ok   an engine that goes back further than asked gets the difference again")
+
+
+def check_long_context(stub, work):
+    with Host(stub, work, "--max-seqs", "2", "--max-seq-len", str(160 * 1024)) as h:
+        long = "information development government performance international understanding communication environment".split()
+        words = " ".join(long[i * 7 % 8 if i % 3 else i % 5] for i in range(131500))
+        _, usage, whole = h.chat(words, max_tokens=1)
+        assert usage["prompt_tokens"] > 128 * 1024, usage
+        # The same text with every character escaped, sent in two ways.
+        body = json.dumps(chat(words, max_tokens=1, temperature=0)).replace(words, "".join(f"\\u{ord(c):04x}" for c in words))
+        for headers, data in (({}, body), ({"Transfer-Encoding": "chunked"}, None)):
+            t = time.monotonic()
+            if data is None:
+                c = http.client.HTTPConnection("127.0.0.1", h.port, timeout=20)
+                c.request("POST", "/v1/chat/completions", iter([body[i:i + 65536].encode() for i in range(0, len(body), 65536)]), headers, encode_chunked=True)
+                r = c.getresponse()
+            else:
+                r = h.request("POST", "/v1/chat/completions", data)
+            answer = json.loads(r.read())
+            assert r.status == 200 and cached(answer["usage"]) == usage["prompt_tokens"] - 2 & ~1, answer
+            print(f"ok   {usage['prompt_tokens']} tokens in a {'chunked ' if data is None else ''}body of {len(body) / 2**20:.1f} MiB: {(time.monotonic() - t) * 1e3:.0f} ms with a stub engine")
+        assert [c for c in h.calls() if c.startswith("prefill")][-1].endswith(whole)
+        ids = [0] + [(i * 7919) % 100000 + 10 for i in range(131071)]
+        code, r = h.post("/v1/completions", {"prompt": ids, "max_tokens": 1, "temperature": 0})
+        assert code == 200 and r["usage"]["prompt_tokens"] == 131072, r
+        r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--data-binary", "@-", f"http://127.0.0.1:{h.port}/v1/chat/completions"],
+                           input=body.encode(), capture_output=True, timeout=30)
+        assert r.stdout == b"200", r
+        code = h.request("POST", "/v1/completions", b" " * (32 * 2**20 + 1)).status
+        assert code == 413 and h.get("/health")[0] == 200
+        print("ok   131072 token ids, curl with its 100-continue, and 413 above 32 MiB")
+
+
+def check_refusal(stub, work):
+    with Host(stub, work, "--max-seqs", "2", DS_STUB_REFUSE="3") as h:
+        r = h.request("POST", "/v1/completions", {"prompt": [0, 19923, 14], "stream": True}).read().decode()
+        assert "injected refusal" in r, r
+        assert h.health()["engine"]["prefix_cache"]["warm"] == 0 and h.calls()[-1] == "reset seq=0"
+        assert h.post("/v1/completions", {"prompt": [0, 19923, 14, 9]})[0] == 200
+        print("ok   a prompt the engine refuses leaves nothing in the cache")
 
 
 def check_failures(stub, work):
@@ -206,15 +403,24 @@ def check_failures(stub, work):
 
 def main():
     with tempfile.TemporaryDirectory() as work:
-        stub = os.path.join(work, "libds_engine_stub.so")
-        subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", f"-I{HERE}/../engine_cu",
-                        f"{HERE}/fixtures/stub_engine.c", "-o", stub], check=True)
+        stub, plain = os.path.join(work, "libds_engine_stub.so"), os.path.join(work, "libds_engine_plain.so")
+        for path, flags in (stub, ["-DSTUB_TRUNCATE"]), (plain, []):
+            subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", f"-I{HERE}/../engine_cu", *flags,
+                            f"{HERE}/fixtures/stub_engine.c", "-o", path], check=True)
         h = Host(stub, work, "--gpus", "2,3", "--max-seqs", "4", "--max-seq-len", "16384", "--bos-expert-guard",
                  DS_STUB_LOAD_MS="300", DS_STUB_STEP_US="200")
         try:
             check_serving(h)
         finally:
             h.proc.kill()
+        for path, cuts in (stub, True), (plain, False):
+            print(f"---  prefix cache, engine {'with' if cuts else 'without'} ds_engine_seq_truncate")
+            with tempfile.TemporaryDirectory() as own:
+                check_prefix_cache(path, own, cuts)
+        check_fairness(stub, work)
+        check_far_cut(stub, work)
+        check_long_context(stub, work)
+        check_refusal(stub, work)
         check_failures(stub, work)
 
 
