@@ -14,7 +14,7 @@ The weights are split evenly over 1, 2, 4 or 8 GPUs. Attention heads, output gro
 | weights.cu | memory-maps the checkpoint, slices it, reorders it on the GPU into the layout in common.h |
 | forward.cu | the batched forward pass (prefill, decode dispatch), construction, C ABI |
 | ops_*.cu | its kernels |
-| step.cu | resident decode for 1–32 tokens: one kernel per GPU runs all layers, synchronising on the GPU |
+| step.cu | resident decode for small batches (up to 32 rows): one kernel per GPU runs all layers, synchronising on the GPU |
 | draft.cu | DSpark conditioning, Markov selection and speculative verification |
 | cli_probe.cpp | ds_probe, which loads the library with dlopen |
 | tools/ref_check.py | compares each layer with the checkpoint's own inference/model.py (needs torch) |
@@ -30,21 +30,46 @@ Results are not bit-identical across GPU counts, or between prefill and resident
 
 The released 1214 weights can collapse on short prompts: some early tokens are routed to experts that normally serve only BOS, and greedy output breaks ("How can\n can I"). The reference implementation does the same. Setting `bos_expert_guard` hides those 22 experts from every other token. It is off by default because it departs from the reference; turn it on for serving.
 
-## Speculative decode
+## Batched and speculative decode
 
-Full-model text engines use the checkpoint's three DSpark stages. The five
-draft positions attend to the target window and to one another; the target
-then verifies the proposed continuation causally in one resident grid.
-Only an input actually presented to the C ABI advances the sequence.
-A rejected continuation, reset or truncate discards pending predictions.
-Requests for full logits run the target directly.
+The default resident cutoff is eight requests (`DS_RESIDENT_MAX=1..32`).
+Larger batches replay per-rank CUDA graphs. Each rank keeps the 16 most
+recent shapes; changing tokens, sequence IDs, positions or requesting
+logits does not require a new graph. A new row count or index grid can
+pay a first-call capture cost. `DS_NO_GRAPH=1` forces eager execution.
+`DS_TIMING=1` also disables capture and synchronizes between operations,
+so its totals are not replay latencies.
 
-The default is five proposals at concurrency one, three at two and none
-above that. `DS_DRAFTS=0` disables the draft head, and `DS_DRAFTS=1` through
-`5` force the proposal count. The `DS_ENGINE_NO_DRAFT` config flag takes
-precedence over the environment. To compare both policies on real weights:
+DSpark uses the checkpoint's three MTP layers. Each request's five
+temporary noise positions attend to one another and to the committed
+target window. With grouped experts enabled, large batches pack all
+misses that fit the workspace into one draft and one causal target
+verification. A hit only advances state when the caller presents the
+predicted input. A different input, reset or truncation discards pending
+predictions. Requests for full logits always run the target directly.
 
-    python tools/verify_step.py --gpus 0,1,2,3,4,5,6,7 --bench --long --max-seq-len 131072 --chunk 8192
+Auto proposes five tokens at concurrency one and three at two. Larger
+batches try three when the streams are aligned (same length, recent
+suffix and input); unrelated continuations run the target directly.
+This API consumes one token per request per call. If any request misses,
+a target pass is still necessary, so heterogeneous batches can slow down
+even with high per-token acceptance.
+
+`DS_DRAFTS=0` disables speculation. `DS_DRAFTS=1..5` forces a proposal
+count; `DS_ENGINE_NO_DRAFT` takes precedence. `DS_DRAFT_TRACE=1` prints
+cache hits and proposed width per speculative call. For real-weight
+validation, including changing slot order, rejection and rollback:
+
+    python tools/verify_step.py --gpus 0,1,2,3,4,5,6,7 --wide --long --max-seq-len 33024 --chunk 8192
+    DS_DRAFTS=3 python tools/verify_step.py --gpus 0,1,2,3,4,5,6,7 --wide
+
+For mixed code and prose throughput at 512 and 8192 tokens, run the
+same corpus in both modes and compare greedy digests. The default sweep
+uses 256 slots and 3968-token prefill chunks. Use a separate, low-slot
+configuration for large single-request prefill chunks.
+
+    DS_DRAFTS=0 python tools/bench_batch.py
+    python tools/bench_batch.py
 
 ## Limits
 

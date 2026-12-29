@@ -44,7 +44,7 @@ def check(args):
 
     cfg = Config()
     cfg.size, cfg.model, cfg.guard = c.sizeof(cfg), os.fsencode(args.model_dir), 1
-    cfg.max_seqs, cfg.max_seq_len, cfg.chunk = 32, args.max_seq_len, args.chunk
+    cfg.max_seqs, cfg.max_seq_len, cfg.chunk = 64 if args.wide else 32, args.max_seq_len, args.chunk
     if args.long and cfg.max_seq_len < 32778:
         raise ValueError("--long requires --max-seq-len >= 32778")
     if os.getenv("DS_DRAFTS") == "0":
@@ -140,6 +140,37 @@ def check(args):
         step([0, 1], x, logits)
         records["post-rollback logits"] = bytes(logits)
 
+        if args.wide:
+            # Vary the actual continuations, not just the slot numbers. A
+            # lockstep batch alone never tests a changing verification shape.
+            prompts = list(PROMPTS.values())
+            for n in (8, 32, 64):
+                for kind in ("essay", "code", "mixed", "aligned"):
+                    x = []
+                    for i in range(n):
+                        prompt = prompts[i % 2] if kind == "mixed" else PROMPTS.get(kind, prompts[1])
+                        if i and kind != "aligned":
+                            prompt += f" Answer version {i}."
+                        x.append(prefill(i, chat(prompt)))
+                    trace = []
+                    for j in range(args.steps):
+                        if kind == "mixed":
+                            if j == 7:
+                                x[0] = 42
+                            elif j == 13:
+                                length = ok(lib.ds_engine_seq_len(engine, 1))
+                                trace.append(ok(lib.ds_engine_seq_truncate(engine, 1, length - 5)))
+                                x[1] = 93
+                            elif j == 18:
+                                x[2] = prefill(2, chat("Hi"))
+                        order = list(range(n))
+                        if j % 2:
+                            order.reverse()
+                        y = step(order, [x[i] for i in order])
+                        x = [y[i] for i in order]
+                        trace.extend(x)
+                    records[f"{kind} c={n}"] = trace
+
         if args.bench:
             x = [prefill(i, [0] + text[i * 47:i * 47 + 511]) for i in range(32)]
             for n in (1, 2, 4, 8, 16, 32):
@@ -179,6 +210,7 @@ if __name__ == "__main__":
     parser.add_argument("--model-dir", type=Path, default=Path("/data/models/DeepSeek-V4.1-Flash-1214"))
     parser.add_argument("--gpus", default="0,1,2,3")
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--wide", action="store_true", help="compare every greedy token at c=8,32,64 including rollback")
     parser.add_argument("--long", action="store_true", help="include completions, 8K latency and 8K/32K recall")
     parser.add_argument("--max-seq-len", type=int, default=4096)
     parser.add_argument("--chunk", type=int, default=512)

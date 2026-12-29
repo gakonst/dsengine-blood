@@ -417,12 +417,12 @@ void embed_tokens(const bf16* table, const int* tok, int m, bf16* h, float* mix,
   DS_LAUNCHED();
 }
 
-__global__ void argmax_kernel(const float* logits, int n, float* best, int* idx) {
+__global__ void argmax_kernel(const float* logits, int n, float* best, int* idx, int stride) {
   __shared__ float bv[8];
   __shared__ int bi[8];
   float v = -INFINITY;
   int at = -1;
-  const float* row = logits + (size_t)blockIdx.x * n;
+  const float* row = logits + (size_t)blockIdx.x * n * stride;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
     if (row[i] > v) v = row[i], at = i;
   auto take = [&](float u, int j) { if (u > v || (u == v && j >= 0 && (at < 0 || j < at))) v = u, at = j; };
@@ -434,8 +434,8 @@ __global__ void argmax_kernel(const float* logits, int n, float* best, int* idx)
   best[blockIdx.x] = v;
   idx[blockIdx.x] = at;
 }
-void argmax_rows(const float* logits, int m, int n, float* best, int* idx, cudaStream_t s) {
-  argmax_kernel<<<m, 256, 0, s>>>(logits, n, best, idx);
+void argmax_rows(const float* logits, int m, int n, float* best, int* idx, cudaStream_t s, int stride) {
+  argmax_kernel<<<m, 256, 0, s>>>(logits, n, best, idx, stride);
   DS_LAUNCHED();
 }
 

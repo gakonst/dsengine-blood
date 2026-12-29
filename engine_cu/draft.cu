@@ -3,6 +3,7 @@
 // over that stream. Noise rows are transient and never enter those windows.
 #include "draft.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 using namespace ds;
@@ -21,7 +22,10 @@ void draft_capture(Rank& R, int rows, int stage) {
   DS_LAUNCHED();
 }
 
-__global__ void markov_kernel(float* logits, const bf16* embed, const bf16* head, int n) {
+__global__ void markov_kernel(float* logits, const bf16* embed, const bf16* head, int n, const int* ids) {
+  const int j = blockIdx.y;
+  logits += size_t(j) * DRAFT * n;
+  embed += size_t(ids[j]) * MARKOV;
   const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (row >= n) return;
   float v = 0;
@@ -33,12 +37,7 @@ __global__ void markov_kernel(float* logits, const bf16* embed, const bf16* head
 }
 }  // namespace ds
 
-void ds_engine::seed_draft(Rank& R, const Batch& b) {
-  const int m = b.tok.size();
-  if (b.decode || m == 1) {
-    std::copy(b.st.begin(), b.st.end(), R.p_st);
-    CK(cudaMemcpyAsync(R.st, R.p_st, m * sizeof(SeqTok), cudaMemcpyHostToDevice, R.s));
-  }
+void ds_engine::seed_draft(Rank& R, int m) {
   auto project = [&](QW w, const uint8_t* a, const uint8_t* sa, bf16* y, int n) {
     const MMJob job{w.w, w.s, a, sa, nullptr, y, w.n16, w.kb, m, n};
 #ifdef DS_PREFILL_LT
@@ -61,6 +60,7 @@ void ds_engine::seed_draft(Rank& R, const Batch& b) {
 // DRAFT extra slots; no provisional write can evict a still-live window.
 void ds_engine::speculate(Batch& b, int* next, int count) {
   std::vector<int> misses;
+  std::vector<std::pair<int, int>> promote;
   for (int i = 0; i < int(b.st.size()); ++i) {
     const auto st = b.st[i];
     auto& q = queue[st.seq];
@@ -71,50 +71,60 @@ void ds_engine::speculate(Batch& b, int* next, int count) {
     }
     const auto pred = q.front();
     q.erase(q.begin());
-    if (!(st.pos & 1)) {
-      // The first half of a compressor pair is the only non-positioned state.
-      each_rank([&](Rank& R) {
-        for (int j = 0; j < 3; ++j) {
-          const float* src = R.shadow + ((size_t(st.seq) * DRAFT + pred.slot) * 3 + j) * 2 * HD;
-          CK(cudaMemcpyAsync(R.comp_state[j] + size_t(st.seq) * 2 * HD, src,
-                             2 * HD * sizeof(float), cudaMemcpyDeviceToDevice, R.s));
-        }
-      });
-    }
+    if (!(st.pos & 1)) promote.emplace_back(st.seq, pred.slot);
     hist[st.seq].push_back(token_map[b.tok[i]]);
     next[i] = pred.output;
   }
 
-  // Bound each launch even for an explicit override at high concurrency.
-  const int width = std::min(STEP_MAX, ranks[0]->dec_blocks / 4) / (DRAFT + 1);
+  // Only an even position writes the live first half of a pair.
+  // Wake the worker group once, not once per accepting sequence.
+  if (!promote.empty()) each_rank([&](Rank& R) {
+    for (auto [seq, slot] : promote) {
+      for (int j = 0; j < 3; ++j) {
+        const float* src = R.shadow + ((size_t(seq) * DRAFT + slot) * 3 + j) * 2 * HD;
+        CK(cudaMemcpyAsync(R.comp_state[j] + size_t(seq) * 2 * HD, src,
+                           2 * HD * sizeof(float), cudaMemcpyDeviceToDevice, R.s));
+      }
+    }
+  });
+  static const bool trace = getenv("DS_DRAFT_TRACE") != nullptr;
+  if (trace) fprintf(stderr, "[draft] rows=%zu hits=%zu width=%d\n", b.st.size(), b.st.size() - misses.size(), count);
+
+  // Match the target path to the input batch, not the varying number
+  // of misses. The resident grid is limited to STEP_MAX rows. Larger
+  // groups use exact-size graphs and the full prefill workspace.
+  const bool batch = !resident(b.st.size()) && ranks[0]->experts;
+  const int capacity = batch ? max_out : std::min(STEP_MAX, ranks[0]->dec_blocks / 4);
+  const int width = capacity / std::max(DRAFT, count + 1);
   for (int base = 0; base < int(misses.size()); base += width) {
     const int n = std::min(width, int(misses.size()) - base);
     Batch draft, verify;
     draft.draft = true;
     verify.decode = verify.verify = true;
-    int ids[STEP_MAX][DRAFT + 1] = {};
+    verify.batched = batch;
+    std::vector<std::array<int, DRAFT + 1>> ids(n);
     for (int j = 0; j < n; ++j) {
       const int i = misses[base + j];
       ids[j][0] = b.tok[i];
       for (int p = 0; p < DRAFT; ++p) {
         draft.tok.push_back(p ? NOISE : b.tok[i]);
-        draft.st.push_back({b.st[i].seq, b.st[i].pos + p});
+        draft.st.push_back({b.st[i].seq, b.st[i].pos + p, p});
       }
     }
-    ++dec_step;
-    each_rank([&](Rank& R) { forward_step(R, draft); });
+    if (!batch) ++dec_step;
+    each_rank([&](Rank& R) { batch ? forward(R, draft) : forward_step(R, draft); });
 
     // Markov correction at position p depends on the winner at p-1.
     // Only the per-rank maxima cross PCIe, not the vocabulary logits.
     for (int p = 0; p < count; ++p) {
       each_rank([&](Rank& R) {
-        for (int j = 0; j < n; ++j) {
-          float* row = R.logits + size_t(j * DRAFT + p) * sh.vl;
-          markov_kernel<<<(sh.vl + 7) / 8, 256, 0, R.s>>>(
-              row, R.markov_embed + size_t(ids[j][p]) * MARKOV, R.markov_head, sh.vl);
-          DS_LAUNCHED();
-          argmax_rows(row, 1, sh.vl, R.best_v + j, R.best_i + j, R.s);
-        }
+        for (int j = 0; j < n; ++j) R.p_tok[j] = ids[j][p];
+        CK(cudaMemcpyAsync(R.tok, R.p_tok, n * sizeof(int), cudaMemcpyHostToDevice, R.s));
+        float* row = R.logits + size_t(p) * sh.vl;
+        markov_kernel<<<dim3((sh.vl + 7) / 8, n), 256, 0, R.s>>>(
+            row, R.markov_embed, R.markov_head, sh.vl, R.tok);
+        DS_LAUNCHED();
+        argmax_rows(row, n, sh.vl, R.best_v, R.best_i, R.s, DRAFT);
         CK(cudaMemcpyAsync(R.p_best_v, R.best_v, n * sizeof(float), cudaMemcpyDeviceToHost, R.s));
         CK(cudaMemcpyAsync(R.p_best_i, R.best_i, n * sizeof(int), cudaMemcpyDeviceToHost, R.s));
         CK(cudaStreamSynchronize(R.s));
@@ -126,18 +136,18 @@ void ds_engine::speculate(Batch& b, int* next, int count) {
         if (!std::isfinite(best)) throw std::runtime_error("non-finite draft logits");
       }
     }
-    int start[STEP_MAX + 1] = {}, greedy[STEP_MAX];
+    std::vector<int> start(n + 1), greedy(n * (count + 1));
     for (int j = 0; j < n; ++j) {
       const auto st = b.st[misses[base + j]];
       const int length = std::min(count + 1, cfg.max_seq_len - st.pos);
       for (int p = 0; p < length; ++p) {
         verify.out_rows.push_back(verify.tok.size());
         verify.tok.push_back(ids[j][p]);
-        verify.st.push_back({st.seq, st.pos + p});
+        verify.st.push_back({st.seq, st.pos + p, p});
       }
       start[j + 1] = verify.tok.size();
     }
-    run_batch(verify, greedy, nullptr);
+    run_batch(verify, greedy.data(), nullptr);
     for (int j = 0; j < n; ++j) {
       const int i = misses[base + j];
       const auto st = b.st[i];

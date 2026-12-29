@@ -1,5 +1,6 @@
 // Attention over a sliding window plus selected compressed positions, and the caches behind it.
 #include "select.h"
+#include "step.h"
 
 namespace ds {
 
@@ -8,6 +9,7 @@ __global__ void kv_post_kernel(const bf16* kv, const bf16* w, const SeqTok* st, 
   __shared__ float buf[HD], red[8];
   const int t = blockIdx.x;
   const SeqTok q = st[t];
+  if (q.offset < 0) return;
   float ss = 0;
   for (int i = threadIdx.x; i < HD; i += blockDim.x) {
     float v = b2f(kv[(size_t)t * HD + i]);
@@ -23,7 +25,9 @@ __global__ void kv_post_kernel(const bf16* kv, const bf16* w, const SeqTok* st, 
   __syncthreads();
   if (threadIdx.x < HD / 32) fake_fp8(buf + threadIdx.x * 32);
   __syncthreads();
-  bf16* out = win + ((size_t)q.seq * ring + q.pos % ring) * HD;
+  // A zero ring stores the normalized noise rows in place. They are
+  // visible to the other draft positions but never enter the target cache.
+  bf16* out = win + (ring ? (size_t)q.seq * ring + q.pos % ring : size_t(t)) * HD;
   for (int i = threadIdx.x; i < HD; i += blockDim.x) out[i] = f2b(buf[i]);
 }
 void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt, bf16* win, int ring, cudaStream_t s) {
@@ -65,10 +69,11 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
     }
   }
   const int visible = a.comp ? (st.pos + 1) / a.ratio : 0;
-  const int ncomp = min(visible, IDX_TOPK);
+  const int ncomp = a.noise ? DRAFT : min(visible, IDX_TOPK);
   // Visible positions are packed, window first, as the reference does. Block boundaries matter: the
   // probabilities are rounded to bf16 relative to each block's running maximum.
-  const int nwin = min(st.pos + 1, WIN);
+  const int end = a.noise ? st.pos - st.offset : st.pos + 1;
+  const int nwin = min(end, WIN);
   const int blocks = (nwin + ncomp + B - 1) / B;
   const float scale = 1.f / sqrtf((float)HD);
   const bf16 *win = a.win + (size_t)st.seq * a.ring * HD, *comp = a.comp + (size_t)st.seq * a.clen * HD;
@@ -88,13 +93,15 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
     const int stage = blk & 1, n = blk * B + tid;
     const bf16* src = nullptr;
     if (n < nwin) {
-      src = win + (size_t)((st.pos - nwin + 1 + n) % a.ring) * HD;
+      src = win + (size_t)((end - nwin + n) % a.ring) * HD;
+    } else if (a.noise && n - nwin < ncomp) {
+      src = a.noise + size_t(t - st.offset + n - nwin) * HD;
     } else if (n - nwin < ncomp) {
       int c = a.topk ? a.topk[(size_t)t * IDX_TOPK + n - nwin] : n - nwin;
       if (c >= 0) src = comp + (size_t)c * HD;
     }
     sh.ok[stage][tid] = src != nullptr;
-    if (!src) src = win + (size_t)(st.pos % a.ring) * HD;
+    if (!src) src = a.noise ? a.noise : win + (size_t)(st.pos % a.ring) * HD;
     uint32_t bar = __cvta_generic_to_shared(&sh.ready[stage]);
     uint32_t dst = __cvta_generic_to_shared(sh.kv[stage][tid]);
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 1024;\n"
@@ -208,6 +215,7 @@ __global__ void compress_kernel(CompArgs c) {
   __shared__ float buf[HD], key[IDX_D], red[8];
   const int t = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
   const SeqTok st = c.st[t];
+  if (st.offset < 0) return;
   if ((st.pos + 1) % c.ratio) return;
   const int group = st.pos / c.ratio;
   const float2* rt = c.rope + (size_t)group * c.ratio * (RD / 2);
@@ -262,8 +270,13 @@ __global__ void compress_kernel(CompArgs c) {
 __global__ void comp_state_kernel(CompArgs c) {
   const int t = blockIdx.x;
   const SeqTok st = c.st[t];
-  if (t + 1 < c.m && c.st[t + 1].seq == st.seq) return;
+  if (st.offset < 0) return;
+  if (!c.shadow && t + 1 < c.m && c.st[t + 1].seq == st.seq) return;
   float* out = c.state + (size_t)st.seq * 2 * HD;
+  // The input at offset zero is committed. Later halves are promoted
+  // by speculate() only if that exact input arrives on a future call.
+  if (c.shadow && st.offset)
+    out = c.shadow + (size_t(st.seq) * DRAFT + st.offset - 1) * 3 * 2 * HD;
   for (int i = threadIdx.x; i < HD; i += blockDim.x)
     out[i] = c.kv[(size_t)t * HD + i], out[HD + i] = c.score[(size_t)t * HD + i];
 }

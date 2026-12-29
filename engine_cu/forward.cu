@@ -102,34 +102,54 @@ static __global__ void rendezvous(Peers peers, int rank, int tp, unsigned* error
     if (seen >= tag) break;
     // A failed worker must not strand its peers in an infinite GPU spin.
     if (clock64() - start > 10000000000ULL) {
-      atomicExch(&f->failed, 1u);
-      *error = 1;
+      if (!atomicExch(&f->failed, 1u)) *error = 1;
       break;
     }
   }
 }
 
 void ds_engine::forward(Rank& R, const Batch& b) {
-  const int m = b.tok.size();
+  const int rows = b.tok.size();
+  int m = rows;
+  // The miss count changes on almost every speculative call. Bucket
+  // those graphs only; ordinary decode stays exact. Extra target queries
+  // read the last real row but never write its caches or half-pair state.
+  if (b.draft || b.batched) {
+    const int group = b.draft ? DRAFT : 1;
+    int bucket = group;
+    while (bucket < rows) bucket *= 2;
+    m = std::min(bucket, max_out / group * group);
+  }
   cudaStream_t s = R.s;
   std::copy(b.tok.begin(), b.tok.end(), R.p_tok);
   std::copy(b.st.begin(), b.st.end(), R.p_st);
+  for (int i = rows; i < m; ++i) {
+    const int src = b.draft ? i % DRAFT : rows - 1;
+    R.p_tok[i] = b.tok[src];
+    R.p_st[i] = b.st[src];
+    if (!b.draft) R.p_st[i].offset = -1;
+  }
   CK(cudaMemcpyAsync(R.tok, R.p_tok, m * sizeof(int), cudaMemcpyHostToDevice, s));
   CK(cudaMemcpyAsync(R.st, R.p_st, m * sizeof(SeqTok), cudaMemcpyHostToDevice, s));
 
-  for (int i = 0; i < 2 && !cfg.no_engram; ++i)
+  for (int i = 0; i < 2 && !cfg.no_engram && !b.draft; ++i)
     if (R.L[ENG_LAYERS[i]].loaded) {
       const size_t c = (size_t)m * ENG_COLS;
       std::copy(b.erows[i].begin(), b.erows[i].end(), R.p_erows + i * c);
+      for (int t = rows; t < m; ++t)
+        std::copy_n(b.erows[i].end() - ENG_COLS, ENG_COLS, R.p_erows + i * c + size_t(t) * ENG_COLS);
       CK(cudaMemcpyAsync(R.erows + i * c, R.p_erows + i * c, c * 8, cudaMemcpyHostToDevice, s));
     }
 
   // Decode always emits every row. Only the score grid needs a length
   // bound: the kernels take exact, per-row visibility from the device.
   static const bool graphs = !getenv("DS_NO_GRAPH") && !getenv("DS_TIMING") && !getenv("DS_DUMP") && !tracing();
-  const int len = b.max_visible[1];
-  const int visible = std::min(cfg.max_seq_len, len <= 512 ? 512 : len <= 1025 ? 1025 : (len + 2047) & ~2047);
-  if (b.decode && graphs && R.experts) {
+  const int len = b.visible;
+  // Split at both top-k boundaries. The ratio-two index first sees
+  // IDX_TOPK + 1 keys at length 2 * (IDX_TOPK + 1).
+  const int bound = len <= IDX_TOPK ? IDX_TOPK : len <= 2 * IDX_TOPK + 1 ? 2 * IDX_TOPK + 1 : (len + 2047) & ~2047;
+  const int visible = b.draft ? 0 : std::min(cfg.max_seq_len, bound);
+  if ((b.decode || b.draft) && graphs && R.experts) {
     auto& cache = R.graphs;
     auto it = std::find_if(cache.begin(), cache.end(), [&](const Graph& g) { return g.rows == m && g.visible == visible; });
     if (it == cache.end()) {
@@ -137,7 +157,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
       cudaGraphExec_t exec = nullptr;
       CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
       try {
-        forward_body(R, b, visible);
+        forward_body(R, b, m, visible);
       } catch (...) {
         cudaStreamEndCapture(s, &graph);
         if (graph) cudaGraphDestroy(graph);
@@ -157,7 +177,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
     }
     CK(cudaGraphLaunch(cache.back().exec, s));
   } else {
-    forward_body(R, b, len);
+    forward_body(R, b, m, len);
   }
   const size_t no = b.out_rows.size();
   if (no) {
@@ -170,8 +190,8 @@ void ds_engine::forward(Rank& R, const Batch& b) {
   if (*R.fence_error) throw std::runtime_error("peer reduction timed out");
 }
 
-void ds_engine::forward_body(Rank& R, const Batch& b, int visible) {
-  const int m = b.tok.size(), tp = sh.tp, r = R.r;
+void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
+  const int tp = sh.tp, r = R.r;
   cudaStream_t s = R.s;
   Peers peers{};
   for (int i = 0; i < tp; ++i) peers.f[i] = ranks[i]->fence;
@@ -216,7 +236,7 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int visible) {
   embed_tokens(R.embed, R.tok, m, R.h, pre, s);
 
   EngramTable tb[2];
-  for (int i = 0; i < 2 && !cfg.no_engram; ++i)
+  for (int i = 0; i < 2 && !cfg.no_engram && !b.draft; ++i)
     if (R.L[ENG_LAYERS[i]].loaded) {
       for (int k = 0; k < tp; ++k) tb[i].w[k] = ranks[k]->eng_w[i], tb[i].s[k] = ranks[k]->eng_s[i];
       int64_t rows = 0;
@@ -225,7 +245,8 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int visible) {
     }
 
   bool have_topk = false;
-  for (int l = lb; l < le; ++l) {
+  const int begin = b.draft ? LAYERS : lb, end = b.draft ? LAYERS + MTP : le;
+  for (int l = begin; l < end; ++l) {
     LayerW& L = R.L[l];
     for (int i = 0; i < 2; ++i)
       if (l == ENG_LAYERS[i] && !cfg.no_engram) {
@@ -238,9 +259,9 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int visible) {
 
     lap("engram");
     // DSpark conditions on the incoming, not outgoing, residuals.
-    if (drafts && l >= LAYERS - MTP) draft_capture(R, m, l - (LAYERS - MTP));
+    if (!b.draft && drafts && l >= LAYERS - MTP) draft_capture(R, m, l - (LAYERS - MTP));
     // Attention
-    const int ratio = ratio_of(l), src = kv_src(l);
+    const int ratio = b.draft ? 0 : ratio_of(l), src = kv_src(l);
     const float2* rope = R.rope[ratio ? 1 : 0];
     hc_mix(R.h, m, L.hc_fn[0], L.hc_base[0], L.hc_scale[0], mixA, R.shout, s);
     lap("hc_mix");
@@ -249,14 +270,15 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int visible) {
     dense(false, L.wq_a, R.a1, R.sa1, R.qa, QLORA);
     dense(false, L.wkv, R.a1, R.sa1, R.kvr, HD);
     norm_quant(R.qa, m, QLORA, L.q_norm, nullptr, R.aq, R.saq, s);
-    kv_post(R.kvr, L.kv_norm, R.st, m, RopeTab{rope}, R.win[l], ring, s);
+    kv_post(R.kvr, L.kv_norm, R.st, m, RopeTab{rope}, b.draft ? R.kvr : R.win[l], b.draft ? 0 : ring, s);
     dense(false, L.wq_b, R.aq, R.saq, R.q, sh.hl * HD);
     lap("q,kv");
     if (L.comp_wkv) {
       bf_project(R.x, m, DIM, L.comp_wkv, HD, R.ckv, ratio == 1, s);
       if (ratio == 2) bf_project(R.x, m, DIM, L.comp_wgate, HD, R.cscore, false, s);
       compress(CompArgs{R.ckv, ratio == 2 ? R.cscore : nullptr, L.comp_norm, L.idx_wk, L.idx_knorm, R.st, rope,
-                        R.comp_state[src], R.comp[src], R.keys[src], m, clen[src], ratio}, s);
+                        R.comp_state[src], R.comp[src], R.keys[src], m, clen[src], ratio,
+                        b.decode && drafts && ratio == 2 ? R.shadow + src * 2 * HD : nullptr}, s);
     }
     lap("compress");
     if (L.idx_wq_b.w) {
@@ -278,7 +300,7 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int visible) {
     dump(R, "wq_b" + std::to_string(l), R.q, (size_t)m * sh.hl * HD * 2);
     lap("index");
     attention(AttnArgs{R.q, R.win[l], ratio ? R.comp[src] : nullptr, have_topk ? R.topk : nullptr, L.sink, R.st, rope,
-                       R.ao, R.sao, m, sh.hl, ring, ratio ? clen[src] : 0, ratio}, s);
+                       R.ao, R.sao, m, sh.hl, ring, ratio ? clen[src] : 0, ratio, b.draft ? R.kvr : nullptr}, s);
     lap("attention");
     dump(R, "win" + std::to_string(l), R.win[l], (size_t)std::min(m, ring) * HD * 2);
     if (ratio) dump(R, "comp" + std::to_string(l), R.comp[src], (size_t)m / ratio * HD * 2);
@@ -310,8 +332,8 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int visible) {
     hc_pre_norm(R.h, mixA, MIX, m, L.ffn_norm, R.x, R.a1, R.sa1, s);
     lap("hc_pre");
     pre = mixF;
-    bf_project(R.x, m, DIM, L.gate, EXPERTS, R.glog, false, s);
-    gate_topk(R.glog, L.gate_bias, L.gate_bias_other, R.tok, m, R.ridx, R.rwt, s);
+    bf_project(R.x, m, DIM, L.gate, b.draft ? MTP_EXPERTS : EXPERTS, R.glog, false, s);
+    gate_topk(R.glog, L.gate_bias, L.gate_bias_other, R.tok, m, R.ridx, R.rwt, s, b.draft);
     lap("gate");
     const int il = sh.expert_width();
     if (R.experts) {
@@ -388,14 +410,14 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int visible) {
     dump(R, "e" + std::to_string(l), R.ridx, (size_t)m * TOPK * 4);
   }
 
-  if (drafts) seed_draft(R, b);
-  const int no = b.out_rows.size();
+  if (drafts && !b.draft) seed_draft(R, m);
+  const int no = b.draft || b.decode ? m : int(b.out_rows.size());
   if (no) {
-    const int t = b.out_rows.front();
-    hc_pre_norm(R.h + size_t(t) * HC * DIM, pre + size_t(t) * MIX, MIX, no, R.norm, R.x, nullptr, nullptr, s);
-    if (b.decode) bf_project(R.x, no, DIM, R.head, sh.vl, R.logits, false, s);
+    const int t = b.draft ? 0 : b.out_rows.front();
+    hc_pre_norm(R.h + size_t(t) * HC * DIM, pre + size_t(t) * MIX, MIX, no, b.draft ? R.draft_norm : R.norm, R.x, nullptr, nullptr, s);
+    if (b.decode || b.draft) bf_project(R.x, no, DIM, R.head, sh.vl, R.logits, false, s);
     else fmm_bf16(R.x, no, DIM, R.head, sh.vl, R.logits, false, s);
-    argmax_rows(R.logits, no, sh.vl, R.best_v, R.best_i, s);
+    if (!b.draft) argmax_rows(R.logits, no, sh.vl, R.best_v, R.best_i, s);
   }
   lap("head");
   lap.print(m);
@@ -483,7 +505,11 @@ void ds_engine::forward_step(Rank& R, const Batch& b) {
   CK(cudaMemset(R.dec->lap, 0, sizeof R.dec->lap));
 #endif
   decode_step(args, rows, R.s);
-  if (drafts && !b.draft) seed_draft(R, b);
+  if (drafts && !b.draft) {
+    std::copy(b.st.begin(), b.st.end(), R.p_st);
+    CK(cudaMemcpyAsync(R.st, R.p_st, rows * sizeof(SeqTok), cudaMemcpyHostToDevice, R.s));
+    seed_draft(R, rows);
+  }
   if (b.want_logits) CK(cudaMemcpyAsync(R.p_logits, R.logits, (size_t)rows * sh.vl * 4, cudaMemcpyDeviceToHost, R.s));
   CK(cudaStreamSynchronize(R.s));
 #ifdef DS_PROFILE
@@ -543,15 +569,19 @@ void ds_engine::each_rank(const std::function<void(Rank&)>& f) {
   if (!err.empty()) throw std::runtime_error(err);
 }
 
+bool ds_engine::resident(int n) const {
+  static const int limit = getenv("DS_RESIDENT_MAX") ? std::clamp(atoi(getenv("DS_RESIDENT_MAX")), 1, STEP_MAX) : 8;
+  return fused && n <= limit && ranks[0]->dec_blocks >= 4 * n;
+}
+
 void ds_engine::run_batch(Batch& b, int* best, float* logits) {
   const int m = b.tok.size();
   for (int i = 0; i < m; ++i) {
     auto& h = hist[b.st[i].seq];
     h.resize(b.st[i].pos);
     h.push_back(token_map[b.tok[i]]);
-    b.max_visible[1] = std::max(b.max_visible[1], b.st[i].pos + 1);
+    b.visible = std::max(b.visible, b.st[i].pos + 1);
   }
-  b.max_visible[2] = b.max_visible[1] / 2;
   for (int k = 0; k < 2 && !cfg.no_engram; ++k) {
     b.erows[k].resize((size_t)m * ENG_COLS);
     for (int i = 0; i < m; ++i) {
@@ -569,8 +599,7 @@ void ds_engine::run_batch(Batch& b, int* best, float* logits) {
       }
     }
   }
-  static const int resident = getenv("DS_RESIDENT_MAX") ? std::clamp(atoi(getenv("DS_RESIDENT_MAX")), 1, STEP_MAX) : 8;
-  const bool one = fused && (m == 1 || (b.decode && (m <= resident || b.verify) && ranks[0]->dec_blocks >= 4 * m));
+  const bool one = fused && !b.batched && (m == 1 || (b.decode && (b.verify || resident(m))));
   if (one) ++dec_step;
   each_rank([&](Rank& R) { one ? forward_step(R, b) : forward(R, b); });
   for (size_t i = 0; i < b.out_rows.size(); ++i) {
@@ -697,7 +726,8 @@ void ds_engine::create(const ds_engine_config& c) {
   queue.resize(cfg.max_seqs);
   max_m = std::max(cfg.max_batch_tokens, drafts ? STEP_MAX : 1);
   max_slots = max_m * TOPK + 7 * EXPERTS;
-  max_out = std::max(cfg.max_seqs, drafts ? STEP_MAX : 1);
+  max_out = cfg.max_seqs;
+  if (drafts) max_out = std::min<size_t>(max_m, std::max<size_t>(STEP_MAX, size_t(max_out) * (DRAFT + 1)));
   for (ring = 256; ring < max_m + WIN; ring *= 2) {}
   if (drafts) ring += DRAFT;  // speculative writes must not evict a committed window
   for (int i = 0; i < 4; ++i) clen[i] = cfg.max_seq_len / ratio_of(KV_SRC[i]);
@@ -838,7 +868,26 @@ int32_t ds_engine_decode_step(ds_engine* e, int32_t n, const int32_t* seqs, cons
     }
     b.want_logits = logits != nullptr;
     const double t0 = now();
-    const int count = e->drafts < 0 ? (n == 1 ? DRAFT : n == 2 ? 3 : 0) : e->drafts;
+    // This ABI consumes one token per request. With independent streams,
+    // even one miss forces a target pass; at scale that happens every
+    // tick. Only keep speculating on aligned continuations. A false
+    // positive costs a verification, never an unverified output.
+    int count = e->drafts;
+    if (count < 0 && !logits) {
+      count = n == 1 ? DRAFT : 3;
+      if (n > 2) {
+        const auto& h = e->hist[seqs[0]];
+        const size_t suffix = std::min<size_t>(h.size(), 8);
+        for (int i = 1; i < n; ++i) {
+          const auto& other = e->hist[seqs[i]];
+          if (tokens[i] != tokens[0] || h.size() != other.size() ||
+              !std::equal(h.end() - suffix, h.end(), other.end() - suffix)) {
+            count = 0;
+            break;
+          }
+        }
+      }
+    }
     if (count && !logits) e->speculate(b, next, count);
     else {
       for (auto st : b.st) e->queue[st.seq].clear();

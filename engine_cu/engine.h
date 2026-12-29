@@ -188,8 +188,8 @@ struct Batch {
   std::vector<SeqTok> st;
   std::vector<int> out_rows;  // rows whose logits are wanted
   std::vector<int64_t> erows[2];
-  int max_visible[3] = {0, 0, 0};  // most compressed positions any token sees, by ratio
-  bool want_logits = false, decode = false, draft = false, verify = false;
+  int visible = 0;  // largest position plus one
+  bool want_logits = false, decode = false, draft = false, verify = false, batched = false;
 };
 
 }  // namespace ds
@@ -209,7 +209,8 @@ struct ds_engine {
   int drafts = 0;  // negative: adaptive
   struct Prediction { int input, output, slot; };
   std::vector<std::vector<Prediction>> queue;
-  void seed_draft(ds::Rank& R, const ds::Batch& b);
+  bool resident(int n) const;
+  void seed_draft(ds::Rank& R, int rows);
   void speculate(ds::Batch& b, int* next, int count);
   void checkpoint(const ds::Batch& b);
 
@@ -232,7 +233,7 @@ struct ds_engine {
   int ckpt_slots() const;
   void alloc_ckpt(ds::Rank& R);
   void forward(ds::Rank& R, const ds::Batch& b);
-  void forward_body(ds::Rank& R, const ds::Batch& b, int visible);
+  void forward_body(ds::Rank& R, const ds::Batch& b, int m, int visible);
   void forward_step(ds::Rank& R, const ds::Batch& b);  // one resident grid for the batch
   void setup_fused(ds::Rank& R);
 };
