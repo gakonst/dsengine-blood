@@ -1,0 +1,17 @@
+# Rendered by install_service.sh --with-watchdog.
+[Unit]
+Description=Health and telemetry logger for dshost
+After=dshost.service
+StartLimitIntervalSec=0
+
+[Service]
+User=@USER@
+Environment=DSHOST_STATE=@STATE@ DSHOST_LOG=@LOG@ DSHOST_UNIT=@UNIT@ WATCHDOG_TSV=@TSV@
+ExecStart=@OPS@/watchdog.sh
+Restart=always
+RestartSec=10
+# A server the watchdog had to start itself must outlive it.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

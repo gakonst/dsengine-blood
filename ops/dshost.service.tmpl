@@ -1,0 +1,29 @@
+# Rendered by install_service.sh, which fills in the words between @ signs.
+[Unit]
+Description=dshost, an OpenAI-compatible server for DeepSeek-V4.1-Flash
+After=network.target nvidia-persistenced.service nvidia-fabricmanager.service
+RequiresMountsFor=@STATE@ @LOG@
+# Never give up: a GPU that comes back after an hour should find the server trying.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=@USER@
+# --gpus, --max-seqs, --max-seq-len, --bos-expert-guard and --port are in DSHOST_ARGS.
+# swap_engine.sh writes one such file per release and points "current" at it.
+EnvironmentFile=@STATE@/current/dshost.env
+# Output goes to the journal and to the log file. exec makes dshost the main process.
+ExecStart=/bin/bash -c 'exec "$$0" "$$@" > >(exec tee -a @LOG@) 2>&1' @STATE@/current/dshost $DSHOST_ARGS
+SyslogIdentifier=dshost
+# "always" also covers a stray SIGTERM, after which dshost exits 0. systemctl stop still stops it.
+Restart=always
+RestartSec=5
+# SIGTERM goes to dshost alone, so that tee can write its last lines.
+KillMode=mixed
+TimeoutStopSec=15
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
