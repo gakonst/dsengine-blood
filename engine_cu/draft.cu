@@ -59,12 +59,16 @@ void ds_engine::seed_draft(Rank& R, int m) {
 // Position-indexed KV beyond the logical end is invisible. The ring has
 // DRAFT extra slots; no provisional write can evict a still-live window.
 void ds_engine::speculate(Batch& b, int* next, int count) {
+  // A request can move across the resident cutoff while it has queued
+  // predictions. The two paths have different accumulation orders; never
+  // serve a prediction that the other path verified.
+  const bool batch = !resident(b.st.size()) && ranks[0]->experts;
   std::vector<int> misses;
   std::vector<std::pair<int, int>> promote;
   for (int i = 0; i < int(b.st.size()); ++i) {
     const auto st = b.st[i];
     auto& q = queue[st.seq];
-    if (q.empty() || q.front().input != b.tok[i]) {
+    if (q.empty() || q.front().batched != batch || q.front().input != b.tok[i]) {
       q.clear();
       misses.push_back(i);
       continue;
@@ -92,8 +96,7 @@ void ds_engine::speculate(Batch& b, int* next, int count) {
 
   // Match the target path to the input batch, not the varying number
   // of misses. The resident grid is limited to STEP_MAX rows. Larger
-  // groups use exact-size graphs and the full prefill workspace.
-  const bool batch = !resident(b.st.size()) && ranks[0]->experts;
+  // groups use bucketed graphs and the full prefill workspace.
   const int capacity = batch ? max_out : std::min(STEP_MAX, ranks[0]->dec_blocks / 4);
   const int width = capacity / std::max(DRAFT, count + 1);
   for (int base = 0; base < int(misses.size()); base += width) {
@@ -154,7 +157,7 @@ void ds_engine::speculate(Batch& b, int* next, int count) {
       hist[st.seq].resize(st.pos + 1);
       next[i] = greedy[start[j]];
       for (int k = start[j] + 1; k < start[j + 1] && verify.tok[k] == greedy[k - 1]; ++k)
-        queue[st.seq].push_back({verify.tok[k], greedy[k], k - start[j] - 1});
+        queue[st.seq].push_back({verify.tok[k], greedy[k], k - start[j] - 1, batch});
     }
   }
   checkpoint(b);

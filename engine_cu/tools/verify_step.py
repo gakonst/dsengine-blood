@@ -171,6 +171,15 @@ def check(args):
                         trace.extend(x)
                     records[f"{kind} c={n}"] = trace
 
+            # A queued prediction may have been verified by a different
+            # target kernel when the caller adds or removes other slots.
+            x = [prefill(i, chat(PROMPTS["code"])) for i in range(32)]
+            trace = []
+            for n in (32, 1, 1, 8, 16, 32, 2, 32):
+                x[:n] = step(list(range(n)), x[:n])
+                trace.extend(x[:n])
+            records["changing concurrency"] = trace
+
         if args.bench:
             x = [prefill(i, [0] + text[i * 47:i * 47 + 511]) for i in range(32)]
             for n in (1, 2, 4, 8, 16, 32):

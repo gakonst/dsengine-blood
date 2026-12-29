@@ -729,6 +729,10 @@ void ds_engine::create(const ds_engine_config& c) {
   max_out = cfg.max_seqs;
   if (drafts) max_out = std::min<size_t>(max_m, std::max<size_t>(STEP_MAX, size_t(max_out) * (DRAFT + 1)));
   for (ring = 256; ring < max_m + WIN; ring *= 2) {}
+  // With many slots a power-of-two ring can waste almost a second
+  // prefill chunk per sequence, per layer. Indexing already uses modulo.
+  // Keep one full chunk plus the preceding window for checkpoint copies.
+  if (cfg.max_seqs >= 64) ring = std::max(256, max_m + WIN);
   if (drafts) ring += DRAFT;  // speculative writes must not evict a committed window
   for (int i = 0; i < 4; ++i) clen[i] = cfg.max_seq_len / ratio_of(KV_SRC[i]);
 

@@ -207,7 +207,7 @@ struct ds_engine {
   unsigned dec_step = 0;
   bool fused = false, dead = false;
   int drafts = 0;  // negative: adaptive
-  struct Prediction { int input, output, slot; };
+  struct Prediction { int input, output, slot; bool batched; };
   std::vector<std::vector<Prediction>> queue;
   bool resident(int n) const;
   void seed_draft(ds::Rank& R, int rows);
