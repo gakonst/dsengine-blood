@@ -202,36 +202,48 @@ void fmm_bf16(const bf16* x, int m, int k, const bf16* w, int n, float* out, boo
 
 // ---- hyper-connections ----
 // mix[t] = pre[4], post[4], comb[4][4]
-__global__ void hc_mix_kernel(const bf16* h, const float* fn, const float* base, const float* scale, float* mix) {
+// Reuse each 24 x 20480 projection weight across four tokens. Each
+// token keeps the same lane reduction and per-lane accumulation order.
+template <int Rows>
+__global__ void hc_mix_kernel(const bf16* h, int rows, const float* fn, const float* base, const float* scale, float* mix) {
   constexpr int K = HC * DIM;
-  __shared__ float raw[MIX], red[8];
-  const bf16* x = h + (size_t)blockIdx.x * K;
+  __shared__ float logits[Rows][MIX], inv[Rows];
+  const int t = blockIdx.x * Rows;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  float acc[3] = {0, 0, 0}, ss = 0;
+  float acc[Rows][3] = {}, ss[Rows] = {};
+#pragma unroll 2
   for (int i = lane; i < K / 4; i += 32) {
-    uint2 u = ((const uint2*)x)[i];
-    float v[4] = {lo_f(u.x), hi_f(u.x), lo_f(u.y), hi_f(u.y)};
-    for (int r = 0; r < 3; ++r) {
-      float4 w = ((const float4*)(fn + (size_t)(warp * 3 + r) * K))[i];
-      acc[r] += v[0] * w.x + v[1] * w.y + v[2] * w.z + v[3] * w.w;
+    float4 w[3];
+    for (int r = 0; r < 3; ++r) w[r] = ((const float4*)(fn + (size_t)(warp * 3 + r) * K))[i];
+#pragma unroll
+    for (int j = 0; j < Rows; ++j) {
+      const bf16* x = h + (size_t)min(t + j, rows - 1) * K;
+      uint2 u = ((const uint2*)x)[i];
+      float v[4] = {lo_f(u.x), hi_f(u.x), lo_f(u.y), hi_f(u.y)};
+      for (int r = 0; r < 3; ++r)
+        acc[j][r] += v[0] * w[r].x + v[1] * w[r].y + v[2] * w[r].z + v[3] * w[r].w;
+      if (warp == 0) ss[j] += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
     }
-    if (warp == 0) ss += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
   }
-  for (int o = 16; o; o >>= 1) {
-    for (int r = 0; r < 3; ++r) acc[r] += __shfl_down_sync(~0u, acc[r], o);
-    ss += __shfl_down_sync(~0u, ss, o);
+#pragma unroll
+  for (int j = 0; j < Rows; ++j) {
+    for (int o = 16; o; o >>= 1) {
+      for (int r = 0; r < 3; ++r) acc[j][r] += __shfl_down_sync(~0u, acc[j][r], o);
+      ss[j] += __shfl_down_sync(~0u, ss[j], o);
+    }
+    if (lane == 0)
+      for (int r = 0; r < 3; ++r) logits[j][warp * 3 + r] = acc[j][r];
+    if (threadIdx.x == 0) inv[j] = rsqrtf(ss[j] / K + NORM_EPS);
   }
-  if (lane == 0)
-    for (int r = 0; r < 3; ++r) raw[warp * 3 + r] = acc[r];
-  if (threadIdx.x == 0) red[0] = rsqrtf(ss / K + NORM_EPS);
   __syncthreads();
-  if (threadIdx.x >= 32) return;
-  float* out = mix + (size_t)blockIdx.x * MIX;
-  if (lane < 4) out[lane] = 1.f / (1.f + expf(-(raw[lane] * red[0] * scale[0] + base[lane]))) + HC_EPS;
-  else if (lane < 8) out[lane] = 2.f / (1.f + expf(-(raw[lane] * red[0] * scale[1] + base[lane])));
+  if (warp >= Rows || t + warp >= rows) return;
+  const float* raw = logits[warp];
+  float* out = mix + (size_t)(t + warp) * MIX;
+  if (lane < 4) out[lane] = 1.f / (1.f + expf(-(raw[lane] * inv[warp] * scale[0] + base[lane]))) + HC_EPS;
+  else if (lane < 8) out[lane] = 2.f / (1.f + expf(-(raw[lane] * inv[warp] * scale[1] + base[lane])));
   // comb: lane = row * 4 + col, over 16 lanes (the upper 16 mirror them)
   int e = lane & 15;
-  float c = raw[8 + e] * red[0] * scale[2] + base[8 + e];
+  float c = raw[8 + e] * inv[warp] * scale[2] + base[8 + e];
   auto rsum = [](float v) { v += __shfl_xor_sync(~0u, v, 1); return v + __shfl_xor_sync(~0u, v, 2); };
   auto csum = [](float v) { v += __shfl_xor_sync(~0u, v, 4); return v + __shfl_xor_sync(~0u, v, 8); };
   float m = fmaxf(c, __shfl_xor_sync(~0u, c, 1));
@@ -246,7 +258,8 @@ __global__ void hc_mix_kernel(const bf16* h, const float* fn, const float* base,
   if (lane < 16) out[8 + e] = c;
 }
 void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix, cudaStream_t s) {
-  hc_mix_kernel<<<m, 256, 0, s>>>(h, fn, base, scale, mix);
+  if (m >= 512) hc_mix_kernel<4><<<(m + 3) / 4, 256, 0, s>>>(h, m, fn, base, scale, mix);
+  else hc_mix_kernel<1><<<m, 256, 0, s>>>(h, m, fn, base, scale, mix);
   DS_LAUNCHED();
 }
 
