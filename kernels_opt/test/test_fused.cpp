@@ -113,6 +113,7 @@ void mhc(const Plugin& p, int T, int H, bool post, bool ffn, bool in_place) {
   for (auto& c : coef) c = float(uni(0, 1));
   Dev ds(s), df(f), dn(norm), dc(coef), db(base), dsc(scale), dfn(fn), so(t * 4 * h * 2), co(t * 24 * 4), x8(t * h), xs(t * h / 32), y16(t * h * 2);
   Call c(T, H, 128, 16, 6);
+  c.scratch = Dev(t * h * 3 + 1024);
   c.bind(KX_IO_HC_STREAM, ds); c.bind(KX_IO_HC_COEF_IN, dc); c.bind(KX_IO_HC_COEF_OUT, co); c.bind(KX_IO_HC_X8, x8); c.bind(KX_IO_HC_X8_SCALE, xs);
   c.bind(KX_IO_HC_X16, y16);
   if (post) { c.bind(KX_IO_HC_SUBLAYER, df); c.bind(KX_IO_HC_STREAM_OUT, in_place ? ds : so); }
@@ -160,7 +161,8 @@ void mhc(const Plugin& p, int T, int H, bool post, bool ffn, bool in_place) {
       for (int j = 0; j < 4; ++j) { double sum = 1e-6; for (int r = 0; r < 4; ++r) sum += cb[r * 4 + j]; for (int r = 0; r < 4; ++r) cb[r * 4 + j] /= sum; }
     }
   }
-  if (post) near(dbl((in_place ? ds : so).get<uint16_t>()), xs_ref, h, 5e-3, "stream");
+  // One BF16 step is 2^-7 of the element: rounding a float sum and a double sum of it can differ by that.
+  if (post) near(dbl((in_place ? ds : so).get<uint16_t>()), xs_ref, h, 8e-3, "stream");
   near(dbl(co.get<float>()), cf, 24, 2e-4, "pre / post / comb");
   near(dbl(y16.get<uint16_t>()), y, h, 8e-3, "normed input");
   // The FP8 rows must be the exact quantization of the BF16 rows the plugin itself wrote.
@@ -199,7 +201,7 @@ Routing router(const Plugin& p, int T, int H, int E, const char* split) {
   rng = keep;
   Dev dx(x), dg(gate), db(bias), ids(t * 24), w(t * 24), rank(t * 24), off(blocks * e * 4), eoff((e + 1) * 4), list(t * 24);
   Call c(T, H, 128, E, k);
-  c.scratch = Dev(t * e * 4 + 512);
+  c.scratch = Dev(blocks * 128 * 24 * 6 * 8 + 512);
   c.plan.moe_expert_ids_ptr = ptr(ids); c.plan.moe_expert_weights_ptr = ptr(w);
   c.bind(KX_IO_ROUTE_X, dx); c.bind(DS_TENSOR_MOE_GATE, dg); c.bind(DS_TENSOR_MOE_GATE_BIAS, db);
   c.bind(KX_IO_ROUTE_RANK, rank); c.bind(KX_IO_ROUTE_BLOCK_OFF, off); c.bind(KX_IO_ROUTE_EXPERT_OFF, eoff); c.bind(KX_IO_ROUTE_LIST, list);
@@ -335,6 +337,12 @@ int main(int argc, char** argv) {
     mhc(p, 70, 1024, true, true, true);
     mhc(p, 200, 512, false, false, false);
     mhc(p, 3, 5120, true, false, false);
+    // Long enough for the blocks to take their work from the queues.
+#ifdef DS_CPU_EMU
+    mhc(p, 1900, 512, true, false, true);
+#else
+    mhc(p, 9500, 2048, true, false, true);
+#endif
   }
   if (want("router")) {
     Plugin p(dir + "/libkx_router_permute.so");
@@ -342,6 +350,12 @@ int main(int argc, char** argv) {
     router(p, 129, 320, 384, "1");
     router(p, 40, 320, 384, "12");
     router(p, 130, 5120, 384, "0");
+    router(p, 1, 5120, 384, "0");
+    router(p, 2100, 320, 384, "0");
+#ifndef DS_CPU_EMU
+    router(p, 600, 5120, 384, "0");   // four dims segments per cluster
+    router(p, 8192, 320, 384, "0");   // two expert groups, 64 blocks
+#endif
     check(a.ids == b.ids && a.w == b.w, "bit-identical for every split");
     check(std::equal(c.w.begin(), c.w.end(), a.w.begin()), "bit-identical in a small batch");
   }

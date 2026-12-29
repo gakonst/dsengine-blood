@@ -2,12 +2,19 @@
 // measured B300 ceilings each run reaches.
 //
 //   bench_fused <plugin dir> [--only mhc,router,moe,attn,dense] [--tokens 64,8192] [--experts 384] [--iters 30]
-//               [--graph] [--json]
+//               [--burst 1] [--constant] [--graph] [--json]
 //
 // "% roofline" is floor time / measured time. The floor is the slower of two streams at their measured peaks: the bytes a
 // perfect kernel must move over HBM (6.574 TB/s) and its tensor-core work (BF16 2.173, MXFP8 4.055, NVFP4 7.809 PFLOPS).
 // Bytes a kernel moves on top of that (its own intermediates) lower the percentage, they are not counted as useful.
 // --graph replays a captured CUDA graph, which is how the engine runs decode steps. Correctness is test_fused's job.
+//
+// A single run is timed from an idle GPU, which adds about 4.6 us of launch time even to an empty kernel. --burst n times n
+// runs back to back and reports one, as in a running engine.
+//
+// The FP8 and FP4 ceilings were measured on matrices filled with one byte value. Random data switches far more
+// transistors: the GPU reaches its 1100 W limit and lowers the clock from 2032 to about 1150 MHz, and the same cuBLASLt GEMM
+// sustains 2.3 to 2.5 PFLOPS instead of 4.2. --constant fills FP8 operands like the ceiling bench did, to compare with it.
 #include <map>
 #include <memory>
 #include <sstream>
@@ -18,8 +25,8 @@ struct Opt {
   std::string dir;
   std::vector<std::string> only;
   std::vector<int> tokens;
-  int experts = 384, iters = 30;
-  bool graph = false, json = false;
+  int experts = 384, iters = 30, burst = 1;
+  bool graph = false, json = false, constant = false;
 } opt;
 std::mt19937_64 rng(103);
 
@@ -42,7 +49,7 @@ template <class F> Dev filled(size_t bytes, F gen) {
   return d;
 }
 Dev bytes_any(size_t n) { return filled(n, [](std::vector<uint8_t>& h) { for (auto& b : h) b = uint8_t(rng()); }); }
-Dev fp8(size_t n) { return filled(n, [](std::vector<uint8_t>& h) { for (auto& b : h) b = uint8_t((rng() % 72) | (rng() & 0x80)); }); }
+Dev fp8(size_t n) { return filled(n, [](std::vector<uint8_t>& h) { for (auto& b : h) b = opt.constant ? uint8_t(0x22) : uint8_t((rng() % 72) | (rng() & 0x80)); }); }
 Dev scales(size_t n, int lo = 118) { return filled(n, [lo](std::vector<uint8_t>& h) { for (auto& b : h) b = uint8_t(lo + int(rng() % 4)); }); }
 Dev bf16(size_t n, float s = 1) {
   return filled(n * 2, [s](std::vector<uint8_t>& h) {
@@ -89,17 +96,39 @@ void time_it(const Plugin& p, Call& c, const std::string& what) {
     for (int i = 0; i < opt.iters + 3; ++i) {
       float ms = 0;
       cudaEventRecord(a, s);
-      cu(cudaGraphLaunch(x, s), "graph launch");
+      for (int n = 0; n < opt.burst; ++n) cu(cudaGraphLaunch(x, s), "graph launch");
       cudaEventRecord(b, s);
       cu(cudaEventSynchronize(b), "graph run");
       cudaEventElapsedTime(&ms, a, b);
       DsKernelMetrics r = m;
-      r.elapsed_us = double(ms) * 1e3;
+      r.elapsed_us = double(ms) * 1e3 / opt.burst;
       r.roofline_pct = m.roofline_pct * m.elapsed_us / r.elapsed_us;
       if (i >= 3) v.push_back(r);
     }
     cudaGraphExecDestroy(x); cudaGraphDestroy(g); cudaEventDestroy(a); cudaEventDestroy(b); cudaStreamDestroy(s);
     c.plan.stream_handle = 0;
+    report(what, int(c.plan.num_tokens), v);
+    return;
+  }
+#endif
+#ifndef DS_CPU_EMU
+  if (opt.burst > 1) {
+    cudaEvent_t a, b;
+    cudaEventCreate(&a); cudaEventCreate(&b);
+    for (int i = 0; i < opt.iters; ++i) {
+      float ms = 0;
+      cudaEventRecord(a);
+      for (int n = 0; n < opt.burst; ++n)
+        if (c.run(p, nullptr) != 0) return;
+      cudaEventRecord(b);
+      cu(cudaEventSynchronize(b), "burst");
+      cudaEventElapsedTime(&ms, a, b);
+      DsKernelMetrics r = m;
+      r.elapsed_us = double(ms) * 1e3 / opt.burst;
+      r.roofline_pct = m.roofline_pct * m.elapsed_us / r.elapsed_us;
+      v.push_back(r);
+    }
+    cudaEventDestroy(a); cudaEventDestroy(b);
     report(what, int(c.plan.num_tokens), v);
     return;
   }
@@ -120,6 +149,7 @@ void bench_mhc() {
     const size_t t = size_t(T);
     const Dev s = bf16(t * 4 * H), f = bf16(t * H), ci = f32(t * 24, 0.2f), so(t * 8 * H), co(t * 96), x8(t * H), xs(t * H / 32), y(t * H * 2);
     Call c(T, int(H), int(I), 384, 6);
+    c.scratch = Dev(t * H + 1024);
     c.bind(KX_IO_HC_STREAM, s); c.bind(KX_IO_HC_SUBLAYER, f); c.bind(KX_IO_HC_COEF_IN, ci); c.bind(KX_IO_HC_STREAM_OUT, so); c.bind(KX_IO_HC_COEF_OUT, co);
     c.bind(KX_IO_HC_X8, x8); c.bind(KX_IO_HC_X8_SCALE, xs); c.bind(KX_IO_HC_X16, y);
     c.bind(DS_TENSOR_ATTN_NORM, norm); c.bind(DS_TENSOR_HC_ATTN_FN, fn); c.bind(DS_TENSOR_HC_ATTN_BASE, base); c.bind(DS_TENSOR_HC_ATTN_SCALE, scale);
@@ -133,7 +163,7 @@ void bench_router() {
     const size_t t = size_t(T);
     const Dev x = bf16(t * H), ids(t * 24), w(t * 24), rank(t * 24), off((t + 127) / 128 * 384 * 4), eoff(385 * 4);
     Call c(T, int(H), int(I), 384, 6);
-    c.scratch = Dev(t * 384 * 4 + 512);
+    c.scratch = Dev((t + 127) / 128 * 128 * 24 * 6 * 8 + 512);
     c.plan.moe_expert_ids_ptr = ptr(ids); c.plan.moe_expert_weights_ptr = ptr(w);
     c.bind(KX_IO_ROUTE_X, x); c.bind(DS_TENSOR_MOE_GATE, gate); c.bind(DS_TENSOR_MOE_GATE_BIAS, bias);
     c.bind(KX_IO_ROUTE_RANK, rank); c.bind(KX_IO_ROUTE_BLOCK_OFF, off); c.bind(KX_IO_ROUTE_EXPERT_OFF, eoff);
@@ -212,7 +242,7 @@ void bench_dense() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2) die("usage: bench_fused <plugin dir> [--only a,b] [--tokens n,m] [--experts n] [--iters n] [--graph] [--json]");
+  if (argc < 2) die("usage: bench_fused <plugin dir> [--only a,b] [--tokens n,m] [--experts n] [--iters n] [--burst n] [--constant] [--graph] [--json]");
   opt.dir = argv[1];
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -221,6 +251,8 @@ int main(int argc, char** argv) {
     else if (a == "--tokens") for (const auto& s : split(val())) opt.tokens.push_back(std::atoi(s.c_str()));
     else if (a == "--experts") opt.experts = std::atoi(val().c_str());
     else if (a == "--iters") opt.iters = std::max(1, std::atoi(val().c_str()));
+    else if (a == "--burst") opt.burst = std::max(1, std::atoi(val().c_str()));
+    else if (a == "--constant") opt.constant = true;
     else if (a == "--graph") opt.graph = true;
     else if (a == "--json") opt.json = true;
     else die("unknown option " + a);
