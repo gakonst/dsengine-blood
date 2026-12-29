@@ -667,6 +667,19 @@ priv layer TextEngine.BatchMock(rec: std.sync.Shared<std.sync.Mutex<BatchRecorde
         }
         for i in 0..next.len() { next[i] = 2 }
     }
+    fn decode_multi(
+        _e: EngineLib, seqs: [i32], _tokens: [i32], max_out: u32, mut out_tokens: [i32], mut out_counts: [i32],
+    ) fails { EngineFault } {
+        rec.with_mutex { r =>
+            r.decode_batches.push(seqs.len())
+            for s in seqs { r.held[s.to_u64()] += 1 }
+        }
+        let stride = max_out.to_u64()
+        for i in 0..seqs.len() {
+            out_tokens[i * stride] = 2
+            out_counts[i] = 1
+        }
+    }
     fn reset(_e: EngineLib, seq: i32) { rec.with_mutex { r => r.held[seq.to_u64()] = 0 } }
     fn held(_e: EngineLib, seq: i32) -> u64 { rec.with_mutex { r => r.held[seq.to_u64()] } }
     fn truncate(_e: EngineLib, seq: i32, len: u64) -> u64 {
@@ -688,7 +701,7 @@ test "128 concurrent requests admit and batch into one decode step" {
         defer rec.release_mutex()
         let engine = EngineLib {
             fns: EngineTable {
-                create: 0, destroy: 0, vocab_size: 0, prefill: 0, decode_step: 0, seq_len: 0, seq_reset: 0, seq_truncate: 1, get_stats: 0, last_error: 0,
+                create: 0, destroy: 0, vocab_size: 0, prefill: 0, decode_step: 0, decode_step_multi: 0, seq_len: 0, seq_reset: 0, seq_truncate: 1, get_stats: 0, last_error: 0,
             },
             handle: 1,
             vocab: 4,
@@ -736,4 +749,222 @@ test "prefix cache handles 256 concurrent warm slots accurately" {
     for j in 0..32 { target.push(10_000 + 200 * 100 + j.to_i32()) }
     let .Some(hit) = c.claim(target) else { assert false; return }
     assert hit.seq == 200 && hit.keep == 158
+}
+
+
+priv struct MultiSeq {
+    tokens: Vec<i32> = []
+    prompt_len: u64 = 0
+}
+
+priv struct MultiRecorder {
+    seqs: Vec<MultiSeq> = []
+    ks: Vec<i32> = []
+    step: u64 = 0
+    multi_calls: u64 = 0
+    single_calls: u64 = 0
+    vocab: u64 = 4
+}
+
+/// Echoes prompt[1..] followed by EOS (1), matching stub_engine.c's raw completion reply.
+priv fn multi_reply(ms: MultiSeq) -> i32 {
+    let k = ms.tokens.len() - ms.prompt_len
+    let from: u64 = if ms.prompt_len > 0 && ms.tokens[0] == 0 { 1 } else { 0 }
+    let text = ms.prompt_len - from
+    if k < text { ms.tokens[from + k] } else { 1 }
+}
+
+priv layer TextEngine.MultiMock(rec: std.sync.Shared<std.sync.Mutex<MultiRecorder>>): TextEngine {
+    fn prefill(_e: EngineLib, seq: i32, tokens: [i32], mut logits: [f32]) -> i32 fails { EngineFault } {
+        rec.with_mutex { r =>
+            let i = seq.to_u64()
+            for t in tokens { r.seqs[i].tokens.push(t) }
+            r.seqs[i].prompt_len = r.seqs[i].tokens.len()
+            let next = multi_reply(r.seqs[i])
+            if logits.len() > 0 {
+                for j in 0..logits.len() { logits[j] = 0.0 }
+                logits[next.to_u64()] = 60.0
+            }
+            next
+        }
+    }
+    fn decode(_e: EngineLib, seqs: [i32], tokens: [i32], mut next: [i32], mut logits: [f32]) fails { EngineFault } {
+        rec.with_mutex { r =>
+            r.single_calls += 1
+            let vocab = r.vocab
+            for i in 0..seqs.len() {
+                let s = seqs[i].to_u64()
+                let want = multi_reply(r.seqs[s])
+                assert tokens[i] == want
+                r.seqs[s].tokens.push(tokens[i])
+                let pred = multi_reply(r.seqs[s])
+                next[i] = pred
+                if logits.len() > 0 {
+                    let base = i * vocab
+                    for j in 0..vocab { logits[base + j] = 0.0 }
+                    logits[base + pred.to_u64()] = 60.0
+                }
+            }
+        }
+    }
+    fn decode_multi(
+        _e: EngineLib, seqs: [i32], tokens: [i32], max_out: u32, mut out_tokens: [i32], mut out_counts: [i32],
+    ) fails { EngineFault } {
+        rec.with_mutex { r =>
+            r.multi_calls += 1
+            r.step += 1
+            let stride = max_out.to_u64()
+            for i in 0..seqs.len() {
+                let s = seqs[i].to_u64()
+                let want = multi_reply(r.seqs[s])
+                assert tokens[i] == want
+                let k = if r.ks.is_empty() { 1 } else { r.ks[(i + r.step - 1) % r.ks.len()] }
+                if k > max_out.to_i32() { k = max_out.to_i32() }
+                let cur = tokens[i]
+                let base = i * stride
+                for j in 0..k.to_u64() {
+                    r.seqs[s].tokens.push(cur)
+                    let pred = multi_reply(r.seqs[s])
+                    out_tokens[base + j] = pred
+                    cur = pred
+                }
+                out_counts[i] = k
+            }
+        }
+    }
+    fn reset(_e: EngineLib, seq: i32) {
+        rec.with_mutex { r =>
+            let i = seq.to_u64()
+            r.seqs[i].tokens = []
+            r.seqs[i].prompt_len = 0
+        }
+    }
+    fn held(_e: EngineLib, seq: i32) -> u64 { rec.with_mutex { r => r.seqs[seq.to_u64()].tokens.len() } }
+    fn truncate(_e: EngineLib, seq: i32, len: u64) -> u64 {
+        rec.with_mutex { r =>
+            let i = seq.to_u64()
+            let kept = std.num.min(r.seqs[i].tokens.len(), len)
+            r.seqs[i].tokens.truncate(kept)
+            if r.seqs[i].prompt_len > kept { r.seqs[i].prompt_len = kept }
+            kept
+        }
+    }
+    fn stats(_e: EngineLib) -> DsEngineStats { DsEngineStats {} }
+    fn close(_e: EngineLib) {}
+}
+
+priv fn enc_prompt(tok: dstok.Tokenizer, text: str) -> Vec<i32> {
+    let ids: Vec<i32> = [0]
+    for id in tok.encode(text) { ids.push(id.to_i32()) }
+    ids
+}
+
+@tag("model")
+test "multi-token decode handles variable k, early EOS, stop strings, max_tokens, mixed sampling, and prefix cache" {
+    provide { std.sys.Host } {
+        let tok = dstok.Tokenizer.open(dstok.DEFAULT_TOKENIZER)?
+        let vocab = tok.len()
+        let rec = std.sync.Shared.new_mutex(MultiRecorder {
+            seqs: [MultiSeq {} for _ in 0..8],
+            ks: [1, 3, 2, 4],
+            vocab: vocab.to_u64(),
+        })
+        defer rec.release_mutex()
+        let engine = EngineLib {
+            fns: EngineTable {
+                create: 0, destroy: 0, vocab_size: 0, prefill: 0, decode_step: 0, decode_step_multi: 1,
+                seq_len: 0, seq_reset: 0, seq_truncate: 1, get_stats: 0, last_error: 0,
+            },
+            handle: 1,
+            vocab,
+        }
+        let opts = EngineOptions { library: "mock", model_dir: "/m", max_seqs: 8, max_seq_len: 2048, prefill_chunk: 4096 }
+        let g = Generator.new(engine, opts)
+
+
+        // 1: short greedy prompt -> hits EOS mid-burst
+        // 2: greedy prompt with stop string mid-burst
+        // 3: greedy prompt with max_tokens=2 mid-burst
+        // 4: sampled prompt running concurrently with greedy runs
+        // 5: long greedy prompt (>= 64 tokens) that stops early at max_tokens=2, to test prefix-cache reuse
+        let long_prefix = "prefix word "
+        let long_text: str = ""
+        for _ in 0..40 { long_text.push(long_prefix) }
+        let p5 = long_text.clone()
+        p5.push("first")
+        let p6 = long_text.clone()
+        p6.push("second")
+        g.waiting.push(Job { id: 1, prompt: enc_prompt(tok, "hi"), options: GenerateOptions { sampling: dstok.SamplingParams { temperature: 0.0 } }, chat: false })
+        g.waiting.push(Job {
+            id: 2, prompt: enc_prompt(tok, "one two three four"),
+            options: GenerateOptions { sampling: dstok.SamplingParams { temperature: 0.0 }, stop: ["o thr"] },
+            chat: false,
+        })
+        g.waiting.push(Job {
+            id: 3, prompt: enc_prompt(tok, "alpha beta gamma delta epsilon"),
+            options: GenerateOptions { max_tokens: .Some(2), sampling: dstok.SamplingParams { temperature: 0.0 } },
+            chat: false,
+        })
+        g.waiting.push(Job {
+            id: 4, prompt: enc_prompt(tok, "sampled hello world"),
+            options: GenerateOptions { sampling: dstok.SamplingParams { temperature: 0.8 }, seed: .Some(42) },
+            chat: false,
+        })
+        g.waiting.push(Job {
+            id: 5, prompt: enc_prompt(tok, p5),
+            options: GenerateOptions { max_tokens: .Some(2), sampling: dstok.SamplingParams { temperature: 0.0 } },
+            chat: false,
+        })
+
+        let texts: Vec<str> = Vec.filled(7, "")
+        let reasons: Vec<str> = Vec.filled(7, "")
+        let emitted_tokens: Vec<u64> = Vec.filled(7, 0)
+        let cached_hits: Vec<u32> = Vec.filled(7, 0)
+
+        provide { TextEngine.MultiMock(rec), std.tasks.PoolTasks } {
+            while !g.is_idle() {
+                for p in g.step(tok) {
+                    match p {
+                        .Started { id, cached } => { cached_hits[id] = cached }
+                        .Token { id, text, .. } => { texts[id].push(text); emitted_tokens[id] += 1 }
+                        .Rest { id, text, .. } => { texts[id].push(text) }
+                        .Done { id, reason } => { reasons[id] = reason_name(reason) }
+                        .Failed { id, message } => { assert false; let _ = (id, message) }
+                    }
+                }
+            }
+            // Now submit job 6 sharing long_text prefix with job 5 (which stopped early mid-burst!).
+            // If prefix cache drifted from engine seq_len, Generator.place would reset to 0 instead of reusing!
+            g.waiting.push(Job {
+                id: 6, prompt: enc_prompt(tok, p6),
+                options: GenerateOptions { max_tokens: .Some(3), sampling: dstok.SamplingParams { temperature: 0.0 } },
+                chat: false,
+            })
+            while !g.is_idle() {
+                for p in g.step(tok) {
+                    match p {
+                        .Started { id, cached } => { cached_hits[id] = cached }
+                        .Token { id, text, .. } => { texts[id].push(text); emitted_tokens[id] += 1 }
+                        .Rest { id, text, .. } => { texts[id].push(text) }
+                        .Done { id, reason } => { reasons[id] = reason_name(reason) }
+                        .Failed { id, message } => { assert false; let _ = (id, message) }
+                    }
+                }
+            }
+        }
+
+        assert texts[1] == "hi" && reasons[1] == "stop"
+        assert texts[2] == "one tw" && reasons[2] == "stop"
+        assert emitted_tokens[3] == 2 && reasons[3] == "length"
+        assert texts[4] == "sampled hello world" && reasons[4] == "stop"
+        assert emitted_tokens[5] == 2 && reasons[5] == "length"
+        assert emitted_tokens[6] == 3 && reasons[6] == "length"
+        assert cached_hits[6] >= 64
+        // decode_tokens must equal total emitted tokens minus the 6 prefill-emitted first tokens.
+        let total_emitted: u64 = 0
+        for id in 1..7 { total_emitted += emitted_tokens[id] }
+        assert g.decode_tokens == total_emitted - 6
+        let (mc, sc) = rec.with_mutex { r => (r.multi_calls, r.single_calls) }
+        assert mc > 0 && sc > 0
+    }
 }

@@ -433,10 +433,92 @@ def check_failures(stub, work):
     print("ok   an engine that breaks, or cannot start, ends the host with exit code 1 and the reason")
 
 
+
+
+def check_multi_token(multi, plain, work):
+    """Tests ds_engine_decode_step_multi with fixed and varying per-sequence k."""
+    for mk in ("3", "1,3,2,4"):
+        sub = os.path.join(work, f"multi_{mk.replace(',', '_')}")
+        os.makedirs(sub, exist_ok=True)
+        os.makedirs(os.path.join(sub, "cold"), exist_ok=True)
+        with Host(multi, sub, "--max-seqs", "8", "--max-seq-len", "32768", STUB_MULTI_K=mk) as h,              Host(plain, os.path.join(sub, "cold"), "--no-prefix-cache", "--max-seqs", "8", "--max-seq-len", "32768") as cold:
+            # 1. Greedy chat & completions bit-identical to single-token cold host, using decode_multi.
+            msg, u, _ = h.chat("Hello, world! This is a multi-token test.", reasoning_effort="none")
+            cmsg, cu, _ = cold.chat("Hello, world! This is a multi-token test.", reasoning_effort="none")
+            assert msg == cmsg and u["completion_tokens"] == cu["completion_tokens"], (msg, cmsg, u, cu)
+            assert any(c.startswith("decode_multi ") for c in h.calls()), h.calls()
+
+            # 2. Early EOS mid-burst (1-token reply "Hello" with reasoning off, k up to 4).
+            r = h.post("/v1/chat/completions", chat("Hello", temperature=0, reasoning_effort="none"))[1]
+            assert r["choices"][0]["message"]["content"] == "Hello" and r["choices"][0]["finish_reason"] == "stop", r
+            assert r["usage"]["completion_tokens"] == 2, r
+
+            # 3. Stop string mid-burst (both non-streaming and SSE streaming).
+            for stream in (False, True):
+                body = chat("one two three four", temperature=0, reasoning_effort="none", stop=["never", "o thr"])
+                if stream:
+                    ev = h.stream("/v1/chat/completions", body)
+                    got, why = joined(ev, "content"), ev[-1]["choices"][0]["finish_reason"]
+                else:
+                    c = h.post("/v1/chat/completions", body)[1]["choices"][0]
+                    got, why = c["message"]["content"], c["finish_reason"]
+                assert (got, why) == ("one tw", "stop"), (mk, stream, got, why)
+
+            # 4. max_tokens truncation mid-burst.
+            r = h.post("/v1/chat/completions", chat("one two three four five six", temperature=0, reasoning_effort="none", max_completion_tokens=2))[1]
+            assert r["choices"][0]["finish_reason"] == "length" and r["usage"]["completion_tokens"] == 2, r
+
+            # 5. Prefix-cache reuse AFTER early stop / EOS / max_tokens mid-burst.
+            base = "".join(f"line {i} of a shared prefix document. " for i in range(40))
+            u1 = same_as_cold(h, cold, base + "tail one", reasoning_effort="none", max_completion_tokens=2)
+            assert cached(u1) == 0
+            u2 = same_as_cold(h, cold, base + "tail two", reasoning_effort="none", stop=["tail"])
+            assert cached(u2) > 200, u2
+            u3 = same_as_cold(h, cold, base + "tail three", reasoning_effort="none")
+            assert cached(u3) > 200, u3
+
+            # 6. Mixed concurrent greedy + sampled requests in the same host.
+            before = len(h.calls())
+            with concurrent.futures.ThreadPoolExecutor(6) as pool:
+                g_texts = [f"greedy {i} " + "alpha beta gamma " * 4 for i in range(3)]
+                s_texts = [f"sampled {i} " + "delta epsilon zeta " * 4 for i in range(3)]
+                futs = [pool.submit(lambda t: joined(h.stream("/v1/chat/completions", chat(t, temperature=0, reasoning_effort="none")), "content"), t) for t in g_texts]
+                futs += [pool.submit(lambda t: joined(h.stream("/v1/chat/completions", chat(t, temperature=0.8, seed=7, reasoning_effort="none")), "content"), t) for t in s_texts]
+                got = [f.result() for f in futs]
+            assert got == g_texts + s_texts, got
+            recent_calls = h.calls()[before:]
+            assert any(c.startswith("decode_multi ") for c in recent_calls), recent_calls
+            assert any(c.startswith("decode ") and "logits=1" in c for c in recent_calls), recent_calls
+        print(f"ok   multi-token decode (STUB_MULTI_K={mk}): EOS, stop strings, max_tokens, prefix cache, mixed greedy+sampled")
+
+    # 7. 128 concurrent SSE streams with varying per-seq k.
+    n_reqs = 128
+    sub128 = os.path.join(work, "multi_128")
+    os.makedirs(sub128, exist_ok=True)
+    with Host(multi, sub128, "--max-seqs", "128", "--max-seq-len", "8192",
+              DS_STUB_CHUNK_US="500", DS_STUB_STEP_US="1500", STUB_MULTI_K="1,3,2,4") as h:
+        texts = [f"mreq-{i:03d} " + "alpha beta gamma delta " * 16 for i in range(n_reqs)]
+        barrier = threading.Barrier(n_reqs)
+
+        def run_one(t):
+            barrier.wait(timeout=15)
+            ev = h.stream("/v1/chat/completions", chat(t, temperature=0, reasoning_effort="none"))
+            return joined(ev, "content")
+
+        with concurrent.futures.ThreadPoolExecutor(n_reqs) as pool:
+            replies = list(pool.map(run_one, texts))
+        assert replies == texts
+        multi_ns = [int(c.split("n=")[1].split()[0]) for c in h.calls() if c.startswith("decode_multi ")]
+        assert multi_ns and max(multi_ns) == n_reqs, f"expected decode_multi batch n={n_reqs}, got max={max(multi_ns) if multi_ns else 0}"
+        print(f"ok   {n_reqs} concurrent SSE streams batched into ds_engine_decode_step_multi(n={max(multi_ns)})")
+
+
 def main():
     with tempfile.TemporaryDirectory() as work:
-        stub, plain = os.path.join(work, "libds_engine_stub.so"), os.path.join(work, "libds_engine_plain.so")
-        for path, flags in (stub, ["-DSTUB_TRUNCATE"]), (plain, []):
+        stub = os.path.join(work, "libds_engine_stub.so")
+        plain = os.path.join(work, "libds_engine_plain.so")
+        multi = os.path.join(work, "libds_engine_multi.so")
+        for path, flags in (stub, ["-DSTUB_TRUNCATE"]), (plain, []), (multi, ["-DSTUB_TRUNCATE", "-DSTUB_MULTI"]):
             subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", f"-I{HERE}/../engine_cu", *flags,
                             f"{HERE}/fixtures/stub_engine.c", "-o", path], check=True)
         h = Host(stub, work, "--gpus", "2,3", "--max-seqs", "4", "--max-seq-len", "16384", "--bos-expert-guard",
@@ -453,6 +535,7 @@ def main():
         check_far_cut(stub, work)
         check_long_context(stub, work)
         check_high_concurrency(stub, work)
+        check_multi_token(multi, plain, work)
         check_refusal(stub, work)
         check_failures(stub, work)
 

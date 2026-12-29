@@ -12,6 +12,9 @@
  * the length of the sequence after the call and a hash of all its tokens, so a test can tell
  * whether a reused sequence holds just what a fresh one would.
  *
+ * Built with -DSTUB_MULTI it exports the optional ds_engine_decode_step_multi, returning
+ * STUB_MULTI_K tokens per sequence (a single integer or comma-separated list like "1,3,2,4").
+ *
  * Built with -DSTUB_TRUNCATE it also has the optional ds_engine_seq_truncate, with the limits
  * of a real engine: even lengths only, and further back than DS_STUB_RING tokens only to the
  * end of the last prefill or a multiple of 4096.
@@ -40,6 +43,7 @@ enum { VOCAB = 129280, EOS = 1, USER = 128803, ASSISTANT = 128804, THINK = 12882
 
 struct ds_engine {
   int max_seqs, max_seq_len, decodes, fail_at, refuse, ring;
+  int multi_ks[64], multi_ks_len;
   useconds_t step_us, chunk_us;
   int32_t **tokens; /* what each sequence holds */
   int *len, *prompt; /* and how much of it is prompt */
@@ -110,6 +114,18 @@ ds_engine *ds_engine_create(const ds_engine_config *c, char *err, size_t err_len
   e->fail_at = env_int("DS_STUB_FAIL_AT");
   e->refuse = env_int("DS_STUB_REFUSE");
   e->ring = getenv("DS_STUB_RING") ? env_int("DS_STUB_RING") : 8192;
+  const char *mk = getenv("STUB_MULTI_K");
+  if (mk && *mk) {
+    const char *p = mk;
+    while (*p && e->multi_ks_len < 64) {
+      char *end = NULL;
+      long v = strtol(p, &end, 10);
+      if (end == p) break;
+      if (v < 1) v = 1;
+      e->multi_ks[e->multi_ks_len++] = (int)v;
+      p = *end == ',' ? end + 1 : end;
+    }
+  }
   e->tokens = calloc((size_t)e->max_seqs, sizeof *e->tokens);
   e->len = calloc((size_t)e->max_seqs, sizeof *e->len);
   e->prompt = calloc((size_t)e->max_seqs, sizeof *e->prompt);
@@ -191,6 +207,53 @@ int32_t ds_engine_decode_step(ds_engine *e, int32_t n, const int32_t *seqs, cons
   atomic_store(&e->busy, 0);
   return DS_ENGINE_OK;
 }
+
+#ifdef STUB_MULTI
+DS_ENGINE_API int32_t ds_engine_decode_step_multi(ds_engine *e, int32_t n, const int32_t *seqs, const int32_t *tokens,
+                                                  int32_t max_out_per_seq, int32_t *out_tokens, int32_t *out_counts);
+int32_t ds_engine_decode_step_multi(ds_engine *e, int32_t n, const int32_t *seqs, const int32_t *tokens,
+                                    int32_t max_out_per_seq, int32_t *out_tokens, int32_t *out_counts) {
+  ENTER(e);
+  fprintf(e->log, "decode_multi n=%d max_out=%d seqs=", n, max_out_per_seq);
+  for (int i = 0; i < n; ++i) fprintf(e->log, i ? ",%d" : "%d", seqs[i]);
+  fprintf(e->log, "\n");
+  if (e->step_us) usleep(e->step_us);
+  if (++e->decodes == e->fail_at) FAIL(e, DS_ENGINE_ERR_RUNTIME, "injected failure");
+  if (n < 0 || max_out_per_seq < 1) FAIL(e, DS_ENGINE_ERR_ARG, "invalid n=%d or max_out=%d", n, max_out_per_seq);
+  for (int i = 0; i < n; ++i) {
+    int s = seqs[i];
+    if (s < 0 || s >= e->max_seqs || !e->len[s]) FAIL(e, DS_ENGINE_ERR_ARG, "sequence %d has no prompt", s);
+    for (int j = 0; j < i; ++j)
+      if (seqs[j] == s) FAIL(e, DS_ENGINE_ERR_ARG, "sequence %d is listed twice", s);
+    if (e->len[s] >= e->max_seq_len) FAIL(e, DS_ENGINE_ERR_CAPACITY, "sequence %d is full", s);
+    int32_t want = reply(e, s, e->len[s] - e->prompt[s]);
+    if (tokens[i] != want) FAIL(e, DS_ENGINE_ERR_ARG, "sequence %d was fed token %d instead of %d", s, tokens[i], want);
+  }
+  uint64_t total_tokens = 0;
+  for (int i = 0; i < n; ++i) {
+    int s = seqs[i];
+    int k = e->multi_ks_len > 0 ? e->multi_ks[(i + e->decodes - 1) % e->multi_ks_len] : 1;
+    if (k < 1) k = 1;
+    if (k > max_out_per_seq) k = max_out_per_seq;
+    int room = e->max_seq_len - e->len[s];
+    if (k > room) k = room;
+    int32_t cur = tokens[i];
+    int32_t *dst = out_tokens + (size_t)i * (size_t)max_out_per_seq;
+    for (int j = 0; j < k; ++j) {
+      e->tokens[s][e->len[s]++] = cur;
+      int32_t pred = answer(e, s, NULL);
+      dst[j] = pred;
+      cur = pred;
+    }
+    out_counts[i] = k;
+    total_tokens += (uint64_t)k;
+  }
+  e->stats.decode_tokens += total_tokens;
+  e->stats.decode_seconds += e->step_us * 1e-6;
+  atomic_store(&e->busy, 0);
+  return DS_ENGINE_OK;
+}
+#endif
 
 int32_t ds_engine_seq_len(const ds_engine *e, int32_t s) { return s < 0 || s >= e->max_seqs ? DS_ENGINE_ERR_ARG : e->len[s]; }
 

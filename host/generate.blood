@@ -325,7 +325,7 @@ pub fn Generator.step(mut g: Generator, tok: dstok.Tokenizer) -> Vec<Piece> need
         let decoding = !ran_prefill
         for i in 0..g.runs.len() {
             let mine = if decoding { g.runs[i].fed == g.runs[i].job.prompt.len() } else { prompt == .Some(i) }
-            if e.dead || mine {
+            if !g.runs[i].finished && (e.dead || mine) {
                 out.push(.Failed { id: g.runs[i].job.id, message: e.why.clone() })
                 g.runs[i].finished = true
             }
@@ -361,9 +361,92 @@ priv fn Generator.prefill(mut g: Generator, i: u64, tok: dstok.Tokenizer, mut ou
     take_token(mut g.runs[i], next, tok, mut out)
 }
 
-/// One token for every sequence whose prompt is complete.
+/// One decode step for every sequence whose prompt is complete.
+///
+/// When the engine exports ds_engine_decode_step_multi, greedy runs batch into one
+/// multi-token call (up to MAX_DECODE_MULTI_OUT tokens per sequence) while any concurrent
+/// sampled runs decode with logits via ds_engine_decode_step. Without the optional symbol,
+/// all ready runs share a single ds_engine_decode_step call as before.
 priv fn Generator.decode(mut g: Generator, tok: dstok.Tokenizer, mut out: Vec<Piece>) needs { TextEngine, std.tasks.Tasks } fails { EngineFault } {
     let started = std.perf.now_ns()
+    if !g.engine.can_decode_multi() {
+        g.decode_single(started, tok, mut out)?
+        return
+    }
+    let greedy_batch: Vec<u64> = []
+    let g_seqs: Vec<i32> = []
+    let g_tokens: Vec<i32> = []
+    let sampled_batch: Vec<u64> = []
+    let s_seqs: Vec<i32> = []
+    let s_tokens: Vec<i32> = []
+    for i in 0..g.runs.len() {
+        g.runs[i].row = NO_ROW
+        if g.runs[i].fed < g.runs[i].job.prompt.len() { continue }
+        if g.runs[i].greedy {
+            greedy_batch.push(i)
+            g_seqs.push(g.runs[i].seq)
+            g_tokens.push(g.runs[i].last)
+        } else {
+            g.runs[i].row = sampled_batch.len()
+            sampled_batch.push(i)
+            s_seqs.push(g.runs[i].seq)
+            s_tokens.push(g.runs[i].last)
+        }
+    }
+    let emitted: u64 = 0
+    if !greedy_batch.is_empty() {
+        let stride = MAX_DECODE_MULTI_OUT.to_u64()
+        let out_tokens: Vec<i32> = Vec.filled(greedy_batch.len() * stride, 0)
+        let out_counts: Vec<i32> = Vec.filled(greedy_batch.len(), 0)
+        TextEngine.decode_multi(g.engine, g_seqs, g_tokens, MAX_DECODE_MULTI_OUT, mut out_tokens, mut out_counts)?
+        for b in 0..greedy_batch.len() {
+            let count = out_counts[b]
+            if count < 1 || count.to_u64() > stride {
+                let bad_seq = g_seqs[b]
+                fail EngineFault {
+                    why: "ds_engine_decode_step_multi returned invalid count $count for sequence $bad_seq",
+                    dead: false,
+                }
+            }
+            let k = count.to_u64()
+            let base = b * stride
+            // The engine committed [g_tokens[b], out_tokens[base..base+k-1]] into g_seqs[b],
+            // advancing engine seq_len by k; out_tokens[base+k-1] is not yet committed.
+            g.cache.append(g_seqs[b], g_tokens.view_of()[b..b + 1])
+            if k > 1 { g.cache.append(g_seqs[b], out_tokens.view_of()[base..base + k - 1]) }
+            let run_idx = greedy_batch[b]
+            for j in 0..k {
+                if g.runs[run_idx].finished { break }
+                take_token(mut g.runs[run_idx], out_tokens[base + j], tok, mut out)
+                emitted += 1
+            }
+        }
+    }
+    if !sampled_batch.is_empty() {
+        let vocab = g.engine.vocab.to_u64()
+        let next: Vec<i32> = Vec.filled(sampled_batch.len(), 0)
+        let wanted = sampled_batch.len() * vocab
+        TextEngine.decode(g.engine, s_seqs, s_tokens, mut next, mut g.logits.items.slice_mut(0, wanted))?
+        for k in 0..s_seqs.len() { g.cache.append(s_seqs[k], s_tokens.view_of()[k..k + 1]) }
+        if sampled_batch.len() >= PARALLEL_SAMPLES {
+            let logits = g.logits.view_of()
+            std.tasks.par_for_chunks_mut(mut g.runs, 1) { _i, mut one => sample_row(mut one[0], logits, vocab) }
+        } else {
+            for r in mut g.runs { sample_row(mut r, g.logits.view_of(), vocab) }
+        }
+        for k in 0..sampled_batch.len() {
+            take_token(mut g.runs[sampled_batch[k]], next[k], tok, mut out)
+            emitted += 1
+        }
+    }
+    g.decode_tokens += emitted
+    g.recent.push(emitted, std.perf.now_ns() - started)
+}
+
+/// Single-token decode path used when the library does not export ds_engine_decode_step_multi.
+priv fn Generator.decode_single(
+    mut g: Generator, started: u64, tok: dstok.Tokenizer, mut out: Vec<Piece>,
+) needs { TextEngine, std.tasks.Tasks } fails { EngineFault } {
     let batch: Vec<u64> = []
     let seqs: Vec<i32> = []
     let tokens: Vec<i32> = []
