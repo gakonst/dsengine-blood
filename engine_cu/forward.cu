@@ -114,7 +114,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
   // The miss count changes on almost every speculative call. Bucket
   // those graphs only; ordinary decode stays exact. Extra target queries
   // read the last real row but never write its caches or half-pair state.
-  if (b.draft || b.batched) {
+  if (!b.exact_rows && (b.draft || b.batched)) {
     const int group = b.draft ? DRAFT : 1;
     int bucket = group;
     while (bucket < rows) bucket *= 2;
@@ -739,6 +739,7 @@ void ds_engine::create(const ds_engine_config& c) {
     throw std::invalid_argument("bad capacity in config");
   if (cfg.layer_begin < 0 || cfg.layer_end > LAYERS || cfg.layer_begin >= cfg.layer_end)
     throw std::invalid_argument("bad layer range");
+  sequence_limit = cfg.max_seq_len;
   cfg.max_seq_len = (cfg.max_seq_len + 63) & ~63;
   sh = Shape(cfg.num_gpus);
   lb = cfg.layer_begin, le = cfg.layer_end;
@@ -923,6 +924,53 @@ int32_t ds_engine_decode_step(ds_engine* e, int32_t n, const int32_t* seqs, cons
     }
     e->stats.decode_seconds += now() - t0;
     e->stats.decode_tokens += n;
+    return DS_ENGINE_OK;
+  });
+}
+
+int32_t ds_engine_decode_step_multi(ds_engine* e, int32_t n, const int32_t* seqs, const int32_t* tokens,
+                                    int32_t stride, int32_t* out, int32_t* counts) {
+  return guarded(e, [&]() -> int32_t {
+    if (n < 1 || n > e->cfg.max_seqs || !seqs || !tokens || stride < 1 || !out || !counts)
+      return bad(e, DS_ENGINE_ERR_ARG, "bad multi argument");
+    Batch b;
+    b.decode = true;
+    std::vector<bool> seen(e->cfg.max_seqs);
+    for (int i = 0; i < n; ++i) {
+      const int seq = seqs[i];
+      if (seq < 0 || seq >= e->cfg.max_seqs || seen[seq] || tokens[i] < 0 || tokens[i] >= VOCAB)
+        return bad(e, DS_ENGINE_ERR_ARG, "bad sequence or token");
+      seen[seq] = true;
+      const int pos = e->hist[seq].size();
+      if (pos >= e->sequence_limit) return bad(e, DS_ENGINE_ERR_CAPACITY, "sequence too long");
+      b.st.push_back({seq, pos});
+      b.tok.push_back(tokens[i]);
+      b.out_rows.push_back(i);
+    }
+    const double t0 = now();
+    // Don't consume legacy lookahead: every input participates in the
+    // same verification, regardless of any other request's hit rate.
+    for (auto st : b.st) e->queue[st.seq].clear();
+    int count = e->drafts;
+    if (count < 0) {
+      // Real mixed-prefix sweep on eight B200s. Avoid a second resident
+      // grid at eight requests; graph widths cross a tile change at 512.
+      if (e->resident(n)) count = n == 1 ? DRAFT : n <= 4 ? 3 : 2;
+      else count = n <= 32 || (n > 96 && n <= 128) ? DRAFT : 3;
+    }
+    count = std::min(count, stride - 1);
+    if (count && (e->resident(n) || e->ranks[0]->experts)) {
+      e->speculate(b, out, count, stride, counts);
+    } else {
+      std::vector<int> next(n);
+      e->run(b, next.data(), nullptr);
+      for (int i = 0; i < n; ++i) {
+        counts[i] = 1;
+        out[size_t(i) * stride] = next[i];
+      }
+    }
+    e->stats.decode_seconds += now() - t0;
+    for (int i = 0; i < n; ++i) e->stats.decode_tokens += counts[i];
     return DS_ENGINE_OK;
   });
 }

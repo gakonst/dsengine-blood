@@ -54,43 +54,64 @@ void ds_engine::seed_draft(Rank& R, int m) {
   }
 }
 
-// A decode call still commits exactly one input per sequence. A correct
-// prediction only saves work on a later call that presents that input.
-// Position-indexed KV beyond the logical end is invisible. The ring has
-// DRAFT extra slots; no provisional write can evict a still-live window.
-void ds_engine::speculate(Batch& b, int* next, int count) {
+namespace {
+// Promote only the final unpaired half. Pass indices by value so there is
+// no host staging buffer to overwrite while a rank is still consuming it.
+struct Promotions { int2 items[256]; };
+__global__ void promote_kernel(const __grid_constant__ Promotions p, const float* shadow,
+                               float* first, float* second, float* third) {
+  int2 item = p.items[blockIdx.x];
+  int src = blockIdx.y;
+  const float* in = shadow + ((size_t(item.x) * DRAFT + item.y) * 3 + src) * 2 * HD;
+  float* dest = (src == 0 ? first : src == 1 ? second : third) + size_t(item.x) * 2 * HD;
+  for (int i = threadIdx.x; i < 2 * HD; i += blockDim.x) dest[i] = in[i];
+}
+}  // namespace
+
+// Legacy callers commit one input and queue verified predictions. Multi
+// callers commit each accepted prefix now. Position-indexed writes beyond
+// the committed length are invisible, including the per-position MTP seeds.
+// DRAFT spare ring slots protect the window from provisional overwrites.
+void ds_engine::speculate(Batch& b, int* next, int count, int stride, int* counts) {
+  const bool multi = counts != nullptr;
+  Batch committed;
   // A request can move across the resident cutoff while it has queued
   // predictions. The two paths have different accumulation orders; never
   // serve a prediction that the other path verified.
   const bool batch = !resident(b.st.size()) && ranks[0]->experts;
   std::vector<int> misses;
-  std::vector<std::pair<int, int>> promote;
+  std::vector<int2> promote;
+  auto publish = [&] {
+    if (promote.empty()) return;
+    each_rank([&](Rank& R) {
+      for (size_t base = 0; base < promote.size(); base += 256) {
+        const int n = std::min<size_t>(256, promote.size() - base);
+        Promotions p{};
+        std::copy_n(promote.data() + base, n, p.items);
+        promote_kernel<<<dim3(n, 3), 256, 0, R.s>>>(p, R.shadow, R.comp_state[0], R.comp_state[1], R.comp_state[2]);
+        DS_LAUNCHED();
+      }
+    });
+    promote.clear();
+  };
   for (int i = 0; i < int(b.st.size()); ++i) {
     const auto st = b.st[i];
     auto& q = queue[st.seq];
-    if (q.empty() || q.front().batched != batch || q.front().input != b.tok[i]) {
+    if (multi || q.empty() || q.front().batched != batch || q.front().input != b.tok[i]) {
       q.clear();
       misses.push_back(i);
       continue;
     }
     const auto pred = q.front();
     q.erase(q.begin());
-    if (!(st.pos & 1)) promote.emplace_back(st.seq, pred.slot);
+    if (!(st.pos & 1)) promote.push_back({st.seq, pred.slot});
     hist[st.seq].push_back(token_map[b.tok[i]]);
     next[i] = pred.output;
   }
 
   // Only an even position writes the live first half of a pair.
   // Wake the worker group once, not once per accepting sequence.
-  if (!promote.empty()) each_rank([&](Rank& R) {
-    for (auto [seq, slot] : promote) {
-      for (int j = 0; j < 3; ++j) {
-        const float* src = R.shadow + ((size_t(seq) * DRAFT + slot) * 3 + j) * 2 * HD;
-        CK(cudaMemcpyAsync(R.comp_state[j] + size_t(seq) * 2 * HD, src,
-                           2 * HD * sizeof(float), cudaMemcpyDeviceToDevice, R.s));
-      }
-    }
-  });
+  publish();
   static const bool trace = getenv("DS_DRAFT_TRACE") != nullptr;
   if (trace) fprintf(stderr, "[draft] rows=%zu hits=%zu width=%d\n", b.st.size(), b.st.size() - misses.size(), count);
 
@@ -98,11 +119,16 @@ void ds_engine::speculate(Batch& b, int* next, int count) {
   // of misses. The resident grid is limited to STEP_MAX rows. Larger
   // groups use bucketed graphs and the full prefill workspace.
   const int capacity = batch ? max_out : std::min(STEP_MAX, ranks[0]->dec_blocks / 4);
-  const int width = capacity / std::max(DRAFT, count + 1);
+  // At eight requests the five noise positions can exceed STEP_MAX
+  // even when all target rows fit. Draft them together on the graph,
+  // but preserve the resident target's accumulation order.
+  const bool graph_draft = batch || (multi && ranks[0]->experts && int(misses.size()) * DRAFT > capacity);
+  const int width = std::min(capacity / (count + 1), (graph_draft ? max_out : capacity) / DRAFT);
   for (int base = 0; base < int(misses.size()); base += width) {
     const int n = std::min(width, int(misses.size()) - base);
     Batch draft, verify;
     draft.draft = true;
+    draft.exact_rows = verify.exact_rows = multi;
     verify.decode = verify.verify = true;
     verify.batched = batch;
     std::vector<std::array<int, DRAFT + 1>> ids(n);
@@ -114,8 +140,8 @@ void ds_engine::speculate(Batch& b, int* next, int count) {
         draft.st.push_back({b.st[i].seq, b.st[i].pos + p, p});
       }
     }
-    if (!batch) ++dec_step;
-    each_rank([&](Rank& R) { batch ? forward(R, draft) : forward_step(R, draft); });
+    if (!graph_draft) ++dec_step;
+    each_rank([&](Rank& R) { graph_draft ? forward(R, draft) : forward_step(R, draft); });
 
     // Markov correction at position p depends on the winner at p-1.
     // Only the per-rank maxima cross PCIe, not the vocabulary logits.
@@ -142,7 +168,7 @@ void ds_engine::speculate(Batch& b, int* next, int count) {
     std::vector<int> start(n + 1), greedy(n * (count + 1));
     for (int j = 0; j < n; ++j) {
       const auto st = b.st[misses[base + j]];
-      const int length = std::min(count + 1, cfg.max_seq_len - st.pos);
+      const int length = std::min(count + 1, (multi ? sequence_limit : cfg.max_seq_len) - st.pos);
       for (int p = 0; p < length; ++p) {
         verify.out_rows.push_back(verify.tok.size());
         verify.tok.push_back(ids[j][p]);
@@ -154,11 +180,23 @@ void ds_engine::speculate(Batch& b, int* next, int count) {
     for (int j = 0; j < n; ++j) {
       const int i = misses[base + j];
       const auto st = b.st[i];
+      if (multi) {
+        const int first = start[j];
+        int k = 1;
+        while (first + k < start[j + 1] && verify.tok[first + k] == greedy[first + k - 1]) ++k;
+        hist[st.seq].resize(st.pos + k);
+        counts[i] = k;
+        std::copy_n(greedy.data() + first, k, next + size_t(i) * stride);
+        committed.st.insert(committed.st.end(), verify.st.begin() + first, verify.st.begin() + first + k);
+        if (k > 1 && ((st.pos + k) & 1)) promote.push_back({st.seq, k - 2});
+        continue;
+      }
       hist[st.seq].resize(st.pos + 1);
       next[i] = greedy[start[j]];
       for (int k = start[j] + 1; k < start[j + 1] && verify.tok[k] == greedy[k - 1]; ++k)
         queue[st.seq].push_back({verify.tok[k], greedy[k], k - start[j] - 1, batch});
     }
   }
-  checkpoint(b);
+  publish();
+  checkpoint(multi ? committed : b);
 }
