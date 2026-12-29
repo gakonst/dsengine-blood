@@ -132,6 +132,7 @@ struct Rank {
   }
 };
 
+void init_stream(Rank&);
 void init_experts(Rank&, int m, int il);
 void free_experts(ExpertScratch*);
 void grouped_experts(Rank&, const LayerW&, int m, int il);
@@ -188,6 +189,7 @@ struct Batch {
   std::vector<SeqTok> st;
   std::vector<int> out_rows;  // rows whose logits are wanted
   std::vector<int64_t> erows[2];
+  bool exact_rows = false;  // multi: verify a stable, full batch, not a bucket of misses
   int visible = 0;  // largest position plus one
   bool want_logits = false, decode = false, draft = false, verify = false, batched = false;
 };
@@ -206,12 +208,13 @@ struct ds_engine {
   std::unique_ptr<ds::Workers> workers;
   unsigned dec_step = 0;
   bool fused = false, dead = false;
+  int sequence_limit = 0;  // caller capacity before rounding the cache allocation
   int drafts = 0;  // negative: adaptive
   struct Prediction { int input, output, slot; bool batched; };
   std::vector<std::vector<Prediction>> queue;
   bool resident(int n) const;
   void seed_draft(ds::Rank& R, int rows);
-  void speculate(ds::Batch& b, int* next, int count);
+  void speculate(ds::Batch& b, int* next, int count, int stride = 1, int* counts = nullptr);
   void checkpoint(const ds::Batch& b);
 
   void create(const ds_engine_config& c);

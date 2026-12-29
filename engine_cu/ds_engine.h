@@ -81,6 +81,16 @@ DS_ENGINE_API int32_t ds_engine_prefill(ds_engine *engine, int32_t seq, const in
 DS_ENGINE_API int32_t ds_engine_decode_step(ds_engine *engine, int32_t n, const int32_t *seqs,
                                             const int32_t *tokens, int32_t *next_tokens, float *logits);
 
+/* Optional symbol. Appends each input and greedily verifies up to
+ * max_out_per_seq - 1 more tokens. seqs must be distinct. On success
+ * 1 <= out_counts[i] <= max_out_per_seq, and the sequence length grows
+ * by exactly out_counts[i]. Row i starts at out_tokens + i * max_out_per_seq.
+ * Its final prediction has NOT been appended: feed it on the next call.
+ * Each row is independently capped by the remaining sequence capacity. */
+DS_ENGINE_API int32_t ds_engine_decode_step_multi(
+    ds_engine *engine, int32_t n, const int32_t *seqs, const int32_t *tokens,
+    int32_t max_out_per_seq, int32_t *out_tokens, int32_t *out_counts);
+
 /* Tokens currently held by seq, or a negative code. */
 DS_ENGINE_API int32_t ds_engine_seq_len(const ds_engine *engine, int32_t seq);
 /* Empties seq so it can be reused. */

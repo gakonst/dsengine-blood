@@ -5,14 +5,14 @@
 namespace ds {
 
 // ---- sliding-window KV: norm, RoPE, FP8 round trip, ring write ----
-__global__ void kv_post_kernel(const bf16* kv, const bf16* w, const SeqTok* st, const float2* rt, bf16* win, int ring) {
+__global__ void kv_post_kernel(const bf16* kv, const bf16* w, const SeqTok* st, const float2* rt, bf16* win, int ring, int stride) {
   __shared__ float buf[HD], red[8];
   const int t = blockIdx.x;
   const SeqTok q = st[t];
   if (q.offset < 0) return;
   float ss = 0;
   for (int i = threadIdx.x; i < HD; i += blockDim.x) {
-    float v = b2f(kv[(size_t)t * HD + i]);
+    float v = b2f(kv[(size_t)t * stride + i]);
     buf[i] = v;
     ss += v * v;
   }
@@ -30,8 +30,8 @@ __global__ void kv_post_kernel(const bf16* kv, const bf16* w, const SeqTok* st, 
   bf16* out = win + (ring ? (size_t)q.seq * ring + q.pos % ring : size_t(t)) * HD;
   for (int i = threadIdx.x; i < HD; i += blockDim.x) out[i] = f2b(buf[i]);
 }
-void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt, bf16* win, int ring, cudaStream_t s) {
-  kv_post_kernel<<<m, 256, 0, s>>>(kv, w, st, rt.t, win, ring);
+void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt, bf16* win, int ring, cudaStream_t s, int stride) {
+  kv_post_kernel<<<m, 256, 0, s>>>(kv, w, st, rt.t, win, ring, stride);
   DS_LAUNCHED();
 }
 
@@ -58,7 +58,7 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   const SeqTok st = a.st[t];
   const float2* rt = a.rope + (size_t)st.pos * (RD / 2);
   {
-    const uint4* src = (const uint4*)(a.q + (size_t)t * a.hl * HD);
+    const uint4* src = (const uint4*)(a.q + (size_t)t * a.q_stride);
     for (int i = tid; i < HL * HD / 8; i += nt) ((uint4*)qs[i / (HD / 8)])[i % (HD / 8)] = i < a.hl * HD / 8 ? src[i] : uint4{};
     __syncthreads();
     for (int i = tid; i < HL * RD / 2; i += nt) {
@@ -297,7 +297,7 @@ __global__ void index_score_kernel(IndexArgs a) {
   const float2* rt = a.rope + (size_t)st.pos * (RD / 2);
   // Two lanes per FP4 scale. Keep the RoPE and round trip in registers.
   const int h = tid / 8, d = tid % 8 * 16;
-  const bf16* src = a.q + ((size_t)t * IDX_H + h) * IDX_D + d;
+  const bf16* src = a.q + (size_t)t * a.q_stride + h * IDX_D + d;
   float x[16], peak = 6.f * 0x1p-126f;
 #pragma unroll
   for (int i = 0; i < 16; i += 2) {

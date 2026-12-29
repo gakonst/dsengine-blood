@@ -114,7 +114,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
   // The miss count changes on almost every speculative call. Bucket
   // those graphs only; ordinary decode stays exact. Extra target queries
   // read the last real row but never write its caches or half-pair state.
-  if (b.draft || b.batched) {
+  if (!b.exact_rows && (b.draft || b.batched)) {
     const int group = b.draft ? DRAFT : 1;
     int bucket = group;
     while (bucket < rows) bucket *= 2;
@@ -230,6 +230,15 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     project(f32, MMJob{w.w, w.s, a, sa, nullptr, out, w.n16, w.kb, m, stride}, s);
   };
 
+  static const bool allow_pairs = !getenv("DS_DUMP");
+  auto pair = [&](const QW& w, int n, bf16* out, bool query = false) {
+#ifdef DS_PREFILL_LT
+    return allow_pairs && R.lt && lt_dense(R.lt, {w.w, w.s, query ? R.aq : R.a1, query ? R.saq : R.sa1,
+                                            nullptr, out, n / 16, w.kb, m, n}, false, s);
+#else
+    return false;
+#endif
+  };
   static const bool timing = getenv("DS_TIMING") != nullptr;
   Laps lap(timing && r == 0, s);
   float *pre = R.mix[1], *mixA = R.mix[0], *mixF = R.mix[1];
@@ -263,15 +272,22 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     // Attention
     const int ratio = b.draft ? 0 : ratio_of(l), src = kv_src(l);
     const float2* rope = R.rope[ratio ? 1 : 0];
-    hc_mix(R.h, m, L.hc_fn[0], L.hc_base[0], L.hc_scale[0], mixA, R.shout, s);
+    hc_project(R.h, m, L.hc_fn[0], R.shout, s);
     lap("hc_mix");
-    hc_pre_norm(R.h, pre, MIX, m, L.attn_norm, R.x, R.a1, R.sa1, s);
+    hc_pre_norm(R.h, pre, MIX, m, L.attn_norm, R.x, R.a1, R.sa1, s,
+                {R.shout, L.hc_base[0], L.hc_scale[0], mixA});
     lap("hc_pre");
-    dense(false, L.wq_a, R.a1, R.sa1, R.qa, QLORA);
-    dense(false, L.wkv, R.a1, R.sa1, R.kvr, HD);
-    norm_quant(R.qa, m, QLORA, L.q_norm, nullptr, R.aq, R.saq, s);
-    kv_post(R.kvr, L.kv_norm, R.st, m, RopeTab{rope}, b.draft ? R.kvr : R.win[l], b.draft ? 0 : ring, s);
-    dense(false, L.wq_b, R.aq, R.saq, R.q, sh.hl * HD);
+    const bool qkv = pair(L.wq_a, QLORA + HD, R.qa);
+    if (!qkv) {
+      dense(false, L.wq_a, R.a1, R.sa1, R.qa, QLORA);
+      dense(false, L.wkv, R.a1, R.sa1, R.kvr, HD);
+    }
+    norm_quant(R.qa, m, QLORA, L.q_norm, nullptr, R.aq, R.saq, s, qkv ? QLORA + HD : QLORA);
+    kv_post(qkv ? R.qa + QLORA : R.kvr, L.kv_norm, R.st, m, RopeTab{rope},
+            b.draft ? R.kvr : R.win[l], b.draft ? 0 : ring, s, qkv ? QLORA + HD : HD);
+    const int qcols = sh.hl * HD, both = qcols + IDX_H * IDX_D;
+    const bool indexed = L.idx_wq_b.w && visible / ratio > IDX_TOPK && pair(L.wq_b, both, R.q, true);
+    if (!indexed) dense(false, L.wq_b, R.aq, R.saq, R.q, qcols);
     lap("q,kv");
     if (L.comp_wkv) {
       bf_project(R.x, m, DIM, L.comp_wkv, HD, R.ckv, ratio == 1, s);
@@ -287,9 +303,10 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
       if (have_topk) {
         const int vis = visible / ratio;
         const bool cands = visible > CAND_BLOCKS * CAND_SIZE;
-        dense(false, L.idx_wq_b, R.aq, R.saq, R.iq, IDX_H * IDX_D);
+        if (!indexed) dense(false, L.idx_wq_b, R.aq, R.saq, R.iq, IDX_H * IDX_D);
         bf_project(R.x, m, DIM, L.idx_wproj, IDX_H, R.wproj, true, s);
-        index_topk(IndexArgs{R.iq, R.wproj, R.keys[src], R.st, rope, R.scores, R.cand, R.topk, m, clen[src], ratio,
+        index_topk(IndexArgs{indexed ? R.q + qcols : R.iq, R.wproj, R.keys[src], R.st, rope, R.scores, R.cand, R.topk,
+                             indexed ? both : IDX_H * IDX_D, m, clen[src], ratio,
                              pad8(vis), (clen[3] / CAND_SIZE + 31) / 32,
                              l == CAND_SRC && cands ? 1 : l > CAND_SRC && cands ? 2 : 0}, s);
       }
@@ -300,7 +317,8 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     dump(R, "wq_b" + std::to_string(l), R.q, (size_t)m * sh.hl * HD * 2);
     lap("index");
     attention(AttnArgs{R.q, R.win[l], ratio ? R.comp[src] : nullptr, have_topk ? R.topk : nullptr, L.sink, R.st, rope,
-                       R.ao, R.sao, m, sh.hl, ring, ratio ? clen[src] : 0, ratio, b.draft ? R.kvr : nullptr}, s);
+                       R.ao, R.sao, m, sh.hl, ring, ratio ? clen[src] : 0, ratio, b.draft ? R.kvr : nullptr,
+                       indexed ? both : qcols}, s);
     lap("attention");
     dump(R, "win" + std::to_string(l), R.win[l], (size_t)std::min(m, ring) * HD * 2);
     if (ratio) dump(R, "comp" + std::to_string(l), R.comp[src], (size_t)m / ratio * HD * 2);
@@ -327,9 +345,10 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     lap("reduce,post");
 
     // Experts
-    hc_mix(R.h, m, L.hc_fn[1], L.hc_base[1], L.hc_scale[1], mixF, R.shout, s);
+    hc_project(R.h, m, L.hc_fn[1], R.shout, s);
     lap("hc_mix");
-    hc_pre_norm(R.h, mixA, MIX, m, L.ffn_norm, R.x, R.a1, R.sa1, s);
+    hc_pre_norm(R.h, mixA, MIX, m, L.ffn_norm, R.x, R.a1, R.sa1, s,
+                {R.shout, L.hc_base[1], L.hc_scale[1], mixF});
     lap("hc_pre");
     pre = mixF;
     bf_project(R.x, m, DIM, L.gate, b.draft ? MTP_EXPERTS : EXPERTS, R.glog, false, s);
@@ -393,9 +412,14 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
              R.p_offs + 2 * EXPERTS, s);
       lap("experts out");
     }
-    dense(false, L.sh[0], R.a1, R.sa1, R.g, sh.il);
-    dense(false, L.sh[2], R.a1, R.sa1, R.u, sh.il);
-    swiglu_quant(R.g, R.u, nullptr, nullptr, m, sh.il, R.ae, R.sae, s);
+    const int up = (sh.il + 127) & ~127;
+    const bool paired = pair(L.sh[0], up + sh.il, R.g);
+    if (!paired) {
+      dense(false, L.sh[0], R.a1, R.sa1, R.g, sh.il);
+      dense(false, L.sh[2], R.a1, R.sa1, R.u, sh.il);
+    }
+    swiglu_quant(R.g, paired ? R.g + up : R.u, nullptr, nullptr, m, sh.il, R.ae, R.sae, s,
+                  paired ? up + sh.il : sh.il);
     dense(true, L.sh[1], R.ae, R.sae, R.shout, DIM);
     moe_sum(R.ex, R.tokslot, R.shout, m, R.part[1], s);
     lap("shared,sum");
@@ -658,9 +682,9 @@ void ds_engine::alloc_buffers(Rank& R) {
   R.tok = R.alloc<int>(m), R.st = R.alloc<SeqTok>(m);
   R.h = R.alloc<bf16>(m * HC * DIM), R.x = R.alloc<bf16>(m * DIM), R.y = R.alloc<bf16>(m * DIM);
   R.a1 = R.alloc<uint8_t>(m * DIM), R.sa1 = R.alloc<uint8_t>(m * DIM / 32);
-  R.qa = R.alloc<bf16>(m * QLORA), R.kvr = R.alloc<bf16>(m * HD);
+  R.qa = R.alloc<bf16>(m * (QLORA + HD)), R.kvr = R.alloc<bf16>(m * HD);
   R.aq = R.alloc<uint8_t>(m * QLORA), R.saq = R.alloc<uint8_t>(m * QLORA / 32);
-  R.q = R.alloc<bf16>(m * sh.hl * HD);
+  R.q = R.alloc<bf16>(m * (sh.hl * HD + IDX_H * IDX_D));
   R.ao = R.alloc<uint8_t>(m * sh.hl * HD), R.sao = R.alloc<uint8_t>(m * sh.hl * HD / 32);
   R.o1 = R.alloc<bf16>(m * sh.gl * OLORA);
   R.a2 = R.alloc<uint8_t>(m * sh.gl * OLORA), R.sa2 = R.alloc<uint8_t>(m * sh.gl * OLORA / 32);
@@ -715,6 +739,7 @@ void ds_engine::create(const ds_engine_config& c) {
     throw std::invalid_argument("bad capacity in config");
   if (cfg.layer_begin < 0 || cfg.layer_end > LAYERS || cfg.layer_begin >= cfg.layer_end)
     throw std::invalid_argument("bad layer range");
+  sequence_limit = cfg.max_seq_len;
   cfg.max_seq_len = (cfg.max_seq_len + 63) & ~63;
   sh = Shape(cfg.num_gpus);
   lb = cfg.layer_begin, le = cfg.layer_end;
@@ -769,7 +794,7 @@ void ds_engine::create(const ds_engine_config& c) {
     CK(cudaStreamCreateWithFlags(&R.s, cudaStreamNonBlocking));
   });
   load_weights();
-  each_rank([&](Rank& R) { alloc_buffers(R), alloc_ckpt(R); });
+  each_rank([&](Rank& R) { alloc_buffers(R), alloc_ckpt(R), init_stream(R); });
   if (sh.tp > 1 && !getenv("DS_NO_FUSED")) {
     each_rank([&](Rank& R) { setup_fused(R); });
     fused = true;
@@ -899,6 +924,53 @@ int32_t ds_engine_decode_step(ds_engine* e, int32_t n, const int32_t* seqs, cons
     }
     e->stats.decode_seconds += now() - t0;
     e->stats.decode_tokens += n;
+    return DS_ENGINE_OK;
+  });
+}
+
+int32_t ds_engine_decode_step_multi(ds_engine* e, int32_t n, const int32_t* seqs, const int32_t* tokens,
+                                    int32_t stride, int32_t* out, int32_t* counts) {
+  return guarded(e, [&]() -> int32_t {
+    if (n < 1 || n > e->cfg.max_seqs || !seqs || !tokens || stride < 1 || !out || !counts)
+      return bad(e, DS_ENGINE_ERR_ARG, "bad multi argument");
+    Batch b;
+    b.decode = true;
+    std::vector<bool> seen(e->cfg.max_seqs);
+    for (int i = 0; i < n; ++i) {
+      const int seq = seqs[i];
+      if (seq < 0 || seq >= e->cfg.max_seqs || seen[seq] || tokens[i] < 0 || tokens[i] >= VOCAB)
+        return bad(e, DS_ENGINE_ERR_ARG, "bad sequence or token");
+      seen[seq] = true;
+      const int pos = e->hist[seq].size();
+      if (pos >= e->sequence_limit) return bad(e, DS_ENGINE_ERR_CAPACITY, "sequence too long");
+      b.st.push_back({seq, pos});
+      b.tok.push_back(tokens[i]);
+      b.out_rows.push_back(i);
+    }
+    const double t0 = now();
+    // Don't consume legacy lookahead: every input participates in the
+    // same verification, regardless of any other request's hit rate.
+    for (auto st : b.st) e->queue[st.seq].clear();
+    int count = e->drafts;
+    if (count < 0) {
+      // Real mixed-prefix sweep on eight B200s. Avoid a second resident
+      // grid at eight requests; graph widths cross a tile change at 512.
+      if (e->resident(n)) count = n == 1 ? DRAFT : n <= 4 ? 3 : 2;
+      else count = n <= 32 || (n > 96 && n <= 128) ? DRAFT : 3;
+    }
+    count = std::min(count, stride - 1);
+    if (count && (e->resident(n) || e->ranks[0]->experts)) {
+      e->speculate(b, out, count, stride, counts);
+    } else {
+      std::vector<int> next(n);
+      e->run(b, next.data(), nullptr);
+      for (int i = 0; i < n; ++i) {
+        counts[i] = 1;
+        out[size_t(i) * stride] = next[i];
+      }
+    }
+    e->stats.decode_seconds += now() - t0;
+    for (int i = 0; i < n; ++i) e->stats.decode_tokens += counts[i];
     return DS_ENGINE_OK;
   });
 }

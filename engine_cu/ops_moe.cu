@@ -35,25 +35,28 @@ void gate_topk(const float* logits, const float* bias, const float* bias_other, 
 // a[row] = quant(silu(min(gate, 10)) * clamp(up, -10, 10) * wt[wsel[row]]). wsel null = weight 1;
 // negative = empty row.
 __global__ void swiglu_kernel(const bf16* gate, const bf16* up, const float* wt, const int* wsel, int n, uint8_t* a,
-                              uint8_t* sa, size_t total) {
+                              uint8_t* sa, size_t total, int stride) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= total) return;
   const int kb = n / 32;
+  const int lane = i % 4;
+  i /= 4;
   size_t row = i / kb;
   int b = i % kb, sel = wsel ? wsel[row] : 0;
   if (sel < 0) return;
-  float v[32], w = wsel ? wt[sel] : 1.f;
-  for (int e = 0; e < 32; ++e) {
-    float g = fminf(b2f(gate[row * n + b * 32 + e]), SWIGLU_LIMIT);
-    float u = fmaxf(-SWIGLU_LIMIT, fminf(b2f(up[row * n + b * 32 + e]), SWIGLU_LIMIT));
+  float v[8], w = wsel ? wt[sel] : 1.f;
+  for (int e = 0; e < 8; ++e) {
+    size_t d = row * stride + b * 32 + lane * 4 + e % 4 + e / 4 * 16;
+    float g = fminf(b2f(gate[d]), SWIGLU_LIMIT);
+    float u = fmaxf(-SWIGLU_LIMIT, fminf(b2f(up[d]), SWIGLU_LIMIT));
     v[e] = rb(w * (g / (1.f + expf(-g)) * u));
   }
-  sa[row * pad8(kb) + b] = quant32(v, a + (row * kb + b) * 32);
+  quant_lane(v, lane, a + i * 32, sa + row * pad8(kb) + b);
 }
 void swiglu_quant(const bf16* gate, const bf16* up, const float* wt, const int* wsel, int rows, int n, uint8_t* a,
-                  uint8_t* sa, cudaStream_t s) {
-  size_t total = (size_t)rows * (n / 32);
-  swiglu_kernel<<<(total + 255) / 256, 256, 0, s>>>(gate, up, wt, wsel, n, a, sa, total);
+                  uint8_t* sa, cudaStream_t s, int stride) {
+  size_t total = (size_t)rows * (n / 8);
+  swiglu_kernel<<<(total + 255) / 256, 256, 0, s>>>(gate, up, wt, wsel, n, a, sa, total, stride ? stride : n);
   DS_LAUNCHED();
 }
 

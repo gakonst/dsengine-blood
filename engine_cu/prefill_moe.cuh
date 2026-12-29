@@ -1,7 +1,7 @@
-// Grouped tcgen05 prefill from the same packed fragments used for decode.
-// The tile scheduler and two-buffer epilogue follow the standalone
-// kernels_opt/fused_mxfp4_moe_cutlass.cu kernel. Instead of a second copy of
-// the expert weights, four producer warps expand FP4 directly into MMA tiles.
+// Grouped tcgen05 prefill and verification. The scheduler and two-buffer
+// epilogue follow kernels_opt/fused_mxfp4_moe_cutlass.cu. Eight-rank
+// streaming uses native E2M1 TMA loads; the low-memory path expands
+// mma.sync fragments into E4M3 tiles in four producer warps.
 #include "engine.h"
 #define KX_PLAN_FROM_IDS
 #include "route_plan.cuh"
@@ -31,7 +31,8 @@ static_assert(MoeSmem<16>::bytes() <= kMaxDynSmem && MoeSmem<64>::bytes() <= kMa
 static_assert(MoeSmem<128>::bytes() <= kMaxDynSmem && MoeSmem<192>::bytes() <= kMaxDynSmem, "shared memory");
 
 struct Phase {
-  TensorMap b_map;
+  TensorMap b_map, w_map;
+  const uint8_t* w_sf;
   const uint8_t* b_sf;
   QW w[2];
   int K, tiles_m;
@@ -117,20 +118,20 @@ __global__ void scatter_kernel(const __grid_constant__ MoeArgs a) {
   }
 }
 // ---- the grouped GEMM. PHASE 0: w1 | w3 with the SwiGLU epilogue. PHASE 1: w2.
-template <int PHASE, int N>
+template <int PHASE, int N, bool Native>
 __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_constant__ MoeArgs a) {
-  constexpr int kEpi = 128;
+  constexpr int kEpi = 128, producer = Native ? 4 : 8, issuer = producer + 1;
   constexpr int S = stages_of(N), kStage = stage_bytes(N), kAtoms = atoms_of(N), kB = 128 * 128, kSa = kB + N * 128, kSb = kSa + 512;
   uint8_t* sm = smem_base();
   auto* s = reinterpret_cast<MoeSmem<N>*>(sm + S * kStage);
   const Phase& p = a.p[PHASE];
   const int id = tid(), warp = id / 32, lane = id % 32, nk = p.K / 128;
   if (id == 0) {
-    for (int i = 0; i < S; ++i) { bar_init(&s->full[i], 5); bar_init(&s->empty[i], 1); }
+    for (int i = 0; i < S; ++i) { bar_init(&s->full[i], Native ? 1 : 5); bar_init(&s->empty[i], 1); }
     for (int i = 0; i < 2; ++i) { bar_init(&s->tfull[i], 1); bar_init(&s->tempty[i], 4); }
     bar_init_done();
   }
-  if (warp == 9) tmem_alloc(&s->tmem, uint32_t(tmem_cols(N)));
+  if (warp == issuer) tmem_alloc(&s->tmem, uint32_t(tmem_cols(N)));
   __syncwarp();
   tc::fence_before();
 
@@ -140,7 +141,7 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
   const int64_t total = int64_t(s->tiles.mb[EXPERTS]) * p.tiles_m;
   const int64_t t0 = share(total, cta_id(), num_ctas()), t1 = share(total, cta_id() + 1, num_ctas());
 
-  if (warp == 8) {
+  if (warp == producer) {
 
     // TMA loads the compacted activation and its tensor-memory scale atom.
     if (lane == 0) {
@@ -151,13 +152,20 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
           const int st = int(n % S);
           uint8_t* q = sm + st * kStage;
           if (n >= S) bar_wait(&s->empty[st], uint32_t(n / S - 1));
-          bar_expect(&s->full[st], N * 128 + kAtoms * 512);
+          bar_expect(&s->full[st], N * 128 + kAtoms * 512 + (Native ? 8192 + 512 : 0));
+          if constexpr (Native) {
+            // One contiguous packed 128x128 weight tile and a scale atom.
+            // The mbarrier counts packed bytes, not the padded SMEM footprint.
+            const int tile = ((t.g - a.first) * p.tiles_m + t.m) * nk + kk;
+            tma_2d(q, &p.w_map, &s->full[st], 0, tile * 128, t.nb + 1 == t.nbs);
+            bulk_copy(q + kSa, p.w_sf + size_t(tile) * 512, 512, &s->full[st]);
+          }
           tma_2d(q + kB, &p.b_map, &s->full[st], kk * 128, t.row);
           bulk_copy(q + kSb, p.b_sf + (int64_t(t.mb) * nk + kk) * kAtoms * 512, kAtoms * 512, &s->full[st]);
         }
       }
     }
-  } else if (warp == 9) {
+  } else if (warp == issuer) {
     // Issue each MMA once; only lane zero owns the instruction stream.
     int64_t n = 0;
     for (int64_t i = t0; i < t1; ++i) {
@@ -175,14 +183,14 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
           for (int x = 0; x < kAtoms; ++x) sf_to_tmem(sfb + uint32_t(4 * x), q + kSb + x * 512);
           for (int c = 0; c < 4; ++c)
             mma_mxf8(tb + uint32_t(acc * N), tc::smem_desc(smem_u32(q) + uint32_t(c * 32), 0, 1024, tc::kSw128),
-                  tc::smem_desc(smem_u32(q + kB) + uint32_t(c * 32), 0, 1024, tc::kSw128), tc::idesc_scaled(tc::kMxE4M3, 128, cols, c), sfa, sfb, (kk | c) != 0);
+                  tc::smem_desc(smem_u32(q + kB) + uint32_t(c * 32), 0, 1024, tc::kSw128), tc::idesc_scaled(tc::kMxE4M3, 128, cols, c) | (Native ? 5u << 7 : 0u), sfa, sfb, (kk | c) != 0);
           commit(&s->empty[st]);
         }
       }
       if (lane == 0) commit(&s->tfull[acc]);
     }
 
-  } else if (warp >= 4) {
+  } else if (!Native && warp >= 4) {
     // Each warp reads 32 output rows. Lane l owns four groups of four
     // nibbles, spanning two rows and both halves of a 32-column fragment.
     const int r = id - kEpi;
@@ -273,17 +281,69 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
     }
   }
   sync_cta();
-  if (warp == 9) { tc::fence_after(); tmem_dealloc(tb, uint32_t(tmem_cols(N))); }
+  if (warp == issuer) { tc::fence_after(); tmem_dealloc(tb, uint32_t(tmem_cols(N))); }
 }
 
 }  // namespace kx
 
 namespace ds {
+// Cache a second, streaming layout only when it fits after all KV allocations.
+// The resident kernel still needs the original mma.sync fragments.
+struct StreamWeights {
+  kx::TensorMap map;
+  uint8_t* sf = nullptr;
+};
 struct ExpertScratch {
+  StreamWeights stream[LAYERS + MTP][2];
   int *rank, *block_off, *expert_off, *done, sms;
   uint8_t *xr, *xr_sf, *h, *h_sf;
   float* row_w;
 };
+
+// CTA = one K stage of one output tile. In the up projection stack
+// corresponding 64-row halves of gate and value for a single TMA transfer.
+__global__ void pack_stream(QW gate, QW value, uint8_t* w, uint8_t* sf, bool up) {
+  int tile = blockIdx.x, kk = tile % (gate.kb / 4), out = tile / (gate.kb / 4);
+  int lane = threadIdx.x % 32, rg = threadIdx.x / 32;
+  const QW q = up && rg >= 4 ? value : gate;
+  int group = up ? out * 4 + rg % 4 : out * 8 + rg;
+  for (int j = 0; j < 4; ++j) {
+    uint2 v = reinterpret_cast<const uint2*>(q.w)[(group * q.kb + kk * 4 + j) * 32 + lane];
+    auto dst = reinterpret_cast<uint16_t*>(w + size_t(tile) * 8192)
+               + (rg * 16 + lane / 4) * 32 + j * 8 + lane % 4;
+    dst[0] = v.x; dst[8 * 32] = v.x >> 16;
+    dst[4] = v.y; dst[8 * 32 + 4] = v.y >> 16;
+  }
+  if (lane < 16) {
+    int i = ((group * (q.kb / 8) + kk / 2) * 16 + lane) * 2 + kk % 2;
+    *reinterpret_cast<uint32_t*>(sf + size_t(tile) * 512 + tc::sf_atom_word(rg * 16 + lane)) =
+        reinterpret_cast<const uint32_t*>(q.s)[i];
+  }
+}
+
+void init_stream(Rank& R) {
+  if (!R.experts || R.local_experts != EXPERTS / 8 || getenv("DS_NO_STREAM_MOE")) return;
+  size_t free, total, bytes = 0;
+  CK(cudaMemGetInfo(&free, &total));
+  for (int l = 0; l < LAYERS + MTP; ++l) if (R.L[l].loaded) {
+    int local = l < LAYERS ? EXPERTS / 8 : MTP_EXPERTS / 8;
+    bytes += size_t(local) * 3 * DIM * INTER / 32 * 17;
+  }
+  if (free < bytes + (size_t(4) << 30)) return;
+  for (int l = 0; l < LAYERS + MTP; ++l) if (R.L[l].loaded) {
+    int local = l < LAYERS ? EXPERTS / 8 : MTP_EXPERTS / 8;
+    for (int phase = 0; phase < 2; ++phase) {
+      auto& stream = R.experts->stream[l][phase];
+      int tiles = local * (phase ? 1 : 2) * (DIM / 128) * (INTER / 128);
+      auto w = R.alloc<uint8_t>(size_t(tiles) * 8192);
+      stream.sf = R.alloc<uint8_t>(size_t(tiles) * 512);
+      pack_stream<<<tiles, 256, 0, R.s>>>(R.L[l].ex[phase], R.L[l].ex[2], w, stream.sf, phase == 0);
+      DS_LAUNCHED();
+      stream.map = kx::make_map(w, 128, tiles * 128, 64, 128, 128, kx::kMapU4Unpacked);
+    }
+  }
+  CK(cudaStreamSynchronize(R.s));
+}
 
 void init_experts(Rank& R, int m, int il) {
   if (il % 64 || m > kx::kRouteBlock * kx::kRouteMaxBlocks || getenv("DS_NO_GROUPED")) return;
@@ -291,8 +351,8 @@ void init_experts(Rank& R, int m, int il) {
   CK(cudaDeviceGetAttribute(&a.sms, cudaDevAttrMultiProcessorCount, R.gpu));
   int kp = (il + 127) & ~127;
   size_t rows = (size_t)m * TOPK;
-  // The 16-column path only handles batches up to 256 rows.
-  size_t tiles = EXPERTS + std::max(std::min<size_t>(rows, 256 * TOPK) / 16, rows / 64) + 1;
+  // The 16-column path only handles batches up to 512 rows.
+  size_t tiles = EXPERTS + std::max(std::min<size_t>(rows, 512 * TOPK) / 16, rows / 64) + 1;
   a.rank = R.alloc<int>(rows);
   a.block_off = R.alloc<int>((m + 127) / 128 * EXPERTS);
   a.expert_off = R.alloc<int>(EXPERTS + 1);
@@ -309,7 +369,7 @@ void init_experts(Rank& R, int m, int il) {
 }
 void free_experts(ExpertScratch* a) { delete a; }
 
-template <int N> void run_grouped(Rank& R, const LayerW& L, int m, int il) {
+template <int N, bool Native> void run_grouped(Rank& R, const LayerW& L, int m, int il) {
   using namespace kx;
   auto& b = *R.experts;
   MoeArgs a{};
@@ -329,19 +389,30 @@ template <int N> void run_grouped(Rank& R, const LayerW& L, int m, int il) {
   up.b_map = make_map(b.xr, DIM, m * TOPK, DIM, 128, N, kMapU8);
   down.b_map = make_map(b.h, kp, m * TOPK, kp, 128, N, kMapU8);
   up.b_sf = b.xr_sf; down.b_sf = b.h_sf;
+  if constexpr (Native) {
+    const auto* stream = b.stream[&L - R.L];
+    for (int i = 0; i < 2; ++i) {
+      a.p[i].w_map = stream[i].map;
+      a.p[i].w_sf = stream[i].sf;
+    }
+  }
   PlanArgs pa{a.plan, a.ids};
   route_plan_kernel<<<(m + 127) / 128, 128, sizeof(RouteSmem), R.s>>>(pa);
   scatter_kernel<<<std::min(m, b.sms * 3), DIM / 8, sizeof(Tiles), R.s>>>(a);
   constexpr int bytes = MoeSmem<N>::bytes();
-  CK(cudaFuncSetAttribute(moe_gemm_kernel<0, N>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-  CK(cudaFuncSetAttribute(moe_gemm_kernel<1, N>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-  moe_gemm_kernel<0, N><<<b.sms, kMoeThreads, bytes, R.s>>>(a);
-  moe_gemm_kernel<1, N><<<b.sms, kMoeThreads, bytes, R.s>>>(a);
+  CK(cudaFuncSetAttribute(moe_gemm_kernel<0, N, Native>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+  CK(cudaFuncSetAttribute(moe_gemm_kernel<1, N, Native>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+  moe_gemm_kernel<0, N, Native><<<b.sms, Native ? 192 : kMoeThreads, bytes, R.s>>>(a);
+  moe_gemm_kernel<1, N, Native><<<b.sms, Native ? 192 : kMoeThreads, bytes, R.s>>>(a);
   DS_LAUNCHED();
 }
 void grouped_experts(Rank& R, const LayerW& L, int m, int il) {
-  if (m <= 256) run_grouped<16>(R, L, m, il);
-  else if (m < 2048) run_grouped<64>(R, L, m, il);
-  else run_grouped<128>(R, L, m, il);
+  if (R.experts->stream[&L - R.L][0].sf) {
+    if (m <= 512) run_grouped<16, true>(R, L, m, il);
+    else if (m < 2048) run_grouped<64, true>(R, L, m, il);
+    else run_grouped<128, true>(R, L, m, il);
+  } else if (m <= 256) run_grouped<16, false>(R, L, m, il);
+  else if (m < 2048) run_grouped<64, false>(R, L, m, il);
+  else run_grouped<128, false>(R, L, m, il);
 }
 }  // namespace ds

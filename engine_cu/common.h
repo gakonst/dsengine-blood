@@ -107,6 +107,24 @@ DEV uint8_t quant32(const float* x, uint8_t* dst) {
   ((uint4*)dst)[1] = {out[4], out[5], out[6], out[7]};
   return (uint8_t)e;
 }
+// Four lanes cooperate on a scale block, each producing one
+// contiguous 8-byte fragment in the same order as quant32.
+DEV void quant_lane(const float (&v)[8], int lane, uint8_t* dst, uint8_t* scale) {
+  float mx = 0.f;
+  for (float x : v) mx = fmaxf(mx, fabsf(x));
+  unsigned mask = 0xfu << (threadIdx.x & 28);
+  mx = fmaxf(mx, __shfl_xor_sync(mask, mx, 1));
+  mx = fmaxf(mx, __shfl_xor_sync(mask, mx, 2));
+  int e = fp8_scale_exp(mx);
+  float inv = e8(254 - e);
+  uint32_t out[2];
+  for (int j = 0; j < 2; ++j) {
+    const float* x = v + 4 * j;
+    out[j] = e4m3x2(x[0] * inv, x[1] * inv) | (e4m3x2(x[2] * inv, x[3] * inv) << 16);
+  }
+  reinterpret_cast<uint2*>(dst)[lane] = {out[0], out[1]};
+  if (!lane) *scale = e;
+}
 // Quantise and dequantise 32 values in place.
 DEV void fake_fp8(float* x) {
   float m = 0;
@@ -190,16 +208,20 @@ void mm_run(bool fp4, bool f32_out, const MMJob* host_jobs, int njobs, MMJob* de
 void mm_dense(bool f32_out, const MMJob& j, cudaStream_t s);
 void quant_rows(const bf16* x, int m, int k, uint8_t* a, uint8_t* sa, cudaStream_t s);
 void fmm_bf16(const bf16* x, int m, int k, const bf16* w, int n, float* out, bool round, cudaStream_t s);
-void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix, float* partial, cudaStream_t s);
+struct MixFinish {
+  const float *partial, *base, *scale;
+  float* mix;
+};
+void hc_project(const bf16* h, int m, const float* fn, float* partial, cudaStream_t s);
 void hc_pre_norm(const bf16* h, const float* pre, int stride, int m, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa,
-                 cudaStream_t s);
+                 cudaStream_t s, MixFinish finish = {});
 void hc_post(bf16* h, const float* mix, const bf16* y, int m, cudaStream_t s);
-void norm_quant(const bf16* in, int m, int k, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa, cudaStream_t s);
+void norm_quant(const bf16* in, int m, int k, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa, cudaStream_t s, int stride = 0);
 void all_reduce(const float* const* parts, int tp, bf16* y, size_t n, cudaStream_t s);
 void embed_tokens(const bf16* table, const int* tok, int m, bf16* h, float* mix, cudaStream_t s);
 void argmax_rows(const float* logits, int m, int n, float* best, int* idx, cudaStream_t s, int stride = 1);
 
-void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt, bf16* win, int ring, cudaStream_t s);
+void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt, bf16* win, int ring, cudaStream_t s, int stride = HD);
 struct AttnArgs {
   const bf16* q;       // [m][hl][HD]
   const bf16* win;     // [seq][ring][HD]
@@ -211,6 +233,7 @@ struct AttnArgs {
   uint8_t *a, *sa;     // [group * m + t][...]: quantised output per output group
   int m, hl, ring, clen, ratio;
   const bf16* noise = nullptr;  // temporary MTP positions outside the committed ring
+  int q_stride;
 };
 void attention(const AttnArgs& a, cudaStream_t s);
 struct CompArgs {
@@ -233,6 +256,7 @@ struct IndexArgs {
   float* scores;        // scratch [m][smax]
   uint32_t* cand;       // [m][cand_words] block mask
   int* topk;
+  int q_stride = IDX_H * IDX_D;
   int m, clen, ratio, smax, cand_words, mode;  // mode: 0 plain, 1 write candidates, 2 read candidates
 };
 void index_topk(const IndexArgs& a, cudaStream_t s);
@@ -241,7 +265,7 @@ void index_topk(const IndexArgs& a, cudaStream_t s);
 void gate_topk(const float* logits, const float* bias, const float* bias_other, const int* tok, int m, int* idx,
                float* wt, cudaStream_t s, bool draft = false);
 void swiglu_quant(const bf16* gate, const bf16* up, const float* wt, const int* wsel, int rows, int n, uint8_t* a,
-                  uint8_t* sa, cudaStream_t s);
+                  uint8_t* sa, cudaStream_t s, int stride = 0);
 void moe_sum(const float* exp_out, const int* tokslot, const float* shared, int m, float* y, cudaStream_t s);
 
 struct EngramTable {
