@@ -594,7 +594,7 @@ void ds_engine::each_rank(const std::function<void(Rank&)>& f) {
 }
 
 bool ds_engine::resident(int n) const {
-  static const int limit = getenv("DS_RESIDENT_MAX") ? std::clamp(atoi(getenv("DS_RESIDENT_MAX")), 1, STEP_MAX) : 8;
+  static const int limit = getenv("DS_RESIDENT_MAX") ? std::clamp(atoi(getenv("DS_RESIDENT_MAX")), 1, STEP_MAX) : 2;
   return fused && n <= limit && ranks[0]->dec_blocks >= 4 * n;
 }
 
