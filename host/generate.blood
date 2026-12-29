@@ -204,6 +204,7 @@ pub struct Generator {
     priv max_seqs: u32
     priv max_seq_len: u32
     priv chunk: u64
+    priv dp_lanes: u64
     pub waiting: Vec<Job>
     priv runs: Vec<Run>
     priv cache: PrefixCache
@@ -224,9 +225,10 @@ pub struct Generator {
 }
 
 pub fn Generator.new(engine: EngineLib, o: EngineOptions) -> Generator {
+    let dp_lanes: u64 = if o.gpus.len() == 8 { 8 } else { 1 }
     Generator {
-        engine, max_seqs: o.max_seqs, max_seq_len: o.max_seq_len, chunk: o.prefill_chunk.to_u64(), waiting: [], runs: [],
-        cache: PrefixCache.new(o.max_seqs, engine.can_truncate(), o.prefix_cache),
+        engine, max_seqs: o.max_seqs, max_seq_len: o.max_seq_len, chunk: o.prefill_chunk.to_u64(), dp_lanes, waiting: [], runs: [],
+        cache: PrefixCache.new(o.max_seqs, engine.can_truncate(), o.prefix_cache, dp_lanes),
         logits: Vec.filled(o.max_seqs.to_u64() * engine.vocab.to_u64(), 0.0), prefill_since_decode: 0, steps: 0,
         prefill_tokens: 0, decode_tokens: 0, recent: StepWindow.new(), broken: "",
     }
@@ -414,22 +416,48 @@ priv fn Generator.prefill_batch(
             cands[j] = cur
         }
     }
-    let budget = g.chunk * 8
-    let used: u64 = 0
     let greedy_items: Vec<PrefillItem> = []
     let sampled_items: Vec<PrefillItem> = []
-    for i in cands {
-        let from = g.runs[i].fed
-        let to = std.num.min(from + g.chunk, g.runs[i].job.prompt.len())
-        let take = to - from
-        if used > 0 && used + take > budget { break }
-        used += take
-        let last = to == g.runs[i].job.prompt.len()
-        let item = PrefillItem { run_idx: i, from, to, last }
-        if last && !g.runs[i].greedy {
-            sampled_items.push(item)
-        } else {
-            greedy_items.push(item)
+    if g.dp_lanes > 1 {
+        // Pack up to g.chunk tokens per DP rank (seq % dp_lanes) so every prefill_batch call
+        // executes in a single balanced GPU wave across all 8 ranks.
+        let rank_used: Vec<u64> = Vec.filled(g.dp_lanes, 0)
+        let full_ranks: u64 = 0
+        for i in cands {
+            let from = g.runs[i].fed
+            let to = std.num.min(from + g.chunk, g.runs[i].job.prompt.len())
+            let take = to - from
+            let r = g.runs[i].seq.to_u64() % g.dp_lanes
+            if rank_used[r] > 0 && rank_used[r] + take > g.chunk { continue }
+            rank_used[r] += take
+            let last = to == g.runs[i].job.prompt.len()
+            let item = PrefillItem { run_idx: i, from, to, last }
+            if last && !g.runs[i].greedy {
+                sampled_items.push(item)
+            } else {
+                greedy_items.push(item)
+            }
+            if rank_used[r] >= g.chunk {
+                full_ranks += 1
+                if full_ranks == g.dp_lanes { break }
+            }
+        }
+    } else {
+        let budget = g.chunk * 8
+        let used: u64 = 0
+        for i in cands {
+            let from = g.runs[i].fed
+            let to = std.num.min(from + g.chunk, g.runs[i].job.prompt.len())
+            let take = to - from
+            if used > 0 && used + take > budget { break }
+            used += take
+            let last = to == g.runs[i].job.prompt.len()
+            let item = PrefillItem { run_idx: i, from, to, last }
+            if last && !g.runs[i].greedy {
+                sampled_items.push(item)
+            } else {
+                greedy_items.push(item)
+            }
         }
     }
     if !greedy_items.is_empty() {

@@ -39,7 +39,7 @@ pub struct CacheStats {
     pub can_cut: bool = false
 }
 
-pub struct PrefixCache { priv slots: Vec<Slot>, priv can_cut: bool, priv keep_idle: bool, priv clock: u64, priv totals: CacheStats }
+pub struct PrefixCache { priv slots: Vec<Slot>, priv can_cut: bool, priv keep_idle: bool, priv lanes: u64, priv clock: u64, priv totals: CacheStats }
 
 /// A sequence now reserved for one request.
 @derive(Copy, Eq, Show)
@@ -52,8 +52,12 @@ pub struct Claim {
 }
 
 /// keep_idle false forgets each sequence once its request ends.
-pub fn PrefixCache.new(sequences: u32, can_cut: bool, keep_idle: bool = true) -> PrefixCache {
-    PrefixCache { slots: [Slot {} for _ in 0..sequences.to_u64()], can_cut, keep_idle, clock: 0, totals: CacheStats { can_cut } }
+/// lanes > 1 spreads cold allocations evenly across seq % lanes (e.g. 8 for DP8 attention).
+pub fn PrefixCache.new(sequences: u32, can_cut: bool, keep_idle: bool = true, lanes: u64 = 1) -> PrefixCache {
+    PrefixCache {
+        slots: [Slot {} for _ in 0..sequences.to_u64()], can_cut, keep_idle,
+        lanes: std.num.max(lanes, 1), clock: 0, totals: CacheStats { can_cut },
+    }
 }
 
 pub fn common_prefix(a: [i32], b: [i32]) -> u64 {
@@ -80,24 +84,38 @@ priv fn Slot.reusable(s: Slot, prompt: [i32], can_cut: bool) -> u64 {
 /// it is taken for that prefix only when at least half of its own prompt is kept. Otherwise an
 /// empty sequence comes first, and then the one unused for longest.
 pub fn PrefixCache.claim(mut c: PrefixCache, prompt: [i32]) -> Option<Claim> {
+    let lane_busy: Vec<u64> = if c.lanes > 1 { Vec.filled(c.lanes, 0) } else { [] }
+    if c.lanes > 1 {
+        for i in 0..c.slots.len() {
+            if c.slots[i].busy { lane_busy[i % c.lanes] += 1 }
+        }
+    }
     let best: Option<u64> = .None
     let best_keep: u64 = 0
     let empty: Option<u64> = .None
+    let empty_busy: u64 = std.u64.MAX
     let oldest: Option<u64> = .None
+    let oldest_busy: u64 = std.u64.MAX
     let oldest_keep: u64 = 0
     for i in 0..c.slots.len() {
         if c.slots[i].busy { continue }
+        let lb = if c.lanes > 1 { lane_busy[i % c.lanes] } else { 0 }
         if c.slots[i].tokens.is_empty() {
-            if empty is .None { empty = .Some(i) }
+            if lb < empty_busy {
+                empty = .Some(i)
+                empty_busy = lb
+            }
             continue
         }
         let used = c.slots[i].last_used
+        let beats_oldest = lb < oldest_busy || (lb == oldest_busy && (if oldest is .Some(o) { used < c.slots[o].last_used } else { true }))
+        let shadowed_by_empty = empty is .Some(_) && empty_busy <= lb
         // Fast reject at high concurrency (128-512 slots) before scanning full token prefixes.
         if best is .Some(b) {
             let slen = c.slots[i].tokens.len()
             if slen < best_keep || (slen == best_keep && used >= c.slots[b].last_used) { continue }
             if best_keep > 0 && c.slots[i].tokens[best_keep - 1] != prompt[best_keep - 1] { continue }
-        } else if empty is .Some(_) || (if oldest is .Some(o) { used >= c.slots[o].last_used } else { false }) {
+        } else if shadowed_by_empty || !beats_oldest {
             let need = (c.slots[i].prompt + 1) / 2
             if need > 0 {
                 if c.slots[i].tokens.len() < need || prompt.len() <= need { continue }
@@ -110,12 +128,19 @@ pub fn PrefixCache.claim(mut c: PrefixCache, prompt: [i32]) -> Option<Claim> {
             best = .Some(i)
             best_keep = keep
         }
-        if (if oldest is .Some(o) { used < c.slots[o].last_used } else { true }) {
+        if beats_oldest {
             oldest = .Some(i)
+            oldest_busy = lb
             oldest_keep = keep
         }
     }
-    let (i, keep): (u64, u64) = if best is .Some(b) { (b, best_keep) } else if empty is .Some(e) { (e, 0) } else { (oldest?, oldest_keep) }
+    let (i, keep): (u64, u64) = if best is .Some(b) {
+        (b, best_keep)
+    } else if empty is .Some(e) && (oldest is .None || empty_busy <= oldest_busy) {
+        (e, 0)
+    } else {
+        (oldest?, oldest_keep)
+    }
     c.slots[i].busy = true
     .Some(Claim { seq: i.to_i32(), held: c.slots[i].tokens.len(), keep })
 }

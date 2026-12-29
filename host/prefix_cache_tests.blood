@@ -149,3 +149,38 @@ test "after any mix of requests each sequence holds exactly the prompt it runs" 
         assert s.hits == hits && s.hits > 100 && s.lookups > s.hits && s.tokens_saved < s.prompt_tokens
     }
 }
+
+test "dp8 lanes balance cold allocations even after skewed LRU release while preserving prefix hits" {
+    let c = PrefixCache.new(32, true, true, 8)
+    // Fill all 32 slots and release them in a lane-skewed order (lane 0 oldest, lane 7 newest).
+    for i in 0..32 {
+        let p = run_of((i * 1000 + 1).to_i32(), 80)
+        let .Some(k) = c.claim(p) else { assert false; return }
+        c.settle(k.seq, 0, p.len())
+        c.append(k.seq, p)
+    }
+    for lane in 0..8 {
+        for j in 0..4 {
+            let seq = (j * 8 + lane).to_i32()
+            let _ = c.release(seq)
+        }
+    }
+    // 8 cold claims must land one per DP8 rank despite lane 0 holding the 4 globally oldest slots.
+    let counts: Vec<u64> = Vec.filled(8, 0)
+    let held: Vec<i32> = []
+    for i in 0..8 {
+        let p = run_of((90000 + i * 200).to_i32(), 80)
+        let .Some(k) = c.claim(p) else { assert false; return }
+        counts[k.seq.to_u64() % 8] += 1
+        held.push(k.seq)
+        c.settle(k.seq, 0, p.len())
+        c.append(k.seq, p)
+    }
+    for lane in 0..8 { assert counts[lane] == 1 }
+    // A prefix hit still claims its matching warm slot regardless of lane load.
+    let hit_prompt = joined(run_of(31001, 80), run_of(555, 10))
+    let .Some(hk) = c.claim(hit_prompt) else { assert false; return }
+    assert hk.keep == 80
+    let _ = c.release(hk.seq)
+    for seq in held { let _ = c.release(seq) }
+}
