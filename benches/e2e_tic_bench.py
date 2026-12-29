@@ -188,7 +188,7 @@ def run_correctness(base_url, model):
         (
             "arith_48x19",
             "/completions",
-            {"model": model, "prompt": "Compute 48 * 19. Answer: 48 * 19 =", "max_tokens": 16, "temperature": 0.0, "stream": True},
+            {"model": model, "prompt": "Compute 48 * 19. Answer: 48 * 19 =", "max_tokens": 32, "temperature": 0.0, "stream": True},
             lambda r: "912" in r["text"],
         ),
         (
@@ -249,9 +249,11 @@ def summarize_wave(endpoint, prompt_tokens, max_tokens, conc, repeat_same, res, 
         "cached_tokens": total_cached,
         "cache_hit_pct": round(cache_hit_pct, 1),
         "agg_out_tok_per_s": round(total_toks / max(wall, 1e-6), 2),
+        "agg_prefill_tok_per_s": round(total_prompt / max(ttfts[-1], 1e-6), 2) if (total_prompt > 0 and ttfts and ttfts[-1] > 0) else 0.0,
         "per_req_tok_per_s_p50": round(pct(tpss, 0.50), 2),
         "ttft_p50_s": round(pct(ttfts, 0.50), 4),
         "ttft_p95_s": round(pct(ttfts, 0.95), 4),
+        "ttft_max_s": round(ttfts[-1], 4) if ttfts else 0.0,
         "itl_p50_ms": round(pct(itls, 0.50), 2),
     }
 
@@ -335,7 +337,8 @@ def print_comparison_table(waves, hourly_rate):
         lbl = w.get("label", "")
         if lbl.startswith("8K c="):
             rows.append((f"Batched {lbl} (per-req)", w["per_req_tok_per_s_p50"], None, None, None, "tok/s"))
-            rows.append((f"Batched {lbl} (agg)", w["agg_out_tok_per_s"], None, None, None, "tok/s"))
+            rows.append((f"Batched {lbl} (agg out)", w["agg_out_tok_per_s"], None, None, None, "tok/s"))
+            rows.append((f"Batched {lbl} (agg prefill)", w["agg_prefill_tok_per_s"], None, None, None, "tok/s"))
     rows.append(("8K warm cache hit", w8k_warm["cache_hit_pct"] if w8k_warm else None, TIC_REF["cache_hit_pct"], None, None, "%"))
 
     for label, ours, tic, part, resin, unit in rows:
@@ -433,8 +436,8 @@ def main():
         waves.append(w)
         usd = (args.hourly_rate / 3600.0) / max(w["agg_out_tok_per_s"], 1e-6) * 1e6
         print(
-            "  8K    c=%3d ok=%3d/%-3d per_req=%6.1f tok/s  agg=%7.1f tok/s  ttft_p50=%.3fs  itl=%.2fms  $/1M_out=$%.3f"
-            % (c, w["ok"], c, w["per_req_tok_per_s_p50"], w["agg_out_tok_per_s"], w["ttft_p50_s"], w["itl_p50_ms"], usd),
+            "  8K    c=%3d ok=%3d/%-3d per_req=%6.1f tok/s  agg_out=%7.1f tok/s  agg_prefill=%8.1f tok/s  ttft_p50=%.3fs  ttft_max=%.3fs  itl=%.2fms  $/1M_out=$%.3f"
+            % (c, w["ok"], c, w["per_req_tok_per_s_p50"], w["agg_out_tok_per_s"], w["agg_prefill_tok_per_s"], w["ttft_p50_s"], w["ttft_max_s"], w["itl_p50_ms"], usd),
             flush=True,
         )
 

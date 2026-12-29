@@ -299,8 +299,15 @@ priv fn Generator.next_prompt(g: Generator) -> Option<u64> {
     best
 }
 
-/// Runs one prefill chunk or one decode step and returns what it produced. While both
-/// kinds of work wait they take turns, so a long prompt cannot stall running replies.
+priv fn Generator.pending_prefills(g: Generator) -> u64 {
+    let n: u64 = 0
+    for r in g.runs { if r.fed < r.job.prompt.len() { n += 1 } }
+    n
+}
+
+/// Runs one prefill chunk (or a batched multi-request prefill when supported) or one
+/// decode step and returns what it produced. While both kinds of work wait they take
+/// turns, so a long prompt cannot stall running replies.
 pub fn Generator.step(mut g: Generator, tok: dstok.Tokenizer) -> Vec<Piece> needs { TextEngine, std.tasks.Tasks } {
     let out: Vec<Piece> = []
     g.admit(tok, mut out)
@@ -311,10 +318,17 @@ pub fn Generator.step(mut g: Generator, tok: dstok.Tokenizer) -> Vec<Piece> need
         .Some(_) => !decodes || g.prefill_since_decode < g.chunk
         .None => false
     }
+    let in_flight: Vec<u64> = []
     let ran: Result<(), EngineFault> = if ran_prefill {
         let i = prompt ?? 0
+        let oldest = g.oldest_next
         g.oldest_next = !g.oldest_next
-        try g.prefill(i, tok, mut out)
+        if g.engine.can_prefill_batch() && g.pending_prefills() >= 2 {
+            try g.prefill_batch(oldest, tok, mut out, mut in_flight)
+        } else {
+            in_flight.push(i)
+            try g.prefill(i, tok, mut out)
+        }
     } else {
         g.prefill_since_decode = 0
         try g.decode(tok, mut out)
@@ -324,7 +338,11 @@ pub fn Generator.step(mut g: Generator, tok: dstok.Tokenizer) -> Vec<Piece> need
         // The library does not say which sequence was at fault, so the whole step fails.
         let decoding = !ran_prefill
         for i in 0..g.runs.len() {
-            let mine = if decoding { g.runs[i].fed == g.runs[i].job.prompt.len() } else { prompt == .Some(i) }
+            let mine = if decoding {
+                g.runs[i].fed == g.runs[i].job.prompt.len()
+            } else {
+                in_flight.any({ idx => idx == i })
+            }
             if !g.runs[i].finished && (e.dead || mine) {
                 out.push(.Failed { id: g.runs[i].job.id, message: e.why.clone() })
                 g.runs[i].finished = true
@@ -359,6 +377,112 @@ priv fn Generator.prefill(mut g: Generator, i: u64, tok: dstok.Tokenizer, mut ou
     if !last { return }
     if wanted > 0 { g.runs[i].picked = g.runs[i].sampler.sample(g.logits.view_of()[0..wanted]) }
     take_token(mut g.runs[i], next, tok, mut out)
+}
+
+@derive(Copy)
+priv struct PrefillItem {
+    run_idx: u64
+    from: u64
+    to: u64
+    last: bool
+}
+
+/// Batches multiple runs needing prefill into ds_engine_prefill_batch calls up to
+/// g.chunk * 8 total tokens (up to g.chunk per sequence), alternating shortest-remaining
+/// and oldest-first order. Splits greedy/non-final chunks (logits = NULL) from final
+/// sampled chunks (logits != NULL) so greedy bursts never allocate or copy logits.
+priv fn Generator.prefill_batch(
+    mut g: Generator, oldest: bool, tok: dstok.Tokenizer, mut out: Vec<Piece>, mut in_flight: Vec<u64>,
+) needs { TextEngine, std.tasks.Tasks } fails { EngineFault } {
+    let cands: Vec<u64> = []
+    for i in 0..g.runs.len() {
+        if g.runs[i].fed < g.runs[i].job.prompt.len() { cands.push(i) }
+    }
+    if !oldest {
+        // Stable insertion sort by remaining prompt tokens ascending (tie-break: oldest first).
+        for k in 1..cands.len() {
+            let cur = cands[k]
+            let cur_left = g.runs[cur].job.prompt.len() - g.runs[cur].fed
+            let j = k
+            while j > 0 {
+                let prev = cands[j - 1]
+                let prev_left = g.runs[prev].job.prompt.len() - g.runs[prev].fed
+                if prev_left <= cur_left { break }
+                cands[j] = prev
+                j -= 1
+            }
+            cands[j] = cur
+        }
+    }
+    let budget = g.chunk * 8
+    let used: u64 = 0
+    let greedy_items: Vec<PrefillItem> = []
+    let sampled_items: Vec<PrefillItem> = []
+    for i in cands {
+        let from = g.runs[i].fed
+        let to = std.num.min(from + g.chunk, g.runs[i].job.prompt.len())
+        let take = to - from
+        if used > 0 && used + take > budget { break }
+        used += take
+        let last = to == g.runs[i].job.prompt.len()
+        let item = PrefillItem { run_idx: i, from, to, last }
+        if last && !g.runs[i].greedy {
+            sampled_items.push(item)
+        } else {
+            greedy_items.push(item)
+        }
+    }
+    if !greedy_items.is_empty() {
+        g.run_prefill_subbatch(greedy_items, false, tok, mut out, mut in_flight)?
+    }
+    if !sampled_items.is_empty() {
+        g.run_prefill_subbatch(sampled_items, true, tok, mut out, mut in_flight)?
+    }
+}
+
+priv fn Generator.run_prefill_subbatch(
+    mut g: Generator, items: Vec<PrefillItem>, need_logits: bool, tok: dstok.Tokenizer,
+    mut out: Vec<Piece>, mut in_flight: Vec<u64>,
+) needs { TextEngine, std.tasks.Tasks } fails { EngineFault } {
+    in_flight.clear()
+    let seqs: Vec<i32> = []
+    let tokens_flat: Vec<i32> = []
+    let lens: Vec<i32> = []
+    if need_logits {
+        for r in mut g.runs { r.row = NO_ROW }
+    }
+    for k in 0..items.len() {
+        let it = items[k]
+        in_flight.push(it.run_idx)
+        seqs.push(g.runs[it.run_idx].seq)
+        let slice = g.runs[it.run_idx].job.prompt.view_of()[it.from..it.to]
+        for t in slice { tokens_flat.push(t) }
+        lens.push((it.to - it.from).to_i32())
+        if need_logits { g.runs[it.run_idx].row = k }
+    }
+    let vocab = g.engine.vocab.to_u64()
+    let wanted = if need_logits { items.len() * vocab } else { 0 }
+    let next: Vec<i32> = Vec.filled(items.len(), 0)
+    TextEngine.prefill_batch(g.engine, seqs, tokens_flat, lens, mut next, mut g.logits.items.slice_mut(0, wanted))?
+    for it in items {
+        g.runs[it.run_idx].fed = it.to
+        g.cache.append(g.runs[it.run_idx].seq, g.runs[it.run_idx].job.prompt.view_of()[it.from..it.to])
+        let n = it.to - it.from
+        g.prefill_tokens += n
+        g.prefill_since_decode += n
+    }
+    if need_logits {
+        if items.len() >= PARALLEL_SAMPLES {
+            let logits = g.logits.view_of()
+            std.tasks.par_for_chunks_mut(mut g.runs, 1) { _i, mut one => sample_row(mut one[0], logits, vocab) }
+        } else {
+            for r in mut g.runs { sample_row(mut r, g.logits.view_of(), vocab) }
+        }
+    }
+    for k in 0..items.len() {
+        let it = items[k]
+        if it.last { take_token(mut g.runs[it.run_idx], next[k], tok, mut out) }
+    }
 }
 
 /// One decode step for every sequence whose prompt is complete.

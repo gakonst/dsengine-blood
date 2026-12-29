@@ -49,6 +49,14 @@ pub shareable extern service EngineCalls {
     @indirect priv fn prefill(fp: u64, engine: u64, seq: i32, @ptr tokens: [i32], n: i32, mut next: i32, @ptr mut logits: [f32]) -> i32
     /// no_logits is the NULL logits argument.
     @indirect priv fn prefill_greedy(fp: u64, engine: u64, seq: i32, @ptr tokens: [i32], n: i32, mut next: i32, no_logits: u64) -> i32
+    @indirect priv fn prefill_batch(
+        fp: u64, engine: u64, n: i32, @ptr seqs: [i32], @ptr tokens: [u64], @ptr lens: [i32],
+        @ptr mut next: [i32], @ptr mut logits: [f32],
+    ) -> i32
+    @indirect priv fn prefill_batch_greedy(
+        fp: u64, engine: u64, n: i32, @ptr seqs: [i32], @ptr tokens: [u64], @ptr lens: [i32],
+        @ptr mut next: [i32], no_logits: u64,
+    ) -> i32
     @indirect priv fn decode(
         fp: u64, engine: u64, n: i32, @ptr seqs: [i32], @ptr tokens: [i32], @ptr mut next: [i32], @ptr mut logits: [f32],
     ) -> i32
@@ -72,6 +80,8 @@ priv struct EngineTable {
     destroy: u64
     vocab_size: u64
     prefill: u64
+    /// 0 when the library does not have it.
+    prefill_batch: u64
     decode_step: u64
     /// 0 when the library does not have it.
     decode_step_multi: u64
@@ -108,6 +118,9 @@ pub fn EngineLib.can_truncate(e: EngineLib) -> bool { e.fns.seq_truncate != 0 }
 /// Whether the library supports multi-token speculative batched decode.
 pub fn EngineLib.can_decode_multi(e: EngineLib) -> bool { e.fns.decode_step_multi != 0 }
 
+/// Whether the library supports batched multi-request prefill.
+pub fn EngineLib.can_prefill_batch(e: EngineLib) -> bool { e.fns.prefill_batch != 0 }
+
 /// A call the library refused. dead means no later call can succeed either.
 @derive(Show)
 pub struct EngineFault { pub why: str, pub dead: bool }
@@ -125,6 +138,7 @@ pub fn EngineLib.open(o: EngineOptions) -> EngineLib needs { Dl, EngineCalls } f
         destroy: find_symbol(so, o.library, "ds_engine_destroy")?,
         vocab_size: find_symbol(so, o.library, "ds_engine_vocab_size")?,
         prefill: find_symbol(so, o.library, "ds_engine_prefill")?,
+        prefill_batch: find_symbol(so, o.library, "ds_engine_prefill_batch") ?? 0,
         decode_step: find_symbol(so, o.library, "ds_engine_decode_step")?,
         decode_step_multi: find_symbol(so, o.library, "ds_engine_decode_step_multi") ?? 0,
         seq_len: find_symbol(so, o.library, "ds_engine_seq_len")?,
@@ -163,6 +177,13 @@ pub service TextEngine {
     /// Appends tokens to seq and returns the most likely next one. Fills logits, the
     /// scores after the last token, unless it is empty.
     fn prefill(e: EngineLib, seq: i32, tokens: [i32], mut logits: [f32]) -> i32 fails { EngineFault }
+    /// Appends tokens_flat[off..off+lens[i]] to seqs[i] for each i in 0..seqs.len().
+    /// Fills next with each sequence's greedy next token and logits with one row per
+    /// sequence unless logits is empty. Falls back to ds_engine_prefill when the library
+    /// lacks ds_engine_prefill_batch.
+    fn prefill_batch(
+        e: EngineLib, seqs: [i32], tokens_flat: [i32], lens: [i32], mut next: [i32], mut logits: [f32],
+    ) fails { EngineFault }
     /// Appends one token to each of seqs. logits is empty or holds one row per sequence.
     fn decode(e: EngineLib, seqs: [i32], tokens: [i32], mut next: [i32], mut logits: [f32]) fails { EngineFault }
     /// Greedy multi-token decode. Commits tokens[i] and out_tokens[i * max_out .. i * max_out + out_counts[i] - 1]
@@ -187,7 +208,7 @@ priv fn checked(e: EngineLib, call: str, code: i32) needs { EngineCalls } fails 
     fail EngineFault { why: "$call returned $code: $why", dead: code == ENGINE_ERR_RUNTIME }
 }
 
-pub layer TextEngine.Lib: TextEngine needs { EngineCalls } {
+pub layer TextEngine.Lib: TextEngine needs { EngineCalls, RawMem } {
     fn prefill(e: EngineLib, seq: i32, tokens: [i32], mut logits: [f32]) -> i32 fails { EngineFault } {
         let next: i32 = 0
         let n = tokens.len().to_i32()
@@ -198,6 +219,52 @@ pub layer TextEngine.Lib: TextEngine needs { EngineCalls } {
         }
         checked(e, "ds_engine_prefill", code)?
         next
+    }
+
+    fn prefill_batch(
+        e: EngineLib, seqs: [i32], tokens_flat: [i32], lens: [i32], mut next: [i32], mut logits: [f32],
+    ) fails { EngineFault } {
+        let count = seqs.len()
+        if count == 0 { return }
+        if e.fns.prefill_batch == 0 {
+            let vocab = e.vocab.to_u64()
+            let off: u64 = 0
+            for i in 0..count {
+                let len = lens[i].to_u64()
+                let slice = tokens_flat[off..off + len]
+                let tok: i32 = 0
+                let code = if logits.len() == 0 {
+                    EngineCalls.prefill_greedy(e.fns.prefill, e.handle, seqs[i], slice, lens[i], mut tok, 0)
+                } else {
+                    EngineCalls.prefill(
+                        e.fns.prefill, e.handle, seqs[i], slice, lens[i], mut tok,
+                        mut logits[i * vocab..(i + 1) * vocab],
+                    )
+                }
+                checked(e, "ds_engine_prefill", code)?
+                next[i] = tok
+                off += len
+            }
+            return
+        }
+        let total = tokens_flat.len()
+        let buf = RawMem.malloc(std.ffi.CSize.from_u64(total * 4 + 4))
+        if buf == 0 { fail EngineFault { why: "ds_engine_prefill_batch: malloc failed", dead: false } }
+        defer RawMem.free(buf)
+        let _ = RawMem.write_i32s(buf, tokens_flat, std.ffi.CSize.from_u64(total * 4))
+        let ptrs: Vec<u64> = []
+        let off: u64 = 0
+        for i in 0..count {
+            ptrs.push(buf + off * 4)
+            off += lens[i].to_u64()
+        }
+        let n = count.to_i32()
+        let code = if logits.len() == 0 {
+            EngineCalls.prefill_batch_greedy(e.fns.prefill_batch, e.handle, n, seqs, ptrs, lens, mut next, 0)
+        } else {
+            EngineCalls.prefill_batch(e.fns.prefill_batch, e.handle, n, seqs, ptrs, lens, mut next, mut logits)
+        }
+        checked(e, "ds_engine_prefill_batch", code)?
     }
 
     fn decode(e: EngineLib, seqs: [i32], tokens: [i32], mut next: [i32], mut logits: [f32]) fails { EngineFault } {

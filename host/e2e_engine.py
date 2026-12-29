@@ -513,12 +513,102 @@ def check_multi_token(multi, plain, work):
         print(f"ok   {n_reqs} concurrent SSE streams batched into ds_engine_decode_step_multi(n={max(multi_ns)})")
 
 
+def check_prefill_batch(batched, plain, work):
+    """Tests optional ds_engine_prefill_batch: 128 short burst, 8 multi-chunk, mixed greedy+sampled, prefix cache, and plain fallback."""
+    # 1. 128 concurrent short prompts pack into ONE ds_engine_prefill_batch(n=128) call.
+    n_reqs = 128
+    sub128 = os.path.join(work, "pb_128")
+    os.makedirs(sub128, exist_ok=True)
+    with Host(batched, sub128, "--max-seqs", "129", "--max-seq-len", "8192",
+              DS_STUB_CHUNK_US="200000", DS_STUB_STEP_US="500", STUB_MULTI_K="2") as h:
+        texts = [f"pbreq-{i:03d} " + "alpha beta gamma delta " * 4 for i in range(n_reqs)]
+        with concurrent.futures.ThreadPoolExecutor(n_reqs + 1) as pool:
+            # One blocker holds the engine in a 200ms prefill while all 128 requests arrive and tokenize.
+            blocker = pool.submit(lambda: h.post("/v1/chat/completions", chat("blocker", temperature=0, reasoning_effort="none", max_completion_tokens=1)))
+            time.sleep(0.03)
+            futs = [pool.submit(lambda t: joined(h.stream("/v1/chat/completions", chat(t, temperature=0, reasoning_effort="none")), "content"), t) for t in texts]
+            assert blocker.result()[0] == 200
+            replies = [f.result() for f in futs]
+        assert replies == texts
+        pb_ns = [int(c.split("n=")[1].split()[0]) for c in h.calls() if c.startswith("prefill_batch ")]
+        assert pb_ns and max(pb_ns) == n_reqs, f"expected prefill_batch n={n_reqs}, got {pb_ns}"
+        print(f"ok   {n_reqs} concurrent short prompts batched into ds_engine_prefill_batch(n={max(pb_ns)})")
+
+    # 2. 8 concurrent multi-chunk prompts, mixed greedy+sampled, and prefix-cache partial prefill batch.
+    sub8 = os.path.join(work, "pb_8")
+    os.makedirs(sub8, exist_ok=True)
+    with Host(batched, sub8, "--max-seqs", "9", "--max-seq-len", "16384", "--prefill-chunk", "256",
+              DS_STUB_CHUNK_US="100000", DS_STUB_STEP_US="500", STUB_MULTI_K="2") as h:
+        base_texts = [f"doc-{i} " + f"segment {i} alpha beta gamma delta epsilon zeta " * 70 for i in range(8)]
+
+        def run_mixed(args):
+            i, t = args
+            body = chat(t, temperature=0 if i < 4 else 0.8, seed=10 + i, reasoning_effort="none", max_completion_tokens=4)
+            r = h.post("/v1/chat/completions", body)[1]
+            return r["choices"][0]["message"]["content"], r["usage"]
+
+        with concurrent.futures.ThreadPoolExecutor(9) as pool:
+            blocker = pool.submit(lambda: h.post("/v1/chat/completions", chat("blocker8", temperature=0, reasoning_effort="none", max_completion_tokens=1)))
+            time.sleep(0.02)
+            futs = [pool.submit(run_mixed, pair) for pair in enumerate(base_texts)]
+            assert blocker.result()[0] == 200
+            res = [f.result() for f in futs]
+        assert all(u["prompt_tokens"] > 512 and u["completion_tokens"] == 4 for _, u in res), [u for _, u in res]
+        calls = h.calls()
+        pb_calls = [c for c in calls if c.startswith("prefill_batch ")]
+        pb_ns = [int(c.split("n=")[1].split()[0]) for c in pb_calls]
+        assert pb_ns and max(pb_ns) == 8, f"expected multi-chunk prefill_batch n=8, got {pb_ns}"
+        assert any("logits=0" in c for c in pb_calls) and any("logits=1" in c for c in pb_calls), pb_calls
+
+        # Now send 4 concurrent prompts sharing prefixes with the first 4 warm sequences -> partial prefill batch!
+        before = len(calls)
+        tail_texts = [base_texts[i] + f" follow-up question {i}" for i in range(4)]
+
+        def run_warm(t):
+            r = h.post("/v1/chat/completions", chat(t, temperature=0, reasoning_effort="none", max_completion_tokens=4))[1]
+            return r["usage"]
+
+        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+            blocker = pool.submit(lambda: h.post("/v1/chat/completions", chat("blocker4", temperature=0, reasoning_effort="none", max_completion_tokens=1)))
+            time.sleep(0.02)
+            futs = [pool.submit(run_warm, t) for t in tail_texts]
+            assert blocker.result()[0] == 200
+            usages = [f.result() for f in futs]
+        assert all(cached(u) > 400 for u in usages), usages
+        warm_pb = [int(c.split("n=")[1].split()[0]) for c in h.calls()[before:] if c.startswith("prefill_batch ")]
+        assert warm_pb and max(warm_pb) == 4, f"expected warm partial prefill_batch n=4, got {warm_pb}"
+        print(f"ok   8 multi-chunk + mixed greedy/sampled + prefix-cache partial prefill batched cleanly (max n={max(pb_ns)}, warm n={max(warm_pb)})")
+
+    # 3. Backward-compat stub without ds_engine_prefill_batch falls back to ds_engine_prefill.
+    subp = os.path.join(work, "pb_plain")
+    os.makedirs(subp, exist_ok=True)
+    with Host(plain, subp, "--max-seqs", "8", "--max-seq-len", "8192", DS_STUB_CHUNK_US="500") as h:
+        texts = [f"plain-{i} hello world" for i in range(4)]
+        b4 = threading.Barrier(4)
+
+        def run_plain(t):
+            b4.wait(timeout=15)
+            return h.post("/v1/chat/completions", chat(t, temperature=0, reasoning_effort="none"))[1]["choices"][0]["message"]["content"]
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            replies = list(pool.map(run_plain, texts))
+        assert replies == texts
+        assert not any(c.startswith("prefill_batch ") for c in h.calls()), h.calls()
+        assert any(c.startswith("prefill ") for c in h.calls()), h.calls()
+        print("ok   backward-compat stub without ds_engine_prefill_batch uses ds_engine_prefill cleanly")
+
 def main():
     with tempfile.TemporaryDirectory() as work:
         stub = os.path.join(work, "libds_engine_stub.so")
         plain = os.path.join(work, "libds_engine_plain.so")
         multi = os.path.join(work, "libds_engine_multi.so")
-        for path, flags in (stub, ["-DSTUB_TRUNCATE"]), (plain, []), (multi, ["-DSTUB_TRUNCATE", "-DSTUB_MULTI"]):
+        batched = os.path.join(work, "libds_engine_batched.so")
+        for path, flags in (
+            (stub, ["-DSTUB_TRUNCATE"]),
+            (plain, []),
+            (multi, ["-DSTUB_TRUNCATE", "-DSTUB_MULTI"]),
+            (batched, ["-DSTUB_TRUNCATE", "-DSTUB_MULTI", "-DSTUB_PREFILL_BATCH"]),
+        ):
             subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", f"-I{HERE}/../engine_cu", *flags,
                             f"{HERE}/fixtures/stub_engine.c", "-o", path], check=True)
         h = Host(stub, work, "--gpus", "2,3", "--max-seqs", "4", "--max-seq-len", "16384", "--bos-expert-guard",
@@ -536,6 +626,7 @@ def main():
         check_long_context(stub, work)
         check_high_concurrency(stub, work)
         check_multi_token(multi, plain, work)
+        check_prefill_batch(batched, plain, work)
         check_refusal(stub, work)
         check_failures(stub, work)
 

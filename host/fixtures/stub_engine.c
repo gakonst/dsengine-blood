@@ -42,7 +42,7 @@ _Static_assert(sizeof(ds_engine_stats) == 48, "DsEngineStats in host/engine_lib.
 enum { VOCAB = 129280, EOS = 1, USER = 128803, ASSISTANT = 128804, THINK = 128821, END_THINK = 128822 };
 
 struct ds_engine {
-  int max_seqs, max_seq_len, decodes, fail_at, refuse, ring;
+  int max_seqs, max_seq_len, decodes, fail_at, refuse, ring, max_prefill_batch;
   int multi_ks[64], multi_ks_len;
   useconds_t step_us, chunk_us;
   int32_t **tokens; /* what each sequence holds */
@@ -181,6 +181,56 @@ int32_t ds_engine_prefill(ds_engine *e, int32_t s, const int32_t *tokens, int32_
   atomic_store(&e->busy, 0);
   return DS_ENGINE_OK;
 }
+
+#ifdef STUB_PREFILL_BATCH
+DS_ENGINE_API int32_t ds_engine_prefill_batch(
+    ds_engine *e, int32_t n, const int32_t *seqs,
+    const int32_t *const *tokens, const int32_t *lens,
+    int32_t *next_tokens, float *logits);
+int32_t ds_engine_prefill_batch(
+    ds_engine *e, int32_t n, const int32_t *seqs,
+    const int32_t *const *tokens, const int32_t *lens,
+    int32_t *next_tokens, float *logits) {
+  ENTER(e);
+  if (n < 1 || n > e->max_seqs || !seqs || !tokens || !lens)
+    FAIL(e, DS_ENGINE_ERR_ARG, "invalid batch n=%d", n);
+  for (int i = 0; i < n; ++i) {
+    int s = seqs[i];
+    if (s < 0 || s >= e->max_seqs) FAIL(e, DS_ENGINE_ERR_ARG, "sequence %d is out of range", s);
+    for (int j = 0; j < i; ++j)
+      if (seqs[j] == s) FAIL(e, DS_ENGINE_ERR_ARG, "sequence %d is listed twice", s);
+    if (lens[i] < 1 || !tokens[i]) FAIL(e, DS_ENGINE_ERR_ARG, "length %d is out of range", lens[i]);
+    if (e->len[s] + lens[i] > e->max_seq_len) FAIL(e, DS_ENGINE_ERR_CAPACITY, "sequence %d is full", s);
+    if (lens[i] == e->refuse) FAIL(e, DS_ENGINE_ERR_ARG, "injected refusal");
+    for (int k = 0; k < lens[i]; ++k)
+      if (tokens[i][k] < 0 || tokens[i][k] >= VOCAB)
+        FAIL(e, DS_ENGINE_ERR_ARG, "token %d is not in the vocabulary", tokens[i][k]);
+  }
+  if (e->chunk_us) usleep(e->chunk_us);
+  if (n > e->max_prefill_batch) e->max_prefill_batch = n;
+  uint64_t total = 0;
+  for (int i = 0; i < n; ++i) {
+    int s = seqs[i];
+    int len = lens[i];
+    memcpy(e->tokens[s] + e->len[s], tokens[i], (size_t)len * sizeof(int32_t));
+    e->prompt[s] = e->len[s] += len;
+    e->mark[s] = e->len[s] > 2 ? (e->len[s] - 2) & ~1 : 0;
+    int32_t pred = answer(e, s, logits ? logits + (size_t)i * VOCAB : NULL);
+    if (next_tokens) next_tokens[i] = pred;
+    total += (uint64_t)len;
+  }
+  fprintf(e->log, "prefill_batch n=%d total=%llu max=%d logits=%d seqs=",
+          n, (unsigned long long)total, e->max_prefill_batch, logits != NULL);
+  for (int i = 0; i < n; ++i) fprintf(e->log, i ? ",%d" : "%d", seqs[i]);
+  fprintf(e->log, " lens=");
+  for (int i = 0; i < n; ++i) fprintf(e->log, i ? ",%d" : "%d", lens[i]);
+  fprintf(e->log, "\n");
+  e->stats.prefill_tokens += total;
+  e->stats.prefill_seconds += (double)total * 1e-6;
+  atomic_store(&e->busy, 0);
+  return DS_ENGINE_OK;
+}
+#endif
 
 int32_t ds_engine_decode_step(ds_engine *e, int32_t n, const int32_t *seqs, const int32_t *tokens, int32_t *next, float *logits) {
   ENTER(e);
