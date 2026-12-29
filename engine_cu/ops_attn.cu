@@ -36,10 +36,11 @@ void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt,
 // with a running softmax maximum.
 template <int HG>
 struct AttnSmem {
-  bf16 qs[HG * 16][HD];
-  bf16 kv[64][HD];
-  float sc[HG * 16][64];
-  bool ok[64];
+  bf16 qs[HG * 16][HD + 8];
+  bf16 kv[2][64][HD + 8];
+  float sc[HG * 16][64 + 8];
+  bool ok[2][64];
+  uint64_t ready[2];
 };
 template <int HG>
 __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
@@ -47,16 +48,14 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   extern __shared__ __align__(16) char smem[];
   auto& sh = *(AttnSmem<HG>*)smem;
   auto& qs = sh.qs;
-  auto& kv = sh.kv;
   auto& sc = sh.sc;
-  auto& ok = sh.ok;
   const int t = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
   const int lane = tid & 31, warp = (tid >> 5) & 3, hg = tid >> 7, r = lane >> 2, q = lane & 3;
   const SeqTok st = a.st[t];
   const float2* rt = a.rope + (size_t)st.pos * (RD / 2);
   {
     const uint4* src = (const uint4*)(a.q + (size_t)t * a.hl * HD);
-    for (int i = tid; i < HL * HD / 8; i += nt) ((uint4*)qs)[i] = src[i];
+    for (int i = tid; i < HL * HD / 8; i += nt) ((uint4*)qs[i / (HD / 8)])[i % (HD / 8)] = src[i];
     __syncthreads();
     for (int i = tid; i < HL * RD / 2; i += nt) {
       int h = i / (RD / 2), p = i % (RD / 2);
@@ -76,33 +75,56 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   float acc[16][4], mx[2] = {-1e30f, -1e30f}, sum[2] = {0, 0};
   for (auto& x : acc) x[0] = x[1] = x[2] = x[3] = 0;
 
-  for (int blk = 0; blk < blocks; ++blk) {
-    for (int i = tid; i < B * HD / 8; i += nt) {
-      int j = i / (HD / 8), n = blk * B + j;
-      const bf16* src = nullptr;
-      if (n < nwin) {
-        src = win + (size_t)((st.pos - nwin + 1 + n) % a.ring) * HD;
-      } else if (n - nwin < ncomp) {
-        int c = a.topk ? a.topk[(size_t)t * IDX_TOPK + n - nwin] : n - nwin;
-        if (c >= 0) src = comp + (size_t)c * HD;
-      }
-      ((uint4*)kv[j])[i % (HD / 8)] = src ? ((const uint4*)src)[i % (HD / 8)] : uint4{0, 0, 0, 0};
-      if (i % (HD / 8) == 0) ok[j] = src != nullptr;
+  // One bulk transaction per gathered KV row. Each lane arrives on
+  // its stage's barrier with the exact byte count of its own transaction.
+  if (tid < 2) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 64;" ::
+                 "r"(uint32_t(__cvta_generic_to_shared(&sh.ready[tid]))) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+  auto prefetch = [&](int blk) {
+    if (tid >= B) return;
+    const int stage = blk & 1, n = blk * B + tid;
+    const bf16* src = nullptr;
+    if (n < nwin) {
+      src = win + (size_t)((st.pos - nwin + 1 + n) % a.ring) * HD;
+    } else if (n - nwin < ncomp) {
+      int c = a.topk ? a.topk[(size_t)t * IDX_TOPK + n - nwin] : n - nwin;
+      if (c >= 0) src = comp + (size_t)c * HD;
     }
-    __syncthreads();
+    sh.ok[stage][tid] = src != nullptr;
+    if (!src) src = win + (size_t)(st.pos % a.ring) * HD;
+    uint32_t bar = __cvta_generic_to_shared(&sh.ready[stage]);
+    uint32_t dst = __cvta_generic_to_shared(sh.kv[stage][tid]);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 1024;\n"
+                 "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%1], [%2], 1024, [%0];"
+                 :: "r"(bar), "r"(dst), "l"(src) : "memory");
+  };
+  prefetch(0);
+  for (int blk = 0; blk < blocks; ++blk) {
+    if (blk + 1 < blocks) prefetch(blk + 1);
+    auto& kv = sh.kv[blk & 1];
+    auto& ok = sh.ok[blk & 1];
+    uint32_t bar = __cvta_generic_to_shared(&sh.ready[blk & 1]), done;
+    do {
+      asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;"
+                   "selp.u32 %0, 1, 0, p; }"
+                   : "=r"(done) : "r"(bar), "r"((blk >> 1) & 1) : "memory");
+    } while (!done);
     {
-      const bf16(*qh)[HD] = qs + hg * 16;
       float c[2][4] = {};
-      for (int k = 0; k < HD; k += 16) {
-        const int k0 = k + q * 2, k1 = k0 + 8;
-        uint32_t fa[4] = {*(const uint32_t*)&qh[r][k0], *(const uint32_t*)&qh[r + 8][k0],
-                          *(const uint32_t*)&qh[r][k1], *(const uint32_t*)&qh[r + 8][k1]};
 #pragma unroll
-        for (int u = 0; u < 2; ++u) {
-          const bf16* v = kv[(warp * 2 + u) * 8 + r];
-          uint32_t fb[2] = {*(const uint32_t*)&v[k0], *(const uint32_t*)&v[k1]};
-          mma_bf16(c[u], fa, fb);
-        }
+      for (int k = 0; k < HD; k += 16) {
+        uint32_t fa[4], fb[4];
+        auto* qa = &qs[hg * 16 + lane % 16][k + lane / 16 * 8];
+        auto* kb = &kv[warp * 16 + lane % 8 + lane / 16 * 8][k + (lane / 8 % 2) * 8];
+        asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(fa[0]), "=r"(fa[1]), "=r"(fa[2]), "=r"(fa[3]) : "r"(uint32_t(__cvta_generic_to_shared(qa))));
+        asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(fb[0]), "=r"(fb[1]), "=r"(fb[2]), "=r"(fb[3]) : "r"(uint32_t(__cvta_generic_to_shared(kb))));
+        mma_bf16(c[0], fa, fb);
+        mma_bf16(c[1], fa, fb + 2);
       }
       for (int u = 0; u < 2; ++u)
         for (int i = 0; i < 4; ++i) {
@@ -132,12 +154,17 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
     for (int k = 0; k < 4; ++k) {
       uint32_t fa[4] = {pack_b(p[2 * k][0], p[2 * k][1]), pack_b(p[2 * k][2], p[2 * k][3]),
                         pack_b(p[2 * k + 1][0], p[2 * k + 1][1]), pack_b(p[2 * k + 1][2], p[2 * k + 1][3])};
-      const int k0 = k * 16 + q * 2;
-      for (int d = 0; d < 16; ++d) {
-        int n = warp * 128 + d * 8 + r;
-        uint32_t fb[2] = {(uint32_t)kv[k0][n] | ((uint32_t)kv[k0 + 1][n] << 16),
-                          (uint32_t)kv[k0 + 8][n] | ((uint32_t)kv[k0 + 9][n] << 16)};
+      // Transpose two 16x8 value tiles directly into B fragments. The
+      // eight-element skew makes each eight-row shared load conflict free.
+#pragma unroll
+      for (int d = 0; d < 16; d += 2) {
+        const bf16* src = &kv[k * 16 + lane % 16][warp * 128 + d * 8 + lane / 16 * 8];
+        uint32_t fb[4];
+        asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(fb[0]), "=r"(fb[1]), "=r"(fb[2]), "=r"(fb[3])
+            : "r"(uint32_t(__cvta_generic_to_shared(src))));
         mma_bf16(acc[d], fa, fb);
+        mma_bf16(acc[d + 1], fa, fb + 2);
       }
     }
     __syncthreads();
@@ -157,7 +184,7 @@ __global__ __launch_bounds__(128 * HG) void attn_kernel(AttnArgs a) {
   constexpr int KB = 8 * HD / 32;  // one output group = 8 heads
   for (int i = tid; i < HL * HD / 32; i += nt) {
     float v[32];
-    const bf16* src = &qs[0][0] + i * 32;
+    const bf16* src = qs[i / (HD / 32)] + i % (HD / 32) * 32;
     for (int e = 0; e < 32; ++e) v[e] = b2f(src[e]);
     size_t row = (size_t)(i / KB) * a.m + t;
     a.sa[row * KB + i % KB] = quant32(v, a.a + (row * KB + i % KB) * 32);
@@ -249,41 +276,58 @@ void compress(const CompArgs& c, cudaStream_t s) {
 // ---- index: score every compressed position, keep the best IDX_TOPK ----
 constexpr int SEG = 2048;
 __global__ void index_score_kernel(IndexArgs a) {
-  __shared__ float q[IDX_H][IDX_D];
-  __shared__ bf16 qb[IDX_H][IDX_D];
+  __shared__ bf16 qb[IDX_H][IDX_D + 8];
   const int t = blockIdx.y, tid = threadIdx.x, nt = blockDim.x;
   const SeqTok st = a.st[t];
   const int len = (st.pos + 1) / a.ratio, begin = blockIdx.x * SEG;
   if (begin >= len) return;
   const float2* rt = a.rope + (size_t)st.pos * (RD / 2);
-  for (int i = tid; i < IDX_H * IDX_D; i += nt) q[0][i] = b2f(a.q[(size_t)t * IDX_H * IDX_D + i]);
-  __syncthreads();
-  for (int i = tid; i < IDX_H * RD / 2; i += nt) {
-    int h = i / (RD / 2), p = i % (RD / 2);
-    rope(q[h][IDX_D - RD + 2 * p], q[h][IDX_D - RD + 2 * p + 1], rt[p]);
+  // Two lanes per FP4 scale. Keep the RoPE and round trip in registers.
+  const int h = tid / 8, d = tid % 8 * 16;
+  const bf16* src = a.q + ((size_t)t * IDX_H + h) * IDX_D + d;
+  float x[16], peak = 6.f * 0x1p-126f;
+#pragma unroll
+  for (int i = 0; i < 16; i += 2) {
+    x[i] = b2f(src[i]);
+    x[i + 1] = b2f(src[i + 1]);
+    if (d >= IDX_D - RD) rope(x[i], x[i + 1], rt[(d + i - IDX_D + RD) / 2]);
+    peak = fmaxf(peak, fmaxf(fabsf(x[i]), fabsf(x[i + 1])));
   }
-  __syncthreads();
-  for (int i = tid; i < IDX_H * IDX_D / 32; i += nt) fake_fp4_e8(q[0] + i * 32);
-  __syncthreads();
-  for (int i = tid; i < IDX_H * IDX_D; i += nt) qb[0][i] = f2b(q[0][i]);
+  peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, 1));
+  float scale = fmaxf(0x1p-126f, e8(ceil_exp(peak * (float)(1.0 / 6.0))));
+#pragma unroll
+  for (int i = 0; i < 16; ++i) qb[h][d + i] = f2b(to_e2m1(x[i] / scale) * scale);
   __syncthreads();
   const int lane = tid & 31, r = lane >> 2, c = lane & 3;
   const bf16* keys = a.keys + (size_t)st.seq * a.clen * IDX_D;
   const float* wp = a.wproj + (size_t)t * IDX_H;
   const float ws = 1.f / sqrtf((float)IDX_D) / sqrtf((float)IDX_H);
+  // Each warp reuses a query for every eight-key strip of this segment.
+  // Give both operands the same permutation inside each 16-wide MMA
+  // so each lane can fetch four adjacent BF16 key values in one load.
+  uint32_t fa[8][2][4];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int k0 = k * 16 + c * 4;
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+      const auto* qg = qb + g * 16;
+      fa[k][g][0] = *(const uint32_t*)&qg[r][k0];
+      fa[k][g][1] = *(const uint32_t*)&qg[r + 8][k0];
+      fa[k][g][2] = *(const uint32_t*)&qg[r][k0 + 2];
+      fa[k][g][3] = *(const uint32_t*)&qg[r + 8][k0 + 2];
+    }
+  }
   for (int j = begin + (tid >> 5) * 8; j < min(len, begin + SEG); j += (nt >> 5) * 8) {
     float acc[2][4] = {};
     const bf16* kr = keys + (size_t)min(j + r, len - 1) * IDX_D;
-    for (int k = 0; k < IDX_D; k += 16) {
-      const int k0 = k + c * 2, k1 = k0 + 8;
-      uint32_t fb[2] = {*(const uint32_t*)&kr[k0], *(const uint32_t*)&kr[k1]};
 #pragma unroll
-      for (int g = 0; g < 2; ++g) {
-        const bf16(*qg)[IDX_D] = qb + g * 16;
-        uint32_t fa[4] = {*(const uint32_t*)&qg[r][k0], *(const uint32_t*)&qg[r + 8][k0],
-                          *(const uint32_t*)&qg[r][k1], *(const uint32_t*)&qg[r + 8][k1]};
-        mma_bf16(acc[g], fa, fb);
-      }
+    for (int k = 0; k < 8; ++k) {
+      const int k0 = k * 16 + c * 4;
+      uint2 key = *(const uint2*)&kr[k0];
+      uint32_t fb[2] = {key.x, key.y};
+      mma_bf16(acc[0], fa[k][0], fb);
+      mma_bf16(acc[1], fa[k][1], fb);
     }
     float v[2] = {0, 0};
     for (int g = 0; g < 2; ++g)

@@ -54,7 +54,12 @@ struct Shape {
   explicit Shape(int tp) : tp(tp), hl(HEADS / tp), gl(OGROUPS / tp), il(INTER / tp), vl(VOCAB / tp) {}
 };
 
+void reduce_slice(const float* const* parts, bf16* const* outputs, int rank, int tp, size_t n, cudaStream_t s);
+struct ExpertScratch;
+struct PrefillLt;
 struct Rank {
+  ExpertScratch* experts = nullptr;
+  PrefillLt* lt = nullptr;
   int r = 0, gpu = 0;
   cudaStream_t s = nullptr;
   std::vector<void*> dev, host;
@@ -108,6 +113,17 @@ struct Rank {
     return (T*)p;
   }
 };
+
+void init_experts(Rank&, int m, int il);
+void free_experts(ExpertScratch*);
+void grouped_experts(Rank&, const LayerW&, int m, int il);
+
+#ifdef DS_PREFILL_LT
+void init_lt(Rank&, int max_m);
+void destroy_lt(PrefillLt*);
+bool lt_dense(PrefillLt*, const MMJob&, bool f32, cudaStream_t);
+void lt_bf16(PrefillLt*, const bf16*, int m, int k, const bf16*, int n, float*, bool round, cudaStream_t);
+#endif
 
 // Barrier that gives up when another participant has failed, so one error cannot hang the rest.
 class Gate {

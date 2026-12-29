@@ -202,36 +202,48 @@ void fmm_bf16(const bf16* x, int m, int k, const bf16* w, int n, float* out, boo
 
 // ---- hyper-connections ----
 // mix[t] = pre[4], post[4], comb[4][4]
-__global__ void hc_mix_kernel(const bf16* h, const float* fn, const float* base, const float* scale, float* mix) {
+// Reuse each 24 x 20480 projection weight across four tokens. Each
+// token keeps the same lane reduction and per-lane accumulation order.
+template <int Rows>
+__global__ void hc_mix_kernel(const bf16* h, int rows, const float* fn, const float* base, const float* scale, float* mix) {
   constexpr int K = HC * DIM;
-  __shared__ float raw[MIX], red[8];
-  const bf16* x = h + (size_t)blockIdx.x * K;
+  __shared__ float logits[Rows][MIX], inv[Rows];
+  const int t = blockIdx.x * Rows;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  float acc[3] = {0, 0, 0}, ss = 0;
+  float acc[Rows][3] = {}, ss[Rows] = {};
+#pragma unroll 2
   for (int i = lane; i < K / 4; i += 32) {
-    uint2 u = ((const uint2*)x)[i];
-    float v[4] = {lo_f(u.x), hi_f(u.x), lo_f(u.y), hi_f(u.y)};
-    for (int r = 0; r < 3; ++r) {
-      float4 w = ((const float4*)(fn + (size_t)(warp * 3 + r) * K))[i];
-      acc[r] += v[0] * w.x + v[1] * w.y + v[2] * w.z + v[3] * w.w;
+    float4 w[3];
+    for (int r = 0; r < 3; ++r) w[r] = ((const float4*)(fn + (size_t)(warp * 3 + r) * K))[i];
+#pragma unroll
+    for (int j = 0; j < Rows; ++j) {
+      const bf16* x = h + (size_t)min(t + j, rows - 1) * K;
+      uint2 u = ((const uint2*)x)[i];
+      float v[4] = {lo_f(u.x), hi_f(u.x), lo_f(u.y), hi_f(u.y)};
+      for (int r = 0; r < 3; ++r)
+        acc[j][r] += v[0] * w[r].x + v[1] * w[r].y + v[2] * w[r].z + v[3] * w[r].w;
+      if (warp == 0) ss[j] += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
     }
-    if (warp == 0) ss += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
   }
-  for (int o = 16; o; o >>= 1) {
-    for (int r = 0; r < 3; ++r) acc[r] += __shfl_down_sync(~0u, acc[r], o);
-    ss += __shfl_down_sync(~0u, ss, o);
+#pragma unroll
+  for (int j = 0; j < Rows; ++j) {
+    for (int o = 16; o; o >>= 1) {
+      for (int r = 0; r < 3; ++r) acc[j][r] += __shfl_down_sync(~0u, acc[j][r], o);
+      ss[j] += __shfl_down_sync(~0u, ss[j], o);
+    }
+    if (lane == 0)
+      for (int r = 0; r < 3; ++r) logits[j][warp * 3 + r] = acc[j][r];
+    if (threadIdx.x == 0) inv[j] = rsqrtf(ss[j] / K + NORM_EPS);
   }
-  if (lane == 0)
-    for (int r = 0; r < 3; ++r) raw[warp * 3 + r] = acc[r];
-  if (threadIdx.x == 0) red[0] = rsqrtf(ss / K + NORM_EPS);
   __syncthreads();
-  if (threadIdx.x >= 32) return;
-  float* out = mix + (size_t)blockIdx.x * MIX;
-  if (lane < 4) out[lane] = 1.f / (1.f + expf(-(raw[lane] * red[0] * scale[0] + base[lane]))) + HC_EPS;
-  else if (lane < 8) out[lane] = 2.f / (1.f + expf(-(raw[lane] * red[0] * scale[1] + base[lane])));
+  if (warp >= Rows || t + warp >= rows) return;
+  const float* raw = logits[warp];
+  float* out = mix + (size_t)(t + warp) * MIX;
+  if (lane < 4) out[lane] = 1.f / (1.f + expf(-(raw[lane] * inv[warp] * scale[0] + base[lane]))) + HC_EPS;
+  else if (lane < 8) out[lane] = 2.f / (1.f + expf(-(raw[lane] * inv[warp] * scale[1] + base[lane])));
   // comb: lane = row * 4 + col, over 16 lanes (the upper 16 mirror them)
   int e = lane & 15;
-  float c = raw[8 + e] * red[0] * scale[2] + base[8 + e];
+  float c = raw[8 + e] * inv[warp] * scale[2] + base[8 + e];
   auto rsum = [](float v) { v += __shfl_xor_sync(~0u, v, 1); return v + __shfl_xor_sync(~0u, v, 2); };
   auto csum = [](float v) { v += __shfl_xor_sync(~0u, v, 4); return v + __shfl_xor_sync(~0u, v, 8); };
   float m = fmaxf(c, __shfl_xor_sync(~0u, c, 1));
@@ -246,7 +258,8 @@ __global__ void hc_mix_kernel(const bf16* h, const float* fn, const float* base,
   if (lane < 16) out[8 + e] = c;
 }
 void hc_mix(const bf16* h, int m, const float* fn, const float* base, const float* scale, float* mix, cudaStream_t s) {
-  hc_mix_kernel<<<m, 256, 0, s>>>(h, fn, base, scale, mix);
+  if (m >= 512) hc_mix_kernel<4><<<(m + 3) / 4, 256, 0, s>>>(h, m, fn, base, scale, mix);
+  else hc_mix_kernel<1><<<m, 256, 0, s>>>(h, m, fn, base, scale, mix);
   DS_LAUNCHED();
 }
 
@@ -342,6 +355,40 @@ void all_reduce(const float* const* parts, int tp, bf16* y, size_t n, cudaStream
   DS_LAUNCHED();
 }
 
+// The owner of each slice reads peers in rank order, rounds only once,
+// and broadcasts the same BF16 result to every peer over NVLink.
+struct Outputs {
+  bf16* p[8];
+};
+template <int TP>
+__global__ void reduce_slice_kernel(Parts ps, Outputs ys, size_t start, size_t count) {
+  size_t j = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= count) return;
+  size_t i = start + j;
+  float4 u[TP];
+#pragma unroll
+  for (int r = 0; r < TP; ++r) u[r] = ((const float4*)ps.p[r])[i];
+  float4 v = u[0];
+#pragma unroll
+  for (int r = 1; r < TP; ++r) {
+    v.x += u[r].x; v.y += u[r].y; v.z += u[r].z; v.w += u[r].w;
+  }
+  uint2 result{pack_b(v.x, v.y), pack_b(v.z, v.w)};
+#pragma unroll
+  for (int r = 0; r < TP; ++r) ((uint2*)ys.p[r])[i] = result;
+}
+void reduce_slice(const float* const* parts, bf16* const* outputs, int rank, int tp, size_t n, cudaStream_t s) {
+  Parts ps{};
+  Outputs ys{};
+  for (int i = 0; i < tp; ++i) ps.p[i] = parts[i], ys.p[i] = outputs[i];
+  size_t count = n / (tp * 4);
+  int blocks = (count + 255) / 256;
+  if (tp == 4) reduce_slice_kernel<4><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
+  else if (tp == 2) reduce_slice_kernel<2><<<blocks, 256, 0, s>>>(ps, ys, count * rank, count);
+  else throw std::runtime_error("unsupported reduction group");
+  DS_LAUNCHED();
+}
+
 __global__ void embed_kernel(const bf16* table, const int* tok, bf16* h, float* mix) {
   size_t t = blockIdx.x;
   const uint4* e = (const uint4*)(table + (size_t)tok[t] * DIM);
@@ -379,3 +426,168 @@ void argmax_rows(const float* logits, int m, int n, float* best, int* idx, cudaS
 }
 
 }  // namespace ds
+
+#ifdef DS_PREFILL_LT
+#include "engine.h"
+#include <cublasLt.h>
+#include <map>
+#include <tuple>
+#include <unordered_map>
+
+namespace ds {
+namespace {
+void check_lt(cublasStatus_t status) {
+  if (status != CUBLAS_STATUS_SUCCESS)
+    throw std::runtime_error("cuBLASLt: " + std::to_string(int(status)));
+}
+
+// Keep the input in quant32's lane order. Apply the same permutation within
+// each 32-element weight block once at load time, instead of moving every input.
+__global__ void lt_pack_weights(QW q, uint2* w, uint32_t* sf, int total) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  int lane = i % 32, b = i / 32 % q.kb, rg = i / 32 / q.kb;
+  uint4 v = reinterpret_cast<const uint4*>(q.w)[i];
+  int row = rg * 16 + lane / 4;
+  int j = (row * q.kb + b) * 4 + lane % 4;
+  w[j] = {v.x, v.z};
+  w[j + 8 * q.kb * 4] = {v.y, v.w};
+  if (lane < 16 && !(b & 3)) {
+    row = rg * 16 + lane;
+    int word = ((rg * (pad8(q.kb) / 8) + b / 8) * 16 + lane) * 2 + (b / 4 % 2);
+    sf[((row / 128) * ((q.kb + 3) / 4) + b / 4) * 128 + row % 32 * 4 + row / 32 % 4] =
+        reinterpret_cast<const uint32_t*>(q.s)[word];
+  }
+}
+__global__ void lt_scales(const uint32_t* src, uint32_t* dst, int m, int words, int stride) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= m * words) return;
+  int row = i / words;
+  dst[(row / 128 * words + i % words) * 128 + row % 32 * 4 + row / 32 % 4] =
+      src[row * stride + i % words];
+}
+__global__ void lt_round(float* y, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) y[i] = rb(y[i]);
+}
+struct LtPlan {
+  cublasLtMatrixLayout_t w{}, x{}, y{};
+  cublasLtMatmulDesc_t op{};
+  cublasLtMatmulAlgo_t algo{};
+  bool valid = false;
+  ~LtPlan() {
+    if (op) cublasLtMatmulDescDestroy(op);
+    if (w) cublasLtMatrixLayoutDestroy(w);
+    if (x) cublasLtMatrixLayoutDestroy(x);
+    if (y) cublasLtMatrixLayoutDestroy(y);
+  }
+};
+}  // namespace
+
+struct PrefillLt {
+  cublasLtHandle_t handle{};
+  cublasLtMatmulPreference_t pref{};
+  uint32_t* sf;
+  std::map<std::tuple<int,int,int,int,bool,bool>, LtPlan> plans;
+  std::unordered_map<const void*, std::pair<const void*,const void*>> weights;
+
+  bool gemm(int m, int n, int k, int stride, const void* w, const void* x, void* y,
+            const void* sw, bool f32, cudaStream_t s) {
+    bool mx = sw != nullptr;
+    auto [it, fresh] = plans.try_emplace(std::make_tuple(m,n,k,stride,mx,f32));
+    auto& g = it->second;
+    auto set = [&](cublasLtMatmulDescAttributes_t a, auto v) {
+      check_lt(cublasLtMatmulDescSetAttribute(g.op, a, &v, sizeof(v)));
+    };
+    if (fresh) {
+      auto dt = mx ? CUDA_R_8F_E4M3 : CUDA_R_16BF;
+      check_lt(cublasLtMatrixLayoutCreate(&g.w, dt, k, n, k));
+      check_lt(cublasLtMatrixLayoutCreate(&g.x, dt, k, m, k));
+      check_lt(cublasLtMatrixLayoutCreate(&g.y, f32 ? CUDA_R_32F : CUDA_R_16BF, n, m, stride));
+      check_lt(cublasLtMatmulDescCreate(&g.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+      set(CUBLASLT_MATMUL_DESC_TRANSA, CUBLAS_OP_T);
+      if (mx) {
+        set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+        set(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+        set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sf);
+      }
+    }
+    if (mx) set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sw);
+    if (fresh) {
+      cublasLtMatmulHeuristicResult_t choices[16];
+      int count = 0;
+      check_lt(cublasLtMatmulAlgoGetHeuristic(handle, g.op, g.w, g.x, g.y, g.y, pref, 16, choices, &count));
+      // One accumulation order for every chunk length, including short tails.
+      for (int i = 0; i < count; ++i) {
+        int split = 0;
+        check_lt(cublasLtMatmulAlgoConfigGetAttribute(&choices[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                                      &split, sizeof(split), nullptr));
+        if (split > 1) continue;
+        g.algo = choices[i].algo;
+        g.valid = true;
+        break;
+      }
+    }
+    if (!g.valid) return false;
+    float one = 1, zero = 0;
+    check_lt(cublasLtMatmul(handle, g.op, &one, w, g.w, x, g.x, &zero, y, g.y, y, g.y, &g.algo, nullptr, 0, s));
+    return true;
+  }
+};
+
+void init_lt(Rank& R, int max_m) {
+  auto& lt = *(R.lt = new PrefillLt);
+  check_lt(cublasLtCreate(&lt.handle));
+  check_lt(cublasLtMatmulPreferenceCreate(&lt.pref));
+  lt.sf = R.alloc<uint32_t>(((max_m + 127) / 128) * ENG_K);
+  for (auto& L : R.L) if (L.loaded) {
+    for (QW q : {L.wq_a, L.wkv, L.wq_b, L.wo_a, L.wo_b, L.idx_wq_b, L.eng_wkv, L.sh[0], L.sh[1], L.sh[2]}) {
+      if (!q.w) continue;
+      int n = q.n16 * 16, k = q.kb * 32;
+      auto w = R.alloc<uint2>(size_t(n) * k / 8);
+      const int words = (q.kb + 3) / 4;
+      auto sf = R.alloc<uint32_t>(size_t((n + 127) / 128) * 128 * words);
+      int total = q.n16 * q.kb * 32;
+      lt_pack_weights<<<(total + 255) / 256, 256, 0, R.s>>>(q, w, sf, total);
+      DS_LAUNCHED();
+      int rows = q.w == L.wo_a.w ? OLORA : n;
+      for (int o = 0; o < n; o += rows)
+        lt.weights[q.w + o * k] = {w + o * k / 8, sf + o * words};
+    }
+  }
+  // Resolve the two library kernel families during model initialization.
+  // Otherwise lazy module loading lands on the first request's critical path.
+  for (const auto& L : R.L) if (L.loaded) {
+    CK(cudaMemsetAsync(R.x, 0, size_t(max_m) * DIM * sizeof(bf16), R.s));
+    lt_bf16(&lt, R.x, max_m, DIM, L.gate, EXPERTS, R.glog, false, R.s);
+    CK(cudaMemsetAsync(R.a1, 0, size_t(max_m) * DIM, R.s));
+    CK(cudaMemsetAsync(R.sa1, 127, size_t(max_m) * (DIM / 32), R.s));
+    const QW& q = L.wq_a;
+    lt_dense(&lt, {q.w, q.s, R.a1, R.sa1, nullptr, R.qa, q.n16, q.kb, max_m, QLORA}, false, R.s);
+    CK(cudaStreamSynchronize(R.s));
+    break;
+  }
+}
+void destroy_lt(PrefillLt* lt) {
+  if (!lt) return;
+  if (lt->pref) cublasLtMatmulPreferenceDestroy(lt->pref);
+  if (lt->handle) cublasLtDestroy(lt->handle);
+  delete lt;
+}
+bool lt_dense(PrefillLt* lt, const MMJob& j, bool f32, cudaStream_t s) {
+  auto it = lt->weights.find(j.w);
+  if (it == lt->weights.end()) return false;
+  const int words = (j.kb + 3) / 4;
+  lt_scales<<<(j.slots * words + 255) / 256, 256, 0, s>>>(
+      reinterpret_cast<const uint32_t*>(j.sa), lt->sf, j.slots, words, pad8(j.kb) / 4);
+  DS_LAUNCHED();
+  return lt->gemm(j.slots, j.n16 * 16, j.kb * 32, j.stride, it->second.first, j.a, j.out,
+                  it->second.second, f32, s);
+}
+void lt_bf16(PrefillLt* lt, const bf16* x, int m, int k, const bf16* w, int n, float* out, bool round, cudaStream_t s) {
+  if (!lt->gemm(m, n, k, n, w, x, out, nullptr, true, s)) return fmm_bf16(x, m, k, w, n, out, round, s);
+  if (round) lt_round<<<(m * n + 255) / 256, 256, 0, s>>>(out, m * n);
+  DS_LAUNCHED();
+}
+}  // namespace ds
+#endif

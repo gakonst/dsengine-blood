@@ -92,16 +92,37 @@ void ds_engine::forward(Rank& R, const Batch& b) {
   auto reduce = [&](int layer, int k) {
     const float* parts[8];
     for (int i = 0; i < tp; ++i) parts[i] = ranks[i]->part[k];
-    if (tp > 1) {
-      CK(cudaEventRecord(R.ev[layer * 2 + k], s));
+    auto sync = [&](int event) {
+      CK(cudaEventRecord(R.ev[event], s));
       gate->wait();
       for (int i = 0; i < tp; ++i)
-        if (i != r) CK(cudaStreamWaitEvent(s, ranks[i]->ev[layer * 2 + k], 0));
+        if (i != r) CK(cudaStreamWaitEvent(s, ranks[i]->ev[event], 0));
+    };
+    if (tp > 1) sync(layer * 2 + k);
+    if (m >= 128 && (tp == 4 || tp == 2)) {
+      bf16* outputs[8];
+      for (int i = 0; i < tp; ++i) outputs[i] = ranks[i]->y;
+      reduce_slice(parts, outputs, r, tp, (size_t)m * DIM, s);
+      // No rank can consume its local output until every writer finishes.
+      sync(LAYERS * 2 + layer * 2 + k);
+    } else {
+      all_reduce(parts, tp, R.y, (size_t)m * DIM, s);
     }
-    all_reduce(parts, tp, R.y, (size_t)m * DIM, s);
+  };
+  auto project = [&](bool f32, const MMJob& job, cudaStream_t stream) {
+#ifdef DS_PREFILL_LT
+    if (R.lt && lt_dense(R.lt, job, f32, stream)) return;
+#endif
+    mm_dense(f32, job, stream);
+  };
+  auto bf_project = [&](const bf16* x, int rows, int k, const bf16* w, int n, float* y, bool round, cudaStream_t stream) {
+#ifdef DS_PREFILL_LT
+    if (R.lt) return lt_bf16(R.lt, x, rows, k, w, n, y, round, stream);
+#endif
+    fmm_bf16(x, rows, k, w, n, y, round, stream);
   };
   auto dense = [&](bool f32, const QW& w, const uint8_t* a, const uint8_t* sa, void* out, int stride) {
-    mm_dense(f32, MMJob{w.w, w.s, a, sa, nullptr, out, w.n16, w.kb, m, stride}, s);
+    project(f32, MMJob{w.w, w.s, a, sa, nullptr, out, w.n16, w.kb, m, stride}, s);
   };
 
   static const bool timing = getenv("DS_TIMING") != nullptr;
@@ -148,8 +169,8 @@ void ds_engine::forward(Rank& R, const Batch& b) {
     dense(false, L.wq_b, R.aq, R.saq, R.q, sh.hl * HD);
     lap("q,kv");
     if (L.comp_wkv) {
-      fmm_bf16(R.x, m, DIM, L.comp_wkv, HD, R.ckv, ratio == 1, s);
-      if (ratio == 2) fmm_bf16(R.x, m, DIM, L.comp_wgate, HD, R.cscore, false, s);
+      bf_project(R.x, m, DIM, L.comp_wkv, HD, R.ckv, ratio == 1, s);
+      if (ratio == 2) bf_project(R.x, m, DIM, L.comp_wgate, HD, R.cscore, false, s);
       compress(CompArgs{R.ckv, ratio == 2 ? R.cscore : nullptr, L.comp_norm, L.idx_wk, L.idx_knorm, R.st, rope,
                         R.comp_state[src], R.comp[src], R.keys[src], m, clen[src], ratio}, s);
     }
@@ -161,7 +182,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
         const int vis = b.max_visible[ratio];
         const bool cands = b.max_visible[1] > CAND_BLOCKS * CAND_SIZE;
         dense(false, L.idx_wq_b, R.aq, R.saq, R.iq, IDX_H * IDX_D);
-        fmm_bf16(R.x, m, DIM, L.idx_wproj, IDX_H, R.wproj, true, s);
+        bf_project(R.x, m, DIM, L.idx_wproj, IDX_H, R.wproj, true, s);
         index_topk(IndexArgs{R.iq, R.wproj, R.keys[src], R.st, rope, R.scores, R.cand, R.topk, m, clen[src], ratio,
                              pad8(vis), (clen[3] / CAND_SIZE + 31) / 32,
                              l == CAND_SRC && cands ? 1 : l > CAND_SRC && cands ? 2 : 0}, s);
@@ -187,7 +208,7 @@ void ds_engine::forward(Rank& R, const Batch& b) {
       for (int g = 0; g < sh.gl; ++g)
         j[g] = {L.wo_a.w + (size_t)g * OLORA * kb * 32, L.wo_a.s + (size_t)g * OLORA * kb, R.ao + (size_t)g * m * kb * 32,
                 R.sao + (size_t)g * m * kb, nullptr, R.o1 + g * OLORA, n16, kb, m, sh.gl * OLORA};
-      for (int g = 0; g < sh.gl; ++g) mm_dense(false, j[g], s);
+      for (int g = 0; g < sh.gl; ++g) project(false, j[g], s);
     }
     dump(R, "o1" + std::to_string(l), R.o1, (size_t)m * sh.gl * OLORA * 2);
     quant_rows(R.o1, m, sh.gl * OLORA, R.a2, R.sa2, s);
@@ -205,56 +226,62 @@ void ds_engine::forward(Rank& R, const Batch& b) {
     hc_pre_norm(R.h, mixA, MIX, m, L.ffn_norm, R.x, R.a1, R.sa1, s);
     lap("hc_pre");
     pre = mixF;
-    fmm_bf16(R.x, m, DIM, L.gate, EXPERTS, R.glog, false, s);
+    bf_project(R.x, m, DIM, L.gate, EXPERTS, R.glog, false, s);
     gate_topk(R.glog, L.gate_bias, L.gate_bias_other, R.tok, m, R.ridx, R.rwt, s);
-    CK(cudaMemcpyAsync(R.p_ridx, R.ridx, (size_t)m * TOPK * sizeof(int), cudaMemcpyDeviceToHost, s));
-    CK(cudaStreamSynchronize(s));
-
     lap("gate");
-    // Group tokens by expert; each expert's slots start on a multiple of 8.
-    const int il = sh.il, ikb = il / 32;
-    int cnt[EXPERTS] = {}, start[EXPERTS + 1];
-    for (int i = 0; i < m * TOPK; ++i) ++cnt[R.p_ridx[i]];
-    start[0] = 0;
-    for (int e = 0; e < EXPERTS; ++e) start[e + 1] = start[e] + pad8(cnt[e]);
-    const int slots = start[EXPERTS];
-    std::fill(R.p_col, R.p_col + slots, -1);
-    std::fill(R.p_wsel, R.p_wsel + slots, -1);
-    int at[EXPERTS];
-    std::copy(start, start + EXPERTS, at);
-    for (int t = 0; t < m; ++t) {
-      int* ts = R.p_tokslot + t * TOPK;
-      for (int k = 0; k < TOPK; ++k) {
-        int e = R.p_ridx[t * TOPK + k], sl = at[e]++;
-        R.p_col[sl] = t;
-        R.p_wsel[sl] = t * TOPK + k;
-        ts[k] = sl;
+    const int il = sh.il;
+    if (R.experts) {
+      grouped_experts(R, L, m, il);
+      lap("experts");
+    } else {
+      CK(cudaMemcpyAsync(R.p_ridx, R.ridx, (size_t)m * TOPK * sizeof(int), cudaMemcpyDeviceToHost, s));
+      CK(cudaStreamSynchronize(s));
+
+      // Group tokens by expert; each expert's slots start on a multiple of 8.
+      const int ikb = il / 32;
+      int cnt[EXPERTS] = {}, start[EXPERTS + 1];
+      for (int i = 0; i < m * TOPK; ++i) ++cnt[R.p_ridx[i]];
+      start[0] = 0;
+      for (int e = 0; e < EXPERTS; ++e) start[e + 1] = start[e] + pad8(cnt[e]);
+      const int slots = start[EXPERTS];
+      std::fill(R.p_col, R.p_col + slots, -1);
+      std::fill(R.p_wsel, R.p_wsel + slots, -1);
+      int at[EXPERTS];
+      std::copy(start, start + EXPERTS, at);
+      for (int t = 0; t < m; ++t) {
+        int* ts = R.p_tokslot + t * TOPK;
+        for (int k = 0; k < TOPK; ++k) {
+          int e = R.p_ridx[t * TOPK + k], sl = at[e]++;
+          R.p_col[sl] = t;
+          R.p_wsel[sl] = t * TOPK + k;
+          ts[k] = sl;
+        }
+        std::sort(ts, ts + TOPK);
       }
-      std::sort(ts, ts + TOPK);
-    }
-    CK(cudaMemcpyAsync(R.col, R.p_col, slots * sizeof(int), cudaMemcpyHostToDevice, s));
-    CK(cudaMemcpyAsync(R.wsel, R.p_wsel, slots * sizeof(int), cudaMemcpyHostToDevice, s));
-    CK(cudaMemcpyAsync(R.tokslot, R.p_tokslot, (size_t)m * TOPK * sizeof(int), cudaMemcpyHostToDevice, s));
-    MMJob up[2 * EXPERTS], down[EXPERTS];
-    int ne = 0;
-    for (int e = 0; e < EXPERTS; ++e) {
-      if (!cnt[e]) continue;
-      const int s0 = start[e], n = pad8(cnt[e]);
-      for (int i = 0; i < 2; ++i) {
-        const int w = i * 2;
-        up[ne * 2 + i] = {L.ex[w].w + e * L.ex_w[w], L.ex[w].s + e * L.ex_s[w], R.a1, R.sa1, R.col + s0,
-                          (i ? R.u : R.g) + (size_t)s0 * il, L.ex[w].n16, L.ex[w].kb, n, il};
+      CK(cudaMemcpyAsync(R.col, R.p_col, slots * sizeof(int), cudaMemcpyHostToDevice, s));
+      CK(cudaMemcpyAsync(R.wsel, R.p_wsel, slots * sizeof(int), cudaMemcpyHostToDevice, s));
+      CK(cudaMemcpyAsync(R.tokslot, R.p_tokslot, (size_t)m * TOPK * sizeof(int), cudaMemcpyHostToDevice, s));
+      MMJob up[2 * EXPERTS], down[EXPERTS];
+      int ne = 0;
+      for (int e = 0; e < EXPERTS; ++e) {
+        if (!cnt[e]) continue;
+        const int s0 = start[e], n = pad8(cnt[e]);
+        for (int i = 0; i < 2; ++i) {
+          const int w = i * 2;
+          up[ne * 2 + i] = {L.ex[w].w + e * L.ex_w[w], L.ex[w].s + e * L.ex_s[w], R.a1, R.sa1, R.col + s0,
+                            (i ? R.u : R.g) + (size_t)s0 * il, L.ex[w].n16, L.ex[w].kb, n, il};
+        }
+        down[ne++] = {L.ex[1].w + e * L.ex_w[1], L.ex[1].s + e * L.ex_s[1], R.ae + (size_t)s0 * il,
+                      R.sae + (size_t)s0 * pad8(ikb), nullptr, R.ex + (size_t)s0 * DIM, L.ex[1].n16, L.ex[1].kb, n, DIM};
       }
-      down[ne++] = {L.ex[1].w + e * L.ex_w[1], L.ex[1].s + e * L.ex_s[1], R.ae + (size_t)s0 * il,
-                    R.sae + (size_t)s0 * pad8(ikb), nullptr, R.ex + (size_t)s0 * DIM, L.ex[1].n16, L.ex[1].kb, n, DIM};
+      lap("group");
+      mm_run(true, false, up, ne * 2, R.jobs, R.offs, R.p_jobs, R.p_offs, s);
+      swiglu_quant(R.g, R.u, R.rwt, R.wsel, slots, il, R.ae, R.sae, s);
+      lap("experts in");
+      mm_run(true, true, down, ne, R.jobs + 2 * EXPERTS, R.offs + 2 * EXPERTS, R.p_jobs + 2 * EXPERTS,
+             R.p_offs + 2 * EXPERTS, s);
+      lap("experts out");
     }
-    lap("group");
-    mm_run(true, false, up, ne * 2, R.jobs, R.offs, R.p_jobs, R.p_offs, s);
-    swiglu_quant(R.g, R.u, R.rwt, R.wsel, slots, il, R.ae, R.sae, s);
-    lap("experts in");
-    mm_run(true, true, down, ne, R.jobs + 2 * EXPERTS, R.offs + 2 * EXPERTS, R.p_jobs + 2 * EXPERTS,
-           R.p_offs + 2 * EXPERTS, s);
-    lap("experts out");
     dense(false, L.sh[0], R.a1, R.sa1, R.g, il);
     dense(false, L.sh[2], R.a1, R.sa1, R.u, il);
     swiglu_quant(R.g, R.u, nullptr, nullptr, m, il, R.ae, R.sae, s);
@@ -515,7 +542,11 @@ void ds_engine::alloc_buffers(Rank& R) {
   R.p_jobs = R.pin<MMJob>(3 * EXPERTS), R.p_offs = R.pin<int>(3 * EXPERTS);
   R.p_best_v = R.pin<float>(max_out), R.p_best_i = R.pin<int>(max_out);
   R.p_logits = R.pin<float>((size_t)max_out * sh.vl);
-  R.ev.resize(LAYERS * 2);
+#ifdef DS_PREFILL_LT
+  if (!getenv("DS_NO_LT")) init_lt(R, max_m);
+#endif
+  init_experts(R, max_m, sh.il);
+  R.ev.resize(LAYERS * 4);
   for (auto& e : R.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
 }
 
@@ -590,6 +621,10 @@ ds_engine::~ds_engine() {
   for (auto& R : ranks) {
     if (cudaSetDevice(R->gpu) != cudaSuccess) continue;
     if (R->s) cudaStreamSynchronize(R->s);
+#ifdef DS_PREFILL_LT
+    destroy_lt(R->lt);
+#endif
+    free_experts(R->experts);
     for (auto e : R->ev) cudaEventDestroy(e);
     for (void* p : R->dev) cudaFree(p);
     for (void* p : R->host) cudaFreeHost(p);
