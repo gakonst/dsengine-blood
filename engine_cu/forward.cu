@@ -230,6 +230,13 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     project(f32, MMJob{w.w, w.s, a, sa, nullptr, out, w.n16, w.kb, m, stride}, s);
   };
 
+  auto pair = [&](const QW& w, int n, bf16* out) {
+#ifdef DS_PREFILL_LT
+    return R.lt && lt_dense(R.lt, {w.w, w.s, R.a1, R.sa1, nullptr, out, n / 16, w.kb, m, n}, false, s);
+#else
+    return false;
+#endif
+  };
   static const bool timing = getenv("DS_TIMING") != nullptr;
   Laps lap(timing && r == 0, s);
   float *pre = R.mix[1], *mixA = R.mix[0], *mixF = R.mix[1];
@@ -267,10 +274,14 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
     lap("hc_mix");
     hc_pre_norm(R.h, pre, MIX, m, L.attn_norm, R.x, R.a1, R.sa1, s);
     lap("hc_pre");
-    dense(false, L.wq_a, R.a1, R.sa1, R.qa, QLORA);
-    dense(false, L.wkv, R.a1, R.sa1, R.kvr, HD);
-    norm_quant(R.qa, m, QLORA, L.q_norm, nullptr, R.aq, R.saq, s);
-    kv_post(R.kvr, L.kv_norm, R.st, m, RopeTab{rope}, b.draft ? R.kvr : R.win[l], b.draft ? 0 : ring, s);
+    const bool qkv = !getenv("DS_DUMP") && pair(L.wq_a, QLORA + HD, R.qa);
+    if (!qkv) {
+      dense(false, L.wq_a, R.a1, R.sa1, R.qa, QLORA);
+      dense(false, L.wkv, R.a1, R.sa1, R.kvr, HD);
+    }
+    norm_quant(R.qa, m, QLORA, L.q_norm, nullptr, R.aq, R.saq, s, qkv ? QLORA + HD : QLORA);
+    kv_post(qkv ? R.qa + QLORA : R.kvr, L.kv_norm, R.st, m, RopeTab{rope},
+            b.draft ? R.kvr : R.win[l], b.draft ? 0 : ring, s, qkv ? QLORA + HD : HD);
     dense(false, L.wq_b, R.aq, R.saq, R.q, sh.hl * HD);
     lap("q,kv");
     if (L.comp_wkv) {
@@ -393,9 +404,14 @@ void ds_engine::forward_body(Rank& R, const Batch& b, int m, int visible) {
              R.p_offs + 2 * EXPERTS, s);
       lap("experts out");
     }
-    dense(false, L.sh[0], R.a1, R.sa1, R.g, sh.il);
-    dense(false, L.sh[2], R.a1, R.sa1, R.u, sh.il);
-    swiglu_quant(R.g, R.u, nullptr, nullptr, m, sh.il, R.ae, R.sae, s);
+    const int up = (sh.il + 127) & ~127;
+    const bool paired = pair(L.sh[0], up + sh.il, R.g);
+    if (!paired) {
+      dense(false, L.sh[0], R.a1, R.sa1, R.g, sh.il);
+      dense(false, L.sh[2], R.a1, R.sa1, R.u, sh.il);
+    }
+    swiglu_quant(R.g, paired ? R.g + up : R.u, nullptr, nullptr, m, sh.il, R.ae, R.sae, s,
+                  paired ? up + sh.il : sh.il);
     dense(true, L.sh[1], R.ae, R.sae, R.shout, DIM);
     moe_sum(R.ex, R.tokslot, R.shout, m, R.part[1], s);
     lap("shared,sum");
@@ -658,7 +674,7 @@ void ds_engine::alloc_buffers(Rank& R) {
   R.tok = R.alloc<int>(m), R.st = R.alloc<SeqTok>(m);
   R.h = R.alloc<bf16>(m * HC * DIM), R.x = R.alloc<bf16>(m * DIM), R.y = R.alloc<bf16>(m * DIM);
   R.a1 = R.alloc<uint8_t>(m * DIM), R.sa1 = R.alloc<uint8_t>(m * DIM / 32);
-  R.qa = R.alloc<bf16>(m * QLORA), R.kvr = R.alloc<bf16>(m * HD);
+  R.qa = R.alloc<bf16>(m * (QLORA + HD)), R.kvr = R.alloc<bf16>(m * HD);
   R.aq = R.alloc<uint8_t>(m * QLORA), R.saq = R.alloc<uint8_t>(m * QLORA / 32);
   R.q = R.alloc<bf16>(m * sh.hl * HD);
   R.ao = R.alloc<uint8_t>(m * sh.hl * HD), R.sao = R.alloc<uint8_t>(m * sh.hl * HD / 32);
@@ -769,7 +785,7 @@ void ds_engine::create(const ds_engine_config& c) {
     CK(cudaStreamCreateWithFlags(&R.s, cudaStreamNonBlocking));
   });
   load_weights();
-  each_rank([&](Rank& R) { alloc_buffers(R), alloc_ckpt(R); });
+  each_rank([&](Rank& R) { alloc_buffers(R), alloc_ckpt(R), init_stream(R); });
   if (sh.tp > 1 && !getenv("DS_NO_FUSED")) {
     each_rank([&](Rank& R) { setup_fused(R); });
     fused = true;

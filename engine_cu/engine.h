@@ -132,6 +132,7 @@ struct Rank {
   }
 };
 
+void init_stream(Rank&);
 void init_experts(Rank&, int m, int il);
 void free_experts(ExpertScratch*);
 void grouped_experts(Rank&, const LayerW&, int m, int il);

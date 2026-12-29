@@ -282,7 +282,12 @@ DEV void norm_store(float* buf, float* red, int k, float ss, const bf16* w, bf16
   if (x)
     for (int i = threadIdx.x; i < k; i += blockDim.x) x[i] = f2b(buf[i]);
   if (a)
-    for (int b = threadIdx.x; b < k / 32; b += blockDim.x) sa[b] = quant32(buf + b * 32, a + b * 32);
+    for (int i = threadIdx.x; i < k / 8; i += blockDim.x) {
+      const int b = i / 4, lane = i % 4;
+      float v[8];
+      for (int j = 0; j < 8; ++j) v[j] = buf[b * 32 + lane * 4 + j % 4 + j / 4 * 16];
+      quant_lane(v, lane, a + b * 32, sa + b);
+    }
 }
 
 __global__ void hc_pre_norm_kernel(const bf16* h, const float* pre, int stride, const bf16* w, bf16* x, uint8_t* a,
@@ -307,12 +312,12 @@ void hc_pre_norm(const bf16* h, const float* pre, int stride, int m, const bf16*
   DS_LAUNCHED();
 }
 
-__global__ void norm_quant_kernel(const bf16* in, int k, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa) {
+__global__ void norm_quant_kernel(const bf16* in, int stride, int k, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa) {
   extern __shared__ float buf[];
   const size_t t = blockIdx.x;
   float ss = 0;
   for (int i = threadIdx.x; i < k; i += blockDim.x) {
-    float v = b2f(in[t * k + i]);
+    float v = b2f(in[t * stride + i]);
     buf[8 + i] = v;
     ss += v * v;
   }
@@ -320,8 +325,8 @@ __global__ void norm_quant_kernel(const bf16* in, int k, const bf16* w, bf16* x,
   norm_store(buf + 8, buf, k, ss, w, x ? x + t * k : nullptr, a ? a + t * k : nullptr,
              sa ? sa + t * pad8(k / 32) : nullptr);
 }
-void norm_quant(const bf16* in, int m, int k, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa, cudaStream_t s) {
-  norm_quant_kernel<<<m, 256, (k + 8) * sizeof(float), s>>>(in, k, w, x, a, sa);
+void norm_quant(const bf16* in, int m, int k, const bf16* w, bf16* x, uint8_t* a, uint8_t* sa, cudaStream_t s, int stride) {
+  norm_quant_kernel<<<m, 256, (k + 8) * sizeof(float), s>>>(in, stride ? stride : k, k, w, x, a, sa);
   DS_LAUNCHED();
 }
 
@@ -555,7 +560,29 @@ void init_lt(Rank& R, int max_m) {
   check_lt(cublasLtMatmulPreferenceCreate(&lt.pref));
   lt.sf = R.alloc<uint32_t>(((max_m + 127) / 128) * (R.main_proj.w ? MTP * DIM : ENG_K));
   for (auto& L : R.L) if (L.loaded) {
-    for (QW q : {L.wq_a, L.wkv, L.wq_b, L.wo_a, L.wo_b, L.idx_wq_b, L.eng_wkv, L.sh[0], L.sh[1], L.sh[2],
+    // Place paired projections next to each other. Keep the individual
+    // pointers for the fallback and DSpark seed projection.
+    auto pair = [&](QW a, QW b) {
+      int offset = (a.n16 * 16 + 127) & ~127;
+      int rows = offset + ((b.n16 * 16 + 127) & ~127);
+      int k = a.kb * 32, words = (a.kb + 3) / 4;
+      auto w = R.alloc<uint2>(size_t(rows) * k / 8);
+      auto sf = R.alloc<uint32_t>(size_t(rows) * words);
+      if (offset != a.n16 * 16) {
+        CK(cudaMemsetAsync(w, 0, size_t(rows) * k, R.s));
+        CK(cudaMemsetAsync(sf, 127, size_t(rows) * words * 4, R.s));
+      }
+      for (QW q : {a, b}) {
+        int o = q.w == a.w ? 0 : offset;
+        int total = q.n16 * q.kb * 32;
+        lt_pack_weights<<<(total + 255) / 256, 256, 0, R.s>>>(q, w + o * k / 8, sf + o * words, total);
+        DS_LAUNCHED();
+        lt.weights[q.w] = {w + o * k / 8, sf + o * words};
+      }
+    };
+    pair(L.wq_a, L.wkv);
+    pair(L.sh[0], L.sh[2]);
+    for (QW q : {L.wq_b, L.wo_a, L.wo_b, L.idx_wq_b, L.eng_wkv, L.sh[1],
                  &L == R.L ? R.main_proj : QW{}}) {
       if (!q.w) continue;
       int n = q.n16 * 16, k = q.kb * 32;

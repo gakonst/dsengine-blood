@@ -5,14 +5,14 @@
 namespace ds {
 
 // ---- sliding-window KV: norm, RoPE, FP8 round trip, ring write ----
-__global__ void kv_post_kernel(const bf16* kv, const bf16* w, const SeqTok* st, const float2* rt, bf16* win, int ring) {
+__global__ void kv_post_kernel(const bf16* kv, const bf16* w, const SeqTok* st, const float2* rt, bf16* win, int ring, int stride) {
   __shared__ float buf[HD], red[8];
   const int t = blockIdx.x;
   const SeqTok q = st[t];
   if (q.offset < 0) return;
   float ss = 0;
   for (int i = threadIdx.x; i < HD; i += blockDim.x) {
-    float v = b2f(kv[(size_t)t * HD + i]);
+    float v = b2f(kv[(size_t)t * stride + i]);
     buf[i] = v;
     ss += v * v;
   }
@@ -30,8 +30,8 @@ __global__ void kv_post_kernel(const bf16* kv, const bf16* w, const SeqTok* st, 
   bf16* out = win + (ring ? (size_t)q.seq * ring + q.pos % ring : size_t(t)) * HD;
   for (int i = threadIdx.x; i < HD; i += blockDim.x) out[i] = f2b(buf[i]);
 }
-void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt, bf16* win, int ring, cudaStream_t s) {
-  kv_post_kernel<<<m, 256, 0, s>>>(kv, w, st, rt.t, win, ring);
+void kv_post(const bf16* kv, const bf16* w, const SeqTok* st, int m, RopeTab rt, bf16* win, int ring, cudaStream_t s, int stride) {
+  kv_post_kernel<<<m, 256, 0, s>>>(kv, w, st, rt.t, win, ring, stride);
   DS_LAUNCHED();
 }
 
