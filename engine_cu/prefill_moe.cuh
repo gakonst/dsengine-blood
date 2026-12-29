@@ -7,7 +7,7 @@
 #include "route_plan.cuh"
 
 namespace kx {
-constexpr int kMoeThreads = 320, kMaxGroups = 512, kMaxStages = 11;
+constexpr int kMoeThreads = 320, kMaxGroups = EXPERTS, kMaxStages = 11;
 
 // ---- tile shapes
 DS_HD constexpr int atoms_of(int N) { return (N + 127) / 128; }
@@ -30,7 +30,6 @@ template <int N> struct MoeSmem {
 static_assert(MoeSmem<16>::bytes() <= kMaxDynSmem && MoeSmem<64>::bytes() <= kMaxDynSmem, "shared memory");
 static_assert(MoeSmem<128>::bytes() <= kMaxDynSmem && MoeSmem<192>::bytes() <= kMaxDynSmem, "shared memory");
 
-
 struct Phase {
   TensorMap b_map;
   const uint8_t* b_sf;
@@ -46,21 +45,21 @@ struct MoeArgs {
   uint8_t *xr, *xr_sf, *h, *h_sf;
   float *row_w, *d2;
   int* tokslot;
-  int T, H, I, k, E, G, base, N;
+  int T, N;
 };
 // ---- tiles
-// Every thread of the block takes part. Groups: the local experts, then the shared expert holding every token.
+// Every thread of the block takes part. The shared expert uses a separate dense projection.
 DS_D void build_tiles(const MoeArgs& a, Tiles* t) {
-  const int id = tid(), n = nthreads(), each = div_up(a.G + 1, n), lo = id * each, first = a.plan.expert_off[a.base];
-  for (int g = lo; g < lo + each && g <= a.G; ++g)
-    t->off[g] = g <= a.E ? a.plan.expert_off[a.base + g] - first : a.plan.expert_off[a.base + a.E] - first + a.T;
+  const int id = tid(), n = nthreads(), each = div_up(EXPERTS + 1, n), lo = id * each;
+  for (int g = lo; g < lo + each && g <= EXPERTS; ++g)
+    t->off[g] = a.plan.expert_off[g];
   sync_cta();
   int mine = 0, all;
-  for (int g = lo; g < lo + each && g < a.G; ++g) mine += div_up(t->off[g + 1] - t->off[g], a.N);
+  for (int g = lo; g < lo + each && g < EXPERTS; ++g) mine += div_up(t->off[g + 1] - t->off[g], a.N);
   int at = scan_excl(mine, t->tot, &all);
-  for (int g = lo; g < lo + each && g <= a.G; ++g) {
+  for (int g = lo; g < lo + each && g <= EXPERTS; ++g) {
     t->mb[g] = at;
-    if (g < a.G) at += div_up(t->off[g + 1] - t->off[g], a.N);
+    if (g < EXPERTS) at += div_up(t->off[g + 1] - t->off[g], a.N);
   }
   sync_cta();
 }
@@ -85,23 +84,22 @@ DS_HD int64_t scale_at(int mb, int n, int kb, int kblocks128, int atoms) {
   return ((int64_t(mb) * kblocks128 + kb / 4) * atoms + n / 128) * 512 + tc::sf_atom_word(r) + kb % 4;
 }
 
-
 // Compact rows may land in any order within an expert. Inverse slots are
 // sorted by expert, so the final sum is independent of the route order.
 __global__ void scatter_kernel(const __grid_constant__ MoeArgs a) {
   Tiles* t = reinterpret_cast<Tiles*>(smem_base());
   build_tiles(a, t);
-  const int id = tid(), c = id * 8, kb = c / 32, atoms = atoms_of(a.N), K128 = a.H / 128;
+  const int id = tid(), c = id * 8, kb = c / 32, atoms = atoms_of(a.N), K128 = DIM / 128;
   for (int tok = cta_id(); tok < a.T; tok += num_ctas()) {
-    const uint32_t* p = reinterpret_cast<const uint32_t*>(a.x8 + int64_t(tok) * a.H + kb * 32);
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(a.x8 + int64_t(tok) * DIM + kb * 32);
     const int off = (id % 4) / 2 + (id % 2) * 4;
     const uint2 q = {p[off], p[off + 2]};
-    const uint8_t code = a.x8_sf[tok * (a.H / 32) + kb];
+    const uint8_t code = a.x8_sf[tok * (DIM / 32) + kb];
     int sorted[TOPK];
 #pragma unroll
     for (int j = 0; j < TOPK; ++j) {
       const int g = a.ids[tok * TOPK + j], row = route_row(a.plan, tok, j, g);
-      *reinterpret_cast<uint2*>(a.xr + int64_t(row) * a.H + c) = q;
+      *reinterpret_cast<uint2*>(a.xr + int64_t(row) * DIM + c) = q;
       const int n = row - t->off[g];
       if (id % 4 == 0) a.xr_sf[scale_at(t->mb[g] + n / a.N, n % a.N, kb, K128, atoms)] = code;
       if (id == 0) {
@@ -136,7 +134,7 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
   build_tiles(a, &s->tiles);
   tc::fence_after();
   const uint32_t tb = s->tmem, sfa = tb + 2 * N, sfb = sfa + 4;
-  const int64_t total = int64_t(s->tiles.mb[a.G]) * p.tiles_m;
+  const int64_t total = int64_t(s->tiles.mb[EXPERTS]) * p.tiles_m;
   const int64_t t0 = share(total, cta_id(), num_ctas()), t1 = share(total, cta_id() + 1, num_ctas());
 
   if (warp == 8) {
@@ -145,7 +143,7 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
     if (lane == 0) {
       int64_t n = 0;
       for (int64_t i = t0; i < t1; ++i) {
-        const Tile t = tile_at(&s->tiles, a.G, N, p.tiles_m, i);
+        const Tile t = tile_at(&s->tiles, EXPERTS, N, p.tiles_m, i);
         for (int kk = 0; kk < nk; ++kk, ++n) {
           const int st = int(n % S);
           uint8_t* q = sm + st * kStage;
@@ -157,10 +155,10 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
       }
     }
   } else if (warp == 9) {
-    // ---- MMA issuer, whole warp converged
+    // Issue each MMA once; only lane zero owns the instruction stream.
     int64_t n = 0;
     for (int64_t i = t0; i < t1; ++i) {
-      const Tile t = tile_at(&s->tiles, a.G, N, p.tiles_m, i);
+      const Tile t = tile_at(&s->tiles, EXPERTS, N, p.tiles_m, i);
       const int k2 = int(i - t0), acc = k2 & 1, cols = div_up(t.rows, 16) * 16;
 
       if (k2 >= 2) { bar_wait(&s->tempty[acc], uint32_t(k2 / 2 - 1)); }
@@ -172,13 +170,11 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
         if (lane == 0) {  // issued in order with the MMAs, so the previous stage has already read its scales
           sf_to_tmem(sfa, q + kSa);
           for (int x = 0; x < kAtoms; ++x) sf_to_tmem(sfb + uint32_t(4 * x), q + kSb + x * 512);
-        }
-        __syncwarp();
-        if (lane == 0) for (int c = 0; c < 4; ++c)
-          mma_mxf8(tb + uint32_t(acc * N), tc::smem_desc(smem_u32(q) + uint32_t(c * 32), 0, 1024, tc::kSw128),
+          for (int c = 0; c < 4; ++c)
+            mma_mxf8(tb + uint32_t(acc * N), tc::smem_desc(smem_u32(q) + uint32_t(c * 32), 0, 1024, tc::kSw128),
                   tc::smem_desc(smem_u32(q + kB) + uint32_t(c * 32), 0, 1024, tc::kSw128), tc::idesc_scaled(tc::kMxE4M3, 128, cols, c), sfa, sfb, (kk | c) != 0);
-        __syncwarp();
-        if (lane == 0) commit(&s->empty[st]);
+          commit(&s->empty[st]);
+        }
       }
       if (lane == 0) commit(&s->tfull[acc]);
     }
@@ -189,32 +185,39 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
     const int r = id - kEpi;
     int64_t n = 0;
     for (int64_t i = t0; i < t1; ++i) {
-      const Tile t = tile_at(&s->tiles, a.G, N, p.tiles_m, i);
+      const Tile t = tile_at(&s->tiles, EXPERTS, N, p.tiles_m, i);
       const QW w = p.w[PHASE == 0 ? r / 64 : 0];
       const int row = t.g * w.n16 * 16 + (PHASE == 0 ? t.m * 64 + r % 64 : t.m * 128 + r);
       const int rg = row / 16;
       const uint2* wp = reinterpret_cast<const uint2*>(w.w) + (rg & ~1) * w.kb * 32 + lane;
       const uint32_t* sp = reinterpret_cast<const uint32_t*>(w.s) + rg * pad8(w.kb) * 4 + row % 16 * 2;
-      for (int kk = 0; kk < nk; ++kk, ++n) {
-        uint2 packed[8];
+      struct Fragment { uint2 data[8]; uint32_t scale; };
+      auto load = [&](int kk) {
+        Fragment f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           int b = kk * 4 + j % 4;
-          packed[j] = b < w.kb ? wp[((j / 4) * w.kb + b) * 32] : uint2{};
+          f.data[j] = (PHASE == 0 || b < w.kb) ? wp[((j / 4) * w.kb + b) * 32] : uint2{};
         }
-        const uint32_t sf = sp[(kk / 2) * 32 + kk % 2];
+        f.scale = sp[(kk / 2) * 32 + kk % 2];
+        return f;
+      };
+      Fragment next = load(0);
+      for (int kk = 0; kk < nk; ++kk, ++n) {
+        Fragment frag = next;
+        if (kk + 1 < nk) next = load(kk + 1);
         const int st = int(n % S);
         uint8_t* q = sm + st * kStage;
         if (n >= S) bar_wait(&s->empty[st], uint32_t(n / S - 1));
-        *reinterpret_cast<uint32_t*>(q + kSa + tc::sf_atom_word(r)) = sf;
+        *reinterpret_cast<uint32_t*>(q + kSa + tc::sf_atom_word(r)) = frag.scale;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           const int rr = (warp - 4) * 32 + (j / 4) * 16 + lane / 4;
           const int base = tc::swz128(rr * 128 + j % 4 * 32 + lane % 4 * 4);
-          *reinterpret_cast<uint32_t*>(q + base) = fp4_to_fp8(packed[j].x);
-          *reinterpret_cast<uint32_t*>(q + base + 1024) = fp4_to_fp8(packed[j].x >> 16);
-          *reinterpret_cast<uint32_t*>(q + (base ^ 16)) = fp4_to_fp8(packed[j].y);
-          *reinterpret_cast<uint32_t*>(q + (base ^ 16) + 1024) = fp4_to_fp8(packed[j].y >> 16);
+          *reinterpret_cast<uint32_t*>(q + base) = fp4_to_fp8(frag.data[j].x);
+          *reinterpret_cast<uint32_t*>(q + base + 1024) = fp4_to_fp8(frag.data[j].x >> 16);
+          *reinterpret_cast<uint32_t*>(q + (base ^ 16)) = fp4_to_fp8(frag.data[j].y);
+          *reinterpret_cast<uint32_t*>(q + (base ^ 16) + 1024) = fp4_to_fp8(frag.data[j].y >> 16);
         }
         fence_async();
         __syncwarp();
@@ -226,7 +229,7 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
     const uint32_t my = uint32_t(warp * 32) << 16;
     int flip = 0;
     for (int64_t i = t0; i < t1; ++i) {
-      const Tile t = tile_at(&s->tiles, a.G, N, p.tiles_m, i);
+      const Tile t = tile_at(&s->tiles, EXPERTS, N, p.tiles_m, i);
       const int k2 = int(i - t0), acc = k2 & 1;
       bar_wait(&s->tfull[acc], uint32_t(k2 / 2));
       __syncwarp();
@@ -236,7 +239,7 @@ __global__ void __launch_bounds__(kMoeThreads, 1) moe_gemm_kernel(const __grid_c
         tmem_ld16(my + tb + uint32_t(acc * N + c), v);
         if (PHASE == 1) {
           for (int n = 0; n < 16; ++n)
-            if (c + n < t.rows) a.d2[int64_t(t.row + c + n) * a.H + t.m * 128 + id] = v[n];
+            if (c + n < t.rows) a.d2[int64_t(t.row + c + n) * DIM + t.m * 128 + id] = v[n];
           continue;
         }
         // Lanes 0-63 hold w1 . x (the gate), lanes 64-127 w3 . x (the value) for the same 64 columns of h. Each half
@@ -306,7 +309,7 @@ template <int N> void run_grouped(Rank& R, const LayerW& L, int m, int il) {
   using namespace kx;
   auto& b = *R.experts;
   MoeArgs a{};
-  a.T = m; a.H = DIM; a.I = il; a.k = TOPK; a.E = a.G = EXPERTS; a.N = N;
+  a.T = m; a.N = N;
   a.ids = R.ridx; a.w = R.rwt; a.x8 = R.a1; a.x8_sf = R.sa1;
   a.xr = b.xr; a.xr_sf = b.xr_sf; a.h = b.h; a.h_sf = b.h_sf;
   a.row_w = b.row_w; a.tokslot = R.tokslot; a.d2 = R.ex;
