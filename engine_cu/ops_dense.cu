@@ -455,7 +455,7 @@ __global__ void lt_pack_weights(QW q, uint2* w, uint32_t* sf, int total) {
   if (lane < 16 && !(b & 3)) {
     row = rg * 16 + lane;
     int word = ((rg * (pad8(q.kb) / 8) + b / 8) * 16 + lane) * 2 + (b / 4 % 2);
-    sf[((row / 128) * (q.kb / 4) + b / 4) * 128 + row % 32 * 4 + row / 32 % 4] =
+    sf[((row / 128) * ((q.kb + 3) / 4) + b / 4) * 128 + row % 32 * 4 + row / 32 % 4] =
         reinterpret_cast<const uint32_t*>(q.s)[word];
   }
 }
@@ -542,16 +542,17 @@ void init_lt(Rank& R, int max_m) {
   lt.sf = R.alloc<uint32_t>(((max_m + 127) / 128) * ENG_K);
   for (auto& L : R.L) if (L.loaded) {
     for (QW q : {L.wq_a, L.wkv, L.wq_b, L.wo_a, L.wo_b, L.idx_wq_b, L.eng_wkv, L.sh[0], L.sh[1], L.sh[2]}) {
-      if (!q.w || q.kb % 4) continue;
+      if (!q.w) continue;
       int n = q.n16 * 16, k = q.kb * 32;
       auto w = R.alloc<uint2>(size_t(n) * k / 8);
-      auto sf = R.alloc<uint32_t>(size_t((n + 127) / 128) * k);
+      const int words = (q.kb + 3) / 4;
+      auto sf = R.alloc<uint32_t>(size_t((n + 127) / 128) * 128 * words);
       int total = q.n16 * q.kb * 32;
       lt_pack_weights<<<(total + 255) / 256, 256, 0, R.s>>>(q, w, sf, total);
       DS_LAUNCHED();
       int rows = q.w == L.wo_a.w ? OLORA : n;
       for (int o = 0; o < n; o += rows)
-        lt.weights[q.w + o * k] = {w + o * k / 8, sf + o * k / 128};
+        lt.weights[q.w + o * k] = {w + o * k / 8, sf + o * words};
     }
   }
 }
@@ -564,7 +565,7 @@ void destroy_lt(PrefillLt* lt) {
 bool lt_dense(PrefillLt* lt, const MMJob& j, bool f32, cudaStream_t s) {
   auto it = lt->weights.find(j.w);
   if (it == lt->weights.end()) return false;
-  const int words = j.kb / 4;
+  const int words = (j.kb + 3) / 4;
   lt_scales<<<(j.slots * words + 255) / 256, 256, 0, s>>>(
       reinterpret_cast<const uint32_t*>(j.sa), lt->sf, j.slots, words, pad8(j.kb) / 4);
   DS_LAUNCHED();
