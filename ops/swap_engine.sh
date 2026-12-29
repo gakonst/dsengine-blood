@@ -18,6 +18,7 @@
 #   --gpus LIST            1, 2, 4 or 8 devices, if the engine supports that many [0,1,2,3]
 #   --max-seqs N           sequences that run at once [16]
 #   --max-seq-len N        longest sequence, a multiple of 128 [32768]
+#   --prefill-chunk N      tokens prefilled per chunk, 64 to 16384 [4096]
 #   --bos-expert-guard, --no-bos-expert-guard      [on]
 #   --port N               [8000]
 #   -- FLAGS...            more dshost flags, added at the end
@@ -37,7 +38,8 @@
 # for is serving, 1 it is not, 3 the swap failed and the old release serves again.
 # A server started by hand, or from another DSHOST_STATE, is refused without --take-over:
 # it may be someone else's. With it, its files and flags are recorded first.
-# Environment: DSHOST_STATE (one directory per server), DSHOST_LOG, DSHOST_UNIT, DS_MODEL_DIR.
+# Environment: DSHOST_STATE (one directory per server), DSHOST_LOG, DSHOST_UNIT, DS_MODEL_DIR, DS_DRAFTS.
+# shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib.sh disable=SC2015,SC2054
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/lib.sh"
@@ -49,7 +51,7 @@ while [ $# -gt 0 ]; do
     --restart | --rollback | --stop | --status | --adopt)
         [ "$action" = swap ] || die "--$action and $1 cannot be combined"
         action=${1#--} ;;
-    --gpus | --max-seqs | --max-seq-len | --port | --drain | --start-timeout | --engine-lib)
+    --gpus | --max-seqs | --max-seq-len | --prefill-chunk | --port | --drain | --start-timeout | --engine-lib)
         [ $# -ge 2 ] || die "$1 needs a value"
         case $1 in
         --drain) drain=$2 ;;
@@ -103,12 +105,18 @@ find_old() { # port
     elif unit_installed && [ "$pid" = "$(unit_prop MainPID)" ]; then OLD_RELEASE=$(release_of current); fi
 }
 
-write_env() { # release-dir: writes ARGS
+write_env() { # release-dir: writes ARGS (and DS_DRAFTS if set)
     local a
     for a in "${ARGS[@]}"; do
         [[ $a =~ ^[A-Za-z0-9_./,:=@%+-]+$ ]] || die "a server flag has a character that is not supported: $a"
     done
-    printf '# Flags of this release. Written by swap_engine.sh.\nDSHOST_ARGS="%s"\n' "${ARGS[*]}" >"$1/dshost.env"
+    {
+        printf '# Flags of this release. Written by swap_engine.sh.\nDSHOST_ARGS="%s"\n' "${ARGS[*]}"
+        if [ -n "${DS_DRAFTS:-}" ]; then
+            is_uint "$DS_DRAFTS" || die "DS_DRAFTS must be a whole number: $DS_DRAFTS"
+            printf 'DS_DRAFTS=%s\n' "$DS_DRAFTS"
+        fi
+    } >"$1/dshost.env"
 }
 new_release() { # suffix: sets NAME and REL
     NAME=$(date -u +%Y%m%dT%H%M%SZ)-$1
@@ -165,8 +173,8 @@ drop_arg() {
 }
 
 check_flags() { # validates ARGS
-    local gpus seqs len port g seen=,
-    gpus=$(get_arg --gpus 0,1,2,3) seqs=$(get_arg --max-seqs 64) len=$(get_arg --max-seq-len 8192) port=$(get_arg --port 8000)
+    local gpus seqs len chunk port g seen=,
+    gpus=$(get_arg --gpus 0,1,2,3) seqs=$(get_arg --max-seqs 64) len=$(get_arg --max-seq-len 8192) chunk=$(get_arg --prefill-chunk 4096) port=$(get_arg --port 8000)
     [[ $gpus =~ ^[0-7](,[0-7])*$ ]] || die "--gpus must list devices from 0 to 7, such as 0,1,2,3"
     for g in ${gpus//,/ }; do
         [[ $seen != *,$g,* ]] || die "--gpus lists device $g twice"
@@ -174,6 +182,7 @@ check_flags() { # validates ARGS
     done
     is_uint "$seqs" && [ "$seqs" -ge 1 ] && [ "$seqs" -le 1024 ] || die "--max-seqs must be 1 to 1024"
     is_uint "$len" && [ "$len" -gt 0 ] && [ $((len % 128)) = 0 ] || die "--max-seq-len must be a multiple of 128"
+    is_uint "$chunk" && [ "$chunk" -ge 64 ] && [ "$chunk" -le 16384 ] || die "--prefill-chunk must be 64 to 16384"
     is_uint "$port" && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "--port must be 1 to 65535"
     timeout 20 nvidia-smi -i "$gpus" --query-gpu=index --format=csv,noheader >/dev/null || die "nvidia-smi cannot see GPUs $gpus"
 }
@@ -255,10 +264,13 @@ stop_server() { # port
 
 # Starts the current release and waits until it serves. Sets LOAD_MS.
 start_server() {
-    local dir port pid t0 end restarts=0
+    local dir port pid t0 end restarts=0 drafts='' env_extra=()
     dir=$(readlink -f "$STATE/current")
     load_args "$dir" || { warn "$dir/dshost.env has no flags"; return 1; }
+    drafts=$(sed -n 's/^DS_DRAFTS=\([0-9][0-9]*\)$/\1/p' "$dir/dshost.env" | head -1)
+    [ -z "$drafts" ] || env_extra=(DS_DRAFTS="$drafts")
     port=$(get_arg --port 8000)
+    mkdir -p "$(dirname "$LOG")"
     t0=$(now_ms)
     end=$((t0 + start_timeout * 1000))
     if unit_installed; then
@@ -267,16 +279,15 @@ start_server() {
         pid=$(unit_prop MainPID)
         restarts=$(unit_prop NRestarts)
     else
-        mkdir -p "$(dirname "$LOG")"
         # The lock is closed so that the server does not hold it for as long as it lives.
-        (cd / && exec env --default-signal=HUP,PIPE,INT setsid "$dir/dshost" "${ARGS[@]}" >>"$LOG" 2>&1 </dev/null 9>&-) &
+        (cd / && exec env --default-signal=HUP,PIPE,INT "${env_extra[@]}" setsid "$dir/dshost" "${ARGS[@]}" >>"$LOG" 2>&1 </dev/null 9>&-) &
         pid=$!
     fi
     echo "$pid $(basename "$dir")" >"$STATE/running"
     while [ "$(now_ms)" -lt $end ]; do
         check_health "$port" 2
         # The library's path tells this server from any other one on the port.
-        if [ $HEALTH = ready ] && [ "$(jq -r .engine.library <<<"$HEALTH_JSON")" = "$dir/libds_engine.so" ]; then
+        if [ "$HEALTH" = ready ] && [ "$(jq -r .engine.library <<<"$HEALTH_JSON")" = "$dir/libds_engine.so" ]; then
             LOAD_MS=$(($(now_ms) - t0))
             return 0
         fi
@@ -397,7 +408,7 @@ status() {
     read -r pid name <<<"$(listener "$OLD_PORT")" || true
     say "port      $OLD_PORT, ${pid:+PID $pid, }$HEALTH"
     [ -z "$pid" ] || [ -n "$OLD_RELEASE" ] || say "          this server was started by hand; --adopt records it"
-    [ $HEALTH = ready ] || return 1
+    [ "$HEALTH" = ready ] || return 1
     jq -r '.engine | "engine    \(.library)\nconfig    gpus \(.gpus | map(tostring) | join(",")), max_seqs \(.max_seqs), max_seq_len \(.max_seq_len)"' <<<"$HEALTH_JSON"
 }
 

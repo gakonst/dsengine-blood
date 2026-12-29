@@ -6,6 +6,7 @@ StartLimitIntervalSec=0
 
 [Service]
 User=@USER@
+Environment=PATH=/usr/local/cuda/bin:/root/.blood/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=DSHOST_STATE=@STATE@ DSHOST_LOG=@LOG@ DSHOST_UNIT=@UNIT@ WATCHDOG_TSV=@TSV@
 ExecStart=@OPS@/watchdog.sh
 Restart=always

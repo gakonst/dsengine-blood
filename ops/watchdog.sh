@@ -19,6 +19,7 @@
 #
 # It does not restart while weights load, while swap_engine.sh works, after
 # "swap_engine.sh --stop", or after "systemctl stop".
+# shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib.sh disable=SC2015
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/lib.sh"

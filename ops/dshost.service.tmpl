@@ -9,8 +9,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=exec
 User=@USER@
-# --gpus, --max-seqs, --max-seq-len, --bos-expert-guard and --port are in DSHOST_ARGS.
-# swap_engine.sh writes one such file per release and points "current" at it.
+Environment=PATH=/usr/local/cuda/bin:/root/.blood/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# --gpus, --max-seqs, --max-seq-len, --prefill-chunk, --bos-expert-guard and --port are in DSHOST_ARGS.
+# Optional DS_DRAFTS is passed through in the same file. swap_engine.sh writes one per release.
 EnvironmentFile=@STATE@/current/dshost.env
 # Output goes to the journal and to the log file. exec makes dshost the main process.
 ExecStart=/bin/bash -c 'exec "$$0" "$$@" > >(exec tee -a @LOG@) 2>&1' @STATE@/current/dshost $DSHOST_ARGS

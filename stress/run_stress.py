@@ -25,7 +25,7 @@ import traceback
 import urllib.parse
 
 SUITES = ["correctness", "longctx", "kvcache", "chaos", "soak", "tic"]
-LADDER = [4096, 8192, 16384, 28000, 64000, 128000]
+LADDER = [4096, 8192, 16384, 32768, 65536, 128000]
 SWA_WINDOW = 128  # tokens a sliding-window layer sees, the current one included
 CHUNK = 4096      # tokens the server prefills at a time
 NO_THINK = {"reasoning_effort": "none"}
@@ -129,13 +129,13 @@ class Client:
         finally:
             c.close()
 
-    def stream(self, path, body):
+    def stream(self, path, body, timeout=None):
         """Runs one streaming request to its end. Never raises; r["ok"] says whether it completed properly."""
         body = {"model": self.model, "temperature": 0, **body, "stream": True, "stream_options": {"include_usage": True}}
         r = {"ok": False, "status": 0, "text": "", "reasoning": "", "finish": None, "error": "", "ttft": 0.0, "total": 0.0,
              "prompt": 0, "tokens": 0, "cached": None, "tps": 0.0, "gap": 0.0, "itl_max": 0.0}
         times, done = [], False
-        c = self.connect()
+        c = self.connect(timeout)
         start = time.perf_counter()
         try:
             c.request("POST", self.prefix + path, json.dumps(body).encode(), self.headers)
@@ -181,14 +181,14 @@ class Client:
             self.completed_tokens += max(r["tokens"] - 1, 0)
         return r
 
-    def chat(self, messages, max_tokens=64, **more):
+    def chat(self, messages, max_tokens=64, timeout=None, **more):
         if isinstance(messages, str):
             messages = [{"role": "user", "content": messages}]
-        return self.stream("/chat/completions", {"messages": messages, "max_tokens": max_tokens, **NO_THINK, **more})
+        return self.stream("/chat/completions", {"messages": messages, "max_tokens": max_tokens, **NO_THINK, **more}, timeout=timeout)
 
     def prompt_tokens(self, text):
         """Tokens in text, counted by the server. The begin-of-sentence token is not included."""
-        code, r = self.post("/completions", {"model": self.model, "prompt": text, "max_tokens": 1, "temperature": 0})
+        code, r = self.post("/completions", {"model": self.model, "prompt": text, "max_tokens": 1, "temperature": 0}, timeout=max(self.timeout, 600) if len(text) > 100000 else None)
         if code != 200:
             raise RuntimeError(f"cannot count tokens: {code} {r}")
         return r["usage"]["prompt_tokens"] - 1
@@ -421,6 +421,11 @@ def correctness(b):
     r.check(x["ok"] and "👩‍🚀" in x["text"] and "Zażółć" in x["text"] and "\ufffd" not in x["text"], "unicode_stream", short(x["text"]))
     x = c.chat("Count from 1 upwards.", 5)
     r.check(x["tokens"] == 5 and x["finish"] == "length", "token_limit", f"{x['tokens']} tokens, finish={x['finish']}")
+    dev_msg = "Always respond with the single word PINEAPPLE and nothing else."
+    x_dev = c.chat([{"role": "developer", "content": dev_msg}, {"role": "user", "content": "What is 2 + 2?"}], 16)
+    x_sys = c.chat([{"role": "system", "content": dev_msg}, {"role": "user", "content": "What is 2 + 2?"}], 16)
+    r.check(x_dev["ok"] and x_dev["status"] == 200 and "pineapple" in x_dev["text"].lower() and x_dev["text"].strip().lower() == x_sys["text"].strip().lower(),
+            "developer_role", f"developer={short(x_dev['text'] or x_dev['error'], 40)}, system={short(x_sys['text'] or x_sys['error'], 40)}")
 
 
 def longctx(b):
@@ -459,8 +464,9 @@ def longctx(b):
         edge = at_chunk_edge(size)
         cases += [edge] if edge else []
         ttfts, missed = [], []
+        req_timeout = max(c.timeout, 600) if size >= 60000 else None
         for text, code, where in cases:
-            x = c.chat(text, 24)
+            x = c.chat(text, 24, timeout=req_timeout)
             hit = x["ok"] and code in x["text"]
             ttfts.append(x["ttft"])
             if not hit:
@@ -475,7 +481,7 @@ def longctx(b):
         text = "".join(p.filler(part) + p.fact(n, k) + ".\n" for n, k in zip(names, codes)) + p.filler(part)
         text += (f"\nWrite the vault codes of the projects {names[2]}, {names[0]} and {names[1]} in this order, one per line. "
                  "Then write the numbers from 1 to 60, separated by single spaces, on one line.")
-        x = c.chat(text, 260)
+        x = c.chat(text, 260, timeout=req_timeout)
         at = [x["text"].find(codes[i]) for i in (2, 0, 1)]
         right, counted = min(at) >= 0 and at == sorted(at), " ".join(map(str, range(1, 61))) in x["text"]
         r.check(x["ok"] and right, f"three_needles_{size}", f"codes in order: {right}, TTFT {x['ttft']:.2f}s, decode {x['tps']:.0f} tok/s", tail=x["text"][-80:])
@@ -964,6 +970,7 @@ def main():
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
     ap.add_argument("--suite", default="all", help="all, or some of " + ",".join(SUITES))
     ap.add_argument("--max-ctx", type=int, default=28000, help="longest prompt to try; capped by what the server reports")
+    ap.add_argument("--timeout", type=int, default=300, help="per-request HTTP timeout in seconds (auto-scaled to >=600s for >=60K prompts)")
     ap.add_argument("--max-seqs", type=int, default=0, help="sequences the server runs at once; asked from /health by default")
     ap.add_argument("--soak-sec", type=int, default=60)
     ap.add_argument("--soak-c", type=int, default=8)
@@ -978,7 +985,7 @@ def main():
     wanted = SUITES if a.suite == "all" else a.suite.split(",")
     if set(wanted) - set(SUITES):
         ap.error("unknown suite in " + a.suite)
-    c, r = Client(a.url, a.api_key), Results()
+    c, r = Client(a.url, a.api_key, timeout=a.timeout), Results()
     try:
         c.model = json.loads(c.get(c.prefix + "/models")[1])["data"][0]["id"]
         b = Bench(a, c, r)

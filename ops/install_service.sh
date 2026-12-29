@@ -9,12 +9,13 @@
 #   --with-watchdog     install watchdog.sh as a service too
 #   --user NAME         account the services run as [the one that owns this directory]
 #
-# With --now, FLAGS go to swap_engine.sh: --gpus, --max-seqs, --max-seq-len,
+# With --now, FLAGS go to swap_engine.sh: --gpus, --max-seqs, --max-seq-len, --prefill-chunk,
 # --bos-expert-guard, --port, --no-build and so on. Without --now the service first runs
 # at the next boot, with the flags of the current release. Later changes need no
 # reinstall: use swap_engine.sh.
 #
 # Environment: DSHOST_STATE, DSHOST_LOG, DSHOST_UNIT, WATCHDOG_TSV.
+# shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib.sh
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/lib.sh"
@@ -46,11 +47,11 @@ if [ $remove = 1 ]; then
     for u in "$UNIT-watchdog" "$UNIT"; do
         [ -e "/etc/systemd/system/$u.service" ] || continue
         [ $dry = 0 ] || { say "would stop, disable and remove $u.service"; continue; }
-        sudo systemctl disable --now "$u.service"
-        sudo rm "/etc/systemd/system/$u.service"
+        as_root systemctl disable --now "$u.service"
+        as_root rm "/etc/systemd/system/$u.service"
         say "removed $u.service"
     done
-    [ $dry = 1 ] || sudo systemctl daemon-reload
+    [ $dry = 1 ] || as_root systemctl daemon-reload
     exit 0
 fi
 
@@ -73,12 +74,14 @@ fi
 if [ $now = 0 ] && [ ! -f "$STATE/current/dshost.env" ]; then
     "$OPS/swap_engine.sh" --adopt || die "there is no release to run at boot yet; use --now to build and start one"
 fi
-for u in "${units[@]}"; do sudo install -m 644 "$work/$u.service" "/etc/systemd/system/$u.service"; done
-sudo systemctl daemon-reload
-sudo systemctl enable "${units[@]/%/.service}"
+as_root mkdir -p "$STATE" "$(dirname "$LOG")" "$(dirname "$TSV")"
+if [ "$EUID" = 0 ] && [ "$user" != root ]; then chown "$user" "$STATE" "$(dirname "$LOG")" "$(dirname "$TSV")"; fi
+for u in "${units[@]}"; do as_root install -m 644 "$work/$u.service" "/etc/systemd/system/$u.service"; done
+as_root systemctl daemon-reload
+as_root systemctl enable "${units[@]/%/.service}"
 if [ $now = 1 ]; then
     "$OPS/swap_engine.sh" "${swap[@]}"
 else
     say "installed; $UNIT runs from the next boot, or now with: $OPS/swap_engine.sh --restart"
 fi
-[ $watchdog = 0 ] || sudo systemctl restart "$UNIT-watchdog.service"
+[ $watchdog = 0 ] || as_root systemctl restart "$UNIT-watchdog.service"

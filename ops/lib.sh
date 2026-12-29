@@ -8,6 +8,7 @@
 #   running          "PID NAME" of the last start made here
 #   paused           exists while the operator wants the server down
 
+export PATH="/usr/local/cuda/bin:/root/.blood/bin:/root/.local/bin:$PATH"
 OPS=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 ROOT=$(dirname "$OPS")
 STATE=${DSHOST_STATE:-$OPS/build}
